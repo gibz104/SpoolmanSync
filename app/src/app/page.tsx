@@ -240,19 +240,23 @@ export default function Dashboard() {
     };
   }, [settings?.homeassistant, settings?.spoolman, fetchData]);
 
-  const handleSpoolAssign = async (trayId: string, spoolId: number) => {
+  /** With `saveSerial`, the tray's Bambu serial is also saved to the spool, if the server agrees (#104). */
+  const handleSpoolAssign = async (trayId: string, spoolId: number, saveSerial?: boolean) => {
     try {
       const res = await fetch('/api/spools', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ trayId, spoolId }),
+        body: JSON.stringify({ trayId, spoolId, ...(saveSerial ? { saveSerial: true } : {}) }),
       });
 
       if (!res.ok) {
         throw new Error('Failed to assign spool');
       }
 
-      toast.success('Spool assigned successfully');
+      const data = await res.json();
+      if (!saveSerial) toast.success('Spool assigned successfully');
+      else if (data.serialSaved) toast.success('Spool assigned, and its serial saved');
+      else toast.warning(`Spool assigned, but its serial was not saved because ${data.serialError}. It will be saved after the spool's first print.`);
       fetchData(); // Refresh data
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to assign spool');

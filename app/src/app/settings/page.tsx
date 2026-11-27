@@ -41,6 +41,7 @@ interface Settings {
   spoolman: { url: string; connected: boolean } | null;
   neverAutoClearTray?: boolean;
   ignoreColorMismatch?: boolean;
+  suggestSpoolsForSerial?: boolean;
   webhookConfigured?: boolean;
 }
 
@@ -102,6 +103,7 @@ function SettingsContent() {
   // Sync behavior settings
   const [neverAutoClearTray, setNeverAutoClearTray] = useState(false);
   const [ignoreColorMismatch, setIgnoreColorMismatch] = useState(false);
+  const [suggestSpoolsForSerial, setSuggestSpoolsForSerial] = useState(false);
   const [syncSpoolmanLocation, setSyncSpoolmanLocation] = useState(false);
   const [locationGranularity, setLocationGranularity] = useState<'tray' | 'ams'>('tray');
   // Optional "holding pen" for unassigned spools. Empty = clear the location
@@ -223,6 +225,9 @@ function SettingsContent() {
       }
       if (data.ignoreColorMismatch !== undefined) {
         setIgnoreColorMismatch(data.ignoreColorMismatch);
+      }
+      if (data.suggestSpoolsForSerial !== undefined) {
+        setSuggestSpoolsForSerial(data.suggestSpoolsForSerial);
       }
       if (data.neverAutoClearTray !== undefined) {
         setNeverAutoClearTray(data.neverAutoClearTray);
@@ -1381,6 +1386,35 @@ function SettingsContent() {
                       hint={'The "possible wrong spool" warning compares material only. Useful when your RFID tags report a color the physical spool doesn\'t have, which is common with third-party Creality tags.'}
                     >
                       Ignore color in spool mismatch warnings
+                    </LabelWithHint>
+                  </div>
+
+                  <div className="flex items-center space-x-3">
+                    <Checkbox
+                      id="suggest-spools-for-serial"
+                      checked={suggestSpoolsForSerial}
+                      onCheckedChange={async (checked) => {
+                        const enabled = checked === true;
+                        setSuggestSpoolsForSerial(enabled);
+                        try {
+                          const res = await fetch('/api/settings', {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ type: 'suggest_spools_for_serial', enabled }),
+                          });
+                          if (!res.ok) throw new Error();
+                          toast.success(enabled ? 'Matching spools will be suggested for new Bambu spools' : 'Spool suggestions turned off');
+                        } catch {
+                          setSuggestSpoolsForSerial(!enabled);
+                          toast.error('Failed to save setting');
+                        }
+                      }}
+                    />
+                    <LabelWithHint
+                      htmlFor="suggest-spools-for-serial"
+                      hint="Bambu Lab only. When a tray holds a Bambu spool whose RFID serial no spool has yet, its assignment dialog lists the likely matches first: the same material and color, a Bambu or blank vendor, no serial yet, and in no other tray. Picking one asks whether to save the serial to it right away, so the spool is assigned automatically whenever it's loaded. Otherwise the serial is saved after the spool's first print."
+                    >
+                      Suggest spools for new Bambu spools
                     </LabelWithHint>
                   </div>
 

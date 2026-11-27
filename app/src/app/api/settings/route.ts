@@ -21,6 +21,7 @@ import {
   parseLocationGranularity,
   rememberGranularity,
 } from '@/lib/spool-location';
+import { SUGGEST_SPOOLS_KEY } from '@/lib/spool-suggestions';
 
 export async function GET() {
   try {
@@ -61,6 +62,7 @@ export async function GET() {
       const showLocationSetting = await prisma.settings.findUnique({ where: { key: 'show_spool_location' } });
       const neverAutoClearSetting = await prisma.settings.findUnique({ where: { key: 'never_auto_clear_tray' } });
       const ignoreColorSetting = await prisma.settings.findUnique({ where: { key: 'ignore_color_mismatch' } });
+      const suggestSpoolsSetting = await prisma.settings.findUnique({ where: { key: SUGGEST_SPOOLS_KEY } });
       const syncLocationSetting = await prisma.settings.findUnique({ where: { key: 'sync_spoolman_location' } });
       const unassignedLocationSetting = await prisma.settings.findUnique({ where: { key: UNASSIGNED_LOCATION_KEY } });
       const locationGranularitySetting = await prisma.settings.findUnique({ where: { key: LOCATION_GRANULARITY_KEY } });
@@ -82,6 +84,7 @@ export async function GET() {
         showSpoolLocation: showLocationSetting?.value === 'true',
         neverAutoClearTray: neverAutoClearSetting?.value === 'true',
         ignoreColorMismatch: ignoreColorSetting?.value === 'true',
+        suggestSpoolsForSerial: suggestSpoolsSetting?.value === 'true',
         syncSpoolmanLocation: syncLocationSetting?.value === 'true',
         unassignedSpoolLocation: unassignedLocationSetting?.value ?? '',
         locationGranularity: parseLocationGranularity(locationGranularitySetting?.value),
@@ -272,6 +275,7 @@ export async function GET() {
     const showLocationSetting = await prisma.settings.findUnique({ where: { key: 'show_spool_location' } });
     const neverAutoClearSetting = await prisma.settings.findUnique({ where: { key: 'never_auto_clear_tray' } });
     const ignoreColorSetting = await prisma.settings.findUnique({ where: { key: 'ignore_color_mismatch' } });
+    const suggestSpoolsSetting = await prisma.settings.findUnique({ where: { key: SUGGEST_SPOOLS_KEY } });
     const syncLocationSetting = await prisma.settings.findUnique({ where: { key: 'sync_spoolman_location' } });
     const unassignedLocationSetting = await prisma.settings.findUnique({ where: { key: UNASSIGNED_LOCATION_KEY } });
     const locationGranularitySetting = await prisma.settings.findUnique({ where: { key: LOCATION_GRANULARITY_KEY } });
@@ -289,6 +293,7 @@ export async function GET() {
       showSpoolLocation: showLocationSetting?.value === 'true',
       neverAutoClearTray: neverAutoClearSetting?.value === 'true',
       ignoreColorMismatch: ignoreColorSetting?.value === 'true',
+      suggestSpoolsForSerial: suggestSpoolsSetting?.value === 'true',
       syncSpoolmanLocation: syncLocationSetting?.value === 'true',
       unassignedSpoolLocation: unassignedLocationSetting?.value ?? '',
       locationGranularity: parseLocationGranularity(locationGranularitySetting?.value),
@@ -471,6 +476,19 @@ export async function POST(request: NextRequest) {
       await prisma.settings.upsert({
         where: { key: 'ignore_color_mismatch' },
         create: { key: 'ignore_color_mismatch', value: String(enabled) },
+        update: { value: String(enabled) },
+      });
+      return NextResponse.json({ success: true });
+    }
+
+    if (type === SUGGEST_SPOOLS_KEY) {
+      // Suggest spools for a Bambu spool whose serial no spool has yet, and let
+      // the user save the serial to the one they pick right away (issue #104).
+      // Off by default: the serial is then learned on the spool's first print.
+      const enabled = body.enabled === true;
+      await prisma.settings.upsert({
+        where: { key: SUGGEST_SPOOLS_KEY },
+        create: { key: SUGGEST_SPOOLS_KEY, value: String(enabled) },
         update: { value: String(enabled) },
       });
       return NextResponse.json({ success: true });

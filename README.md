@@ -98,7 +98,7 @@ The generated Home Assistant automations only report tray changes, for RFID auto
 
 Spool matching works in three ways:
 - **Manual assignment** (all vendors) — click a tray, pick a spool
-- **RFID auto-match** (Bambu Lab spools with tags) — remembers which physical spool is which for future swaps. Creality CFS reports a material-type code rather than a per-spool serial, so Creality spools are matched by their tray assignment instead
+- **RFID auto-match** (Bambu Lab spools with tags) — remembers which physical spool is which for future swaps. A spool's serial is learned on its first print, or right away with **Suggest spools for new Bambu spools** turned on in Settings: a tray holding a Bambu spool SpoolmanSync doesn't know yet then lists the matching spools first, and saves the serial to the one you pick. Creality CFS reports a material-type code rather than a per-spool serial, so Creality spools are matched by their tray assignment instead
 - **QR code / NFC** (any vendor) — scan printed QR labels or NFC stickers with your phone to assign, open a tray on the dashboard and hold the spool's NFC tag to the phone, or scan a spool and then the tag of the tray or storage slot it goes in. NFC tags linked to spools in Spoolman (0.27 or later) are recognized too, and tags SpoolmanSync writes are linked there
 
 ## Low Stock Alerts

@@ -45,7 +45,7 @@ Tracked by SpoolmanSync itself over Home Assistant's WebSocket API; no Home Assi
 
 Matching works by:
 - Manual tray assignment via the web UI (works for all vendors)
-- RFID auto-match using Bambu `tray_uuid` for repeat swaps (Bambu only — Creality exposes no per-spool identifier)
+- RFID auto-match using Bambu `tray_uuid` for repeat swaps (Bambu only — Creality exposes no per-spool identifier). The serial is learned on a spool's first print, or, with the opt-in "Suggest spools for new Bambu spools" setting, saved when the user picks one of the matching spools the assignment dialog lists first
 - QR code / NFC tag lookup for any vendor
 
 ## Docs

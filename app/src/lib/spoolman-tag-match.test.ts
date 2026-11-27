@@ -160,6 +160,38 @@ describe('clearDuplicateTags', () => {
   });
 });
 
+/** A serial the user confirms when assigning a spool (#104) never moves off another spool. */
+describe('addSpoolTag', () => {
+  it('stores the serial when no spool has it', async () => {
+    const calls = installFetch([spoolWithTag(7, undefined), spoolWithTag(8, '"OTHER"')]);
+    const client = new SpoolmanClient('http://spoolman');
+
+    expect(await client.addSpoolTag(7, 'A1B2C3D4')).toBe(true);
+
+    const patched = calls.filter(c => c.method === 'PATCH');
+    expect(patched.map(c => c.url)).toEqual(['http://spoolman/api/v1/spool/7']);
+    expect((patched[0].body!.extra as Record<string, string>).tag).toBe('"A1B2C3D4"');
+  });
+
+  it('writes nothing when another spool has it, however it was stored', async () => {
+    for (const tag of ['"A1B2C3D4"', 'a1b2c3d4']) {
+      const calls = installFetch([spoolWithTag(7, undefined), spoolWithTag(8, tag)]);
+      const client = new SpoolmanClient('http://spoolman');
+
+      expect(await client.addSpoolTag(7, 'A1B2C3D4')).toBe(false);
+      expect(calls.filter(c => c.method === 'PATCH')).toHaveLength(0);
+    }
+  });
+
+  it('writes nothing when the spool has it already', async () => {
+    const calls = installFetch([spoolWithTag(7, '"A1B2C3D4"')]);
+    const client = new SpoolmanClient('http://spoolman');
+
+    expect(await client.addSpoolTag(7, 'A1B2C3D4')).toBe(true);
+    expect(calls.filter(c => c.method === 'PATCH')).toHaveLength(0);
+  });
+});
+
 describe('countTaggedSpools (diagnostic)', () => {
   it('counts only spools carrying a real serial', () => {
     const client = new SpoolmanClient('http://spoolman');

@@ -6,6 +6,7 @@ import { SpoolmanClient } from '@/lib/api/spoolman';
 import { getHiddenPrinters } from '@/app/api/printers/setup/route';
 import { getVirtualPrinters, virtualPrintersToHAPrinters, migrateVirtualKeys, withVirtualLock } from '@/lib/virtual-printers';
 import { detectTrayMismatch } from '@/lib/tray-mismatch';
+import { SUGGEST_SPOOLS_KEY, suggestSpoolsForTray } from '@/lib/spool-suggestions';
 import { reconcileSpoolLocations } from '@/lib/spool-location';
 import { filterHiddenPrinters } from '@/lib/hidden-printers';
 import { PRINTER_ORDER_KEY, parsePrinterOrder, sortPrinters } from '@/lib/printer-order';
@@ -132,6 +133,11 @@ export async function GET() {
       const ignoreColorSetting = await prisma.settings.findUnique({ where: { key: 'ignore_color_mismatch' } });
       const ignoreColor = ignoreColorSetting?.value === 'true';
 
+      // Opt-in: spools that could be a Bambu spool whose serial no spool has
+      // yet, listed first in the tray's assignment dialog (issue #104).
+      const suggestSetting = await prisma.settings.findUnique({ where: { key: SUGGEST_SPOOLS_KEY } });
+      const suggest = suggestSetting?.value === 'true';
+
       // Enrich printer data with spool info and mismatch detection
       // Match by unique_id (stable across entity renames)
       for (const printer of printers) {
@@ -148,13 +154,21 @@ export async function GET() {
                 trayRecord.mismatch = mismatch;
               }
             }
+            if (suggest) {
+              const suggested = suggestSpoolsForTray(tray, tray.unique_id || tray.entity_id, printer.brand, spools);
+              if (suggested.length > 0) trayRecord.suggested_spool_ids = suggested.map(s => s.id);
+            }
           }
         }
         for (const extSpool of printer.external_spools) {
           const assignedSpool = extSpool.unique_id ? traySpoolMap.get(extSpool.unique_id) : traySpoolMap.get(extSpool.entity_id);
+          const extRecord = extSpool as unknown as Record<string, unknown>;
           if (assignedSpool) {
-            const extRecord = extSpool as unknown as Record<string, unknown>;
             extRecord.assigned_spool = assignedSpool;
+          }
+          if (suggest) {
+            const suggested = suggestSpoolsForTray(extSpool, extSpool.unique_id || extSpool.entity_id, printer.brand, spools);
+            if (suggested.length > 0) extRecord.suggested_spool_ids = suggested.map(s => s.id);
           }
         }
       }

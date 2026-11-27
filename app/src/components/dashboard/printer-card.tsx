@@ -23,6 +23,7 @@ interface MismatchInfo {
 interface TrayWithSpool extends HATray {
   assigned_spool?: Spool;
   mismatch?: MismatchInfo;
+  suggested_spool_ids?: number[];
 }
 
 interface AMSWithSpools {
@@ -42,7 +43,7 @@ interface PrinterWithSpools {
 interface PrinterCardProps {
   printer: PrinterWithSpools;
   spools: Spool[];
-  onSpoolAssign: (trayId: string, spoolId: number) => void;
+  onSpoolAssign: (trayId: string, spoolId: number, saveSerial?: boolean) => void;
   onSpoolUnassign: (spoolId: number) => void;
   showSpoolLocation?: boolean;
   /** Buttons to move the printer up or down the dashboard; a missing handler disables its button. */
@@ -97,10 +98,11 @@ export function PrinterCard({ printer, spools, onSpoolAssign, onSpoolUnassign, s
                   tray={tray}
                   assignedSpool={tray.assigned_spool}
                   spools={spools}
-                  onAssign={(spoolId) => onSpoolAssign(tray.unique_id || tray.entity_id, spoolId)}
+                  onAssign={(spoolId, saveSerial) => onSpoolAssign(tray.unique_id || tray.entity_id, spoolId, saveSerial)}
                   onUnassign={onSpoolUnassign}
                   mismatch={tray.mismatch}
                   showLocation={showSpoolLocation}
+                  suggestedSpoolIds={tray.suggested_spool_ids}
                 />
               ))}
             </div>
@@ -120,11 +122,12 @@ export function PrinterCard({ printer, spools, onSpoolAssign, onSpoolUnassign, s
                   tray={extSpool}
                   assignedSpool={extSpool.assigned_spool}
                   spools={spools}
-                  onAssign={(spoolId) => {
-                    onSpoolAssign(extSpool.unique_id || extSpool.entity_id, spoolId);
+                  onAssign={(spoolId, saveSerial) => {
+                    onSpoolAssign(extSpool.unique_id || extSpool.entity_id, spoolId, saveSerial);
                   }}
                   onUnassign={onSpoolUnassign}
                   showLocation={showSpoolLocation}
+                  suggestedSpoolIds={extSpool.suggested_spool_ids}
                 />
               ))}
             </div>

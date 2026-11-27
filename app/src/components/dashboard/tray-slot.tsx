@@ -63,10 +63,13 @@ interface TraySlotProps {
   tray: HATray;
   assignedSpool?: Spool;
   spools: Spool[];
-  onAssign: (spoolId: number) => void;
+  /** With `saveSerial`, the tray's Bambu serial is also saved to the spool now (#104). */
+  onAssign: (spoolId: number, saveSerial?: boolean) => void;
   onUnassign?: (spoolId: number) => void;
   mismatch?: MismatchInfo;
   showLocation?: boolean;
+  /** Spools that could be the Bambu spool in this tray, when that setting is on (#104). */
+  suggestedSpoolIds?: number[];
 }
 
 /**
@@ -126,8 +129,10 @@ async function linkPickedTag(spoolId: number, uid: string) {
   else toast.error(`The tag was not linked: ${result.error}`);
 }
 
-export function TraySlot({ tray, assignedSpool, spools, onAssign, onUnassign, mismatch, showLocation }: TraySlotProps) {
+export function TraySlot({ tray, assignedSpool, spools, onAssign, onUnassign, mismatch, showLocation, suggestedSpoolIds }: TraySlotProps) {
   const [open, setOpen] = useState(false);
+  // A suggested spool that was picked, waiting for the user to say whether to save the serial to it
+  const [confirming, setConfirming] = useState<Spool | null>(null);
   const [filters, setFilters] = useState<Record<string, string | null>>({});
   const [enabledFields, setEnabledFields] = useState<FilterField[]>([]);
   const [sortBy, setSortBy] = useState<SortBy>('id');
@@ -145,14 +150,15 @@ export function TraySlot({ tray, assignedSpool, spools, onAssign, onUnassign, mi
   // Closing the dialog stops listening for a tag.
   const close = () => {
     tap.cancel();
+    setConfirming(null);
     setOpen(false);
   };
 
   // A tag read first that Spoolman didn't know is linked to the spool picked
   // for it, so that reading the tag finds the spool from then on.
-  const pick = (spoolId: number) => {
+  const pick = (spoolId: number, saveSerial?: boolean) => {
     if (tap.state.step === 'unlinked') void linkPickedTag(spoolId, tap.state.uid);
-    onAssign(spoolId);
+    onAssign(spoolId, saveSerial);
     close();
   };
 
@@ -210,6 +216,11 @@ export function TraySlot({ tray, assignedSpool, spools, onAssign, onUnassign, mi
     return sortSpools(filtered, sortBy);
   }, [spools, filters, sortBy]);
 
+  // Likely matches for a Bambu spool not seen before go first, the rest below (#104)
+  const suggested = useMemo(() => new Set(suggestedSpoolIds ?? []), [suggestedSpoolIds]);
+  const suggestedSpools = filteredSpools.filter(spool => suggested.has(spool.id));
+  const otherSpools = filteredSpools.filter(spool => !suggested.has(spool.id));
+
   // A spool's details. Each row is one height whatever the spool, so every
   // filled card is as tall as the next.
   const spoolDetails = (spool: Spool) => {
@@ -256,6 +267,32 @@ export function TraySlot({ tray, assignedSpool, spools, onAssign, onUnassign, mi
       </>
     );
   };
+
+  // A row in the spool list
+  const spoolItem = (spool: Spool, onSelect: () => void) => (
+    <CommandItem
+      key={spool.id}
+      value={buildSpoolSearchValue(spool)}
+      onSelect={onSelect}
+      className="flex items-center gap-3 py-2"
+    >
+      <SpoolColorSwatch filament={spool.filament} size="h-6 w-6" />
+      <div className="flex-1 min-w-0">
+        <p className="text-sm font-medium truncate">
+          {spool.filament.name || spool.filament.material}
+        </p>
+        <p className="text-xs text-muted-foreground">
+          {spool.filament.vendor?.name ? `${spool.filament.vendor.name} • ` : ''}{spool.filament.material} • {Math.round(spool.remaining_weight)}g
+        </p>
+      </div>
+      <span className="text-xs text-muted-foreground">
+        #{spool.id}
+      </span>
+      {assignedSpool?.id === spool.id && (
+        <Badge variant="outline" className="ml-1">Current</Badge>
+      )}
+    </CommandItem>
+  );
 
   const handleUnassign = (e: React.MouseEvent | React.KeyboardEvent) => {
     e.stopPropagation(); // Prevent opening the dialog
@@ -355,7 +392,9 @@ export function TraySlot({ tray, assignedSpool, spools, onAssign, onUnassign, mi
             Assign Spool to {tray.is_external ? (tray.slot_name?.trim() || 'External Slot') : `Tray ${tray.tray_number}`}
           </DialogTitle>
           <DialogDescription>
-            Search and select a spool from your Spoolman inventory.
+            {suggested.size > 0
+              ? 'SpoolmanSync doesn\'t know the Bambu spool in this tray yet. The spools that match it are listed first.'
+              : 'Search and select a spool from your Spoolman inventory.'}
           </DialogDescription>
         </DialogHeader>
 
@@ -402,15 +441,60 @@ export function TraySlot({ tray, assignedSpool, spools, onAssign, onUnassign, mi
           </div>
         )}
 
-        <Command className="rounded-lg border shadow-md">
-          {/* Filter bar with sort */}
-          {hasFilterOptions ? (
-            <SpoolFilterBar
-              filters={filters}
-              onFilterChange={handleFilterChange}
-              onClearAll={handleClearAll}
-              fields={enabledFields}
-              extra={
+        {confirming ? (
+          <div className="space-y-4 rounded-lg border p-4">
+            <div className="flex items-center gap-3">
+              <SpoolColorSwatch filament={confirming.filament} size="h-6 w-6" />
+              <div className="flex-1 min-w-0">
+                <p className="text-sm font-medium truncate">
+                  {confirming.filament.name || confirming.filament.material}
+                </p>
+                <p className="text-xs text-muted-foreground">
+                  {confirming.filament.vendor?.name ? `${confirming.filament.vendor.name} • ` : ''}{confirming.filament.material} • #{confirming.id}
+                </p>
+              </div>
+            </div>
+            <p className="text-sm">
+              Save this tray&apos;s RFID serial to spool #{confirming.id} now? It is then assigned automatically
+              whenever it&apos;s loaded. Otherwise the serial is saved after the spool&apos;s first print.
+            </p>
+            <div className="flex flex-wrap justify-end gap-2">
+              <Button variant="ghost" onClick={() => setConfirming(null)}>
+                Back
+              </Button>
+              <Button variant="outline" onClick={() => pick(confirming.id)}>
+                Assign only
+              </Button>
+              <Button onClick={() => pick(confirming.id, true)}>
+                Assign and save serial
+              </Button>
+            </div>
+          </div>
+        ) : (
+          <Command className="rounded-lg border shadow-md">
+            {/* Filter bar with sort */}
+            {hasFilterOptions ? (
+              <SpoolFilterBar
+                filters={filters}
+                onFilterChange={handleFilterChange}
+                onClearAll={handleClearAll}
+                fields={enabledFields}
+                extra={
+                  <Select value={sortBy} onValueChange={(v) => setSortBy(v as SortBy)}>
+                    <SelectTrigger className="h-8 w-[140px] text-xs">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="id">Sort: ID</SelectItem>
+                      <SelectItem value="name">Sort: Name</SelectItem>
+                      <SelectItem value="material">Sort: Material</SelectItem>
+                      <SelectItem value="vendor">Sort: Vendor</SelectItem>
+                    </SelectContent>
+                  </Select>
+                }
+              />
+            ) : (
+              <div className="flex items-center justify-end border-b p-2">
                 <Select value={sortBy} onValueChange={(v) => setSortBy(v as SortBy)}>
                   <SelectTrigger className="h-8 w-[140px] text-xs">
                     <SelectValue />
@@ -422,54 +506,22 @@ export function TraySlot({ tray, assignedSpool, spools, onAssign, onUnassign, mi
                     <SelectItem value="vendor">Sort: Vendor</SelectItem>
                   </SelectContent>
                 </Select>
-              }
-            />
-          ) : (
-            <div className="flex items-center justify-end border-b p-2">
-              <Select value={sortBy} onValueChange={(v) => setSortBy(v as SortBy)}>
-                <SelectTrigger className="h-8 w-[140px] text-xs">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="id">Sort: ID</SelectItem>
-                  <SelectItem value="name">Sort: Name</SelectItem>
-                  <SelectItem value="material">Sort: Material</SelectItem>
-                  <SelectItem value="vendor">Sort: Vendor</SelectItem>
-                </SelectContent>
-              </Select>
-            </div>
-          )}
-          <CommandInput placeholder="Search spools by name, vendor, material, ID, or any field..." />
-          <CommandList className="max-h-[300px]">
-            <CommandEmpty>No spools found matching your filters.</CommandEmpty>
-            <CommandGroup heading={`Available Spools (${filteredSpools.length})`}>
-              {filteredSpools.map((spool) => (
-                <CommandItem
-                  key={spool.id}
-                  value={buildSpoolSearchValue(spool)}
-                  onSelect={() => pick(spool.id)}
-                  className="flex items-center gap-3 py-2"
-                >
-                  <SpoolColorSwatch filament={spool.filament} size="h-6 w-6" />
-                  <div className="flex-1 min-w-0">
-                    <p className="text-sm font-medium truncate">
-                      {spool.filament.name || spool.filament.material}
-                    </p>
-                    <p className="text-xs text-muted-foreground">
-                      {spool.filament.vendor?.name ? `${spool.filament.vendor.name} • ` : ''}{spool.filament.material} • {Math.round(spool.remaining_weight)}g
-                    </p>
-                  </div>
-                  <span className="text-xs text-muted-foreground">
-                    #{spool.id}
-                  </span>
-                  {assignedSpool?.id === spool.id && (
-                    <Badge variant="outline" className="ml-1">Current</Badge>
-                  )}
-                </CommandItem>
-              ))}
-            </CommandGroup>
-          </CommandList>
-        </Command>
+              </div>
+            )}
+            <CommandInput placeholder="Search spools by name, vendor, material, ID, or any field..." />
+            <CommandList className="max-h-[300px]">
+              <CommandEmpty>No spools found matching your filters.</CommandEmpty>
+              {suggestedSpools.length > 0 && (
+                <CommandGroup heading={`Likely matches (${suggestedSpools.length})`}>
+                  {suggestedSpools.map(spool => spoolItem(spool, () => setConfirming(spool)))}
+                </CommandGroup>
+              )}
+              <CommandGroup heading={`${suggestedSpools.length > 0 ? 'Other Spools' : 'Available Spools'} (${otherSpools.length})`}>
+                {otherSpools.map(spool => spoolItem(spool, () => pick(spool.id)))}
+              </CommandGroup>
+            </CommandList>
+          </Command>
+        )}
         {tap.state.step === 'unlinked' && (
           <div className="flex items-start gap-2 rounded-lg border p-3 text-sm">
             <Link2 className="h-4 w-4 mt-0.5 shrink-0 text-muted-foreground" />
