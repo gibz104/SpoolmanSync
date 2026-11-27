@@ -65,6 +65,8 @@ describe('baseMaterialToken', () => {
     expect(baseMaterialToken('PLA+')).toBe('PLA');
     expect(baseMaterialToken('PLA_Basic')).toBe('PLA');
     expect(baseMaterialToken('  pla  ')).toBe('PLA');
+    // SpoolmanDB's name for Bambu PLA Wood (#108)
+    expect(baseMaterialToken('PLA+WOOD')).toBe('PLA');
   });
 
   it('keeps compound materials distinct (deliberate)', () => {
@@ -126,6 +128,25 @@ describe('detectTrayMismatch — a tag reporting a broader type than the filamen
   it('does not read a support filament as the material it supports', () => {
     const support = tray({ name: 'Bambu Support For PLA', material: 'PLA-S' });
     expect(detectTrayMismatch(support, spool('PLA', '042f56'))?.type).toBe('material');
+  });
+});
+
+describe('detectTrayMismatch — a variant joined with "+" (#108)', () => {
+  // SpoolmanDB names Bambu PLA Wood "PLA+WOOD"; its tag reports the type PLA.
+  const plaWood = tray({ name: 'Bambu PLA Wood', material: 'PLA', color: '#3F231CFF' });
+
+  it('accepts the spool as PLA', () => {
+    expect(detectTrayMismatch(plaWood, spool('PLA+WOOD', '3f231c'))).toBeNull();
+  });
+
+  it('still compares the color', () => {
+    // SpoolmanDB's Rosewood is #4c241c, the tag's #3f231c
+    expect(detectTrayMismatch(plaWood, spool('PLA+WOOD', '4c241c'))?.type).toBe('color');
+  });
+
+  it('is still not another material', () => {
+    const petg = tray({ name: 'Bambu PETG Basic', material: 'PETG' });
+    expect(detectTrayMismatch(petg, spool('PLA+WOOD', '042f56'))?.type).toBe('material');
   });
 });
 
