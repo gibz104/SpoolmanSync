@@ -5,7 +5,7 @@ All notable changes to SpoolmanSync will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [2.2.0] - 2026-11-29
 
 ### Added
 - Suggested spools for a Bambu spool SpoolmanSync doesn't know yet (#104). Turn on **Suggest spools for new Bambu spools** in Settings. When a tray holds a Bambu spool whose RFID serial no spool has yet, its assign dialog lists the likely matches first: spools of the same material and color, from Bambu Lab or no vendor, that have no serial and are in no other tray. Picking one offers to save the serial to it right away, so from then on the spool is assigned automatically whenever it is loaded. SpoolmanSync checks the tray again before saving, and never takes a serial from another spool. The setting is off by default. Without it, or with **Assign only**, the serial is still saved after the spool's first print.
