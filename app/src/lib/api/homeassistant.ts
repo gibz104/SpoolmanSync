@@ -53,11 +53,37 @@ export interface HAPrinter {
   is_virtual?: boolean;  // True for user-defined virtual printers (dry boxes/dryers)
 }
 
+export interface HAAMSEnvironment {
+  /** Exact relative humidity (0-100%) from AMS 2 Pro/HT, Creality CFS, or linked HA sensor. */
+  humidity_percent?: number;
+  /** Bambu classic AMS humidity index (1 = wettest .. 5 = driest). */
+  humidity_index?: number;
+  /** Temperature reading in HA's configured unit (°C or °F). */
+  temperature?: number;
+  temperature_unit?: string;
+  /** AMS 2 Pro / AMS HT active drying state and remaining minutes. */
+  drying_active?: boolean;
+  drying_remaining_minutes?: number;
+  /** Backing HA entity IDs (for WebSocket drying-finish watch / diagnostics). */
+  humidity_entity_id?: string;
+  temperature_entity_id?: string;
+  drying_entity_id?: string;
+}
+
+export interface HASensorOption {
+  entity_id: string;
+  name: string;
+  state: string;
+  unit?: string;
+}
+
 export interface HAAMS {
   entity_id: string;
   name: string;
   ams_number: number;  // 1-4 for regular AMS, 33 for AMS 3H, 128+ for AMS HT
   trays: HATray[];
+  environment?: HAAMSEnvironment;
+  is_dryer?: boolean;
 }
 
 // HA Entity/Device Registry types (fetched via WebSocket API)
@@ -877,16 +903,85 @@ export class HomeAssistantClient {
           // it never falls through to the AMS HT path.
           const isAms3h = isAms3hDevice(childDevice);
           const amsNumber = isAms3h ? AMS_3H_NUMBER : parseAmsNumber(childDevice);
-          const humidityEntity = childEntities.find(e =>
-            getEffectiveTranslationKey(e) === 'humidity_index'
+          const humidityIndexEntity = pickBestEntity(
+            childEntities.filter(e => getEffectiveTranslationKey(e) === 'humidity_index'),
+            stateMap
+          );
+          const humidityPctEntity = pickBestEntity(
+            childEntities.filter(e => {
+              const key = getEffectiveTranslationKey(e);
+              if (key === 'humidity') return true;
+              const st = stateMap.get(e.entity_id);
+              return st?.attributes.device_class === 'humidity' && key !== 'humidity_index';
+            }),
+            stateMap
+          );
+          const tempEntity = pickBestEntity(
+            childEntities.filter(e => {
+              const key = getEffectiveTranslationKey(e);
+              if (key === 'ams_temp' || key === 'temperature') return true;
+              const st = stateMap.get(e.entity_id);
+              return st?.attributes.device_class === 'temperature';
+            }),
+            stateMap
+          );
+          const dryingEntity = pickBestEntity(
+            childEntities.filter(e => {
+              const key = getEffectiveTranslationKey(e);
+              return key === 'dry_time' || key === 'remaining_drying_time' || key === 'ams_drying_time' || key === 'drying_time';
+            }),
+            stateMap
           );
 
+          const environment: HAAMSEnvironment = {};
+          if (humidityPctEntity) {
+            const st = stateMap.get(humidityPctEntity.entity_id);
+            const val = parseFloat(st?.state ?? '');
+            if (Number.isFinite(val) && val >= 0 && val <= 100) {
+              environment.humidity_percent = Math.round(val);
+              environment.humidity_entity_id = humidityPctEntity.entity_id;
+            }
+          }
+          if (humidityIndexEntity) {
+            const st = stateMap.get(humidityIndexEntity.entity_id);
+            const val = parseInt(st?.state ?? '', 10);
+            if (Number.isFinite(val) && val >= 1 && val <= 5) {
+              environment.humidity_index = val;
+              if (!environment.humidity_entity_id) environment.humidity_entity_id = humidityIndexEntity.entity_id;
+            }
+          }
+          if (tempEntity) {
+            const st = stateMap.get(tempEntity.entity_id);
+            const val = parseFloat(st?.state ?? '');
+            if (Number.isFinite(val) && val > -50 && val < 200) {
+              environment.temperature = Math.round(val * 10) / 10;
+              environment.temperature_unit = typeof st?.attributes.unit_of_measurement === 'string'
+                ? st.attributes.unit_of_measurement
+                : '°C';
+              environment.temperature_entity_id = tempEntity.entity_id;
+            }
+          }
+          if (dryingEntity) {
+            environment.drying_entity_id = dryingEntity.entity_id;
+            const st = stateMap.get(dryingEntity.entity_id);
+            const val = parseFloat(st?.state ?? '');
+            if (Number.isFinite(val) && val > 0) {
+              environment.drying_active = true;
+              environment.drying_remaining_minutes = Math.round(val);
+            } else if (st && st.state !== 'unavailable' && st.state !== 'unknown') {
+              environment.drying_active = false;
+              environment.drying_remaining_minutes = 0;
+            }
+          }
+
+          const hasEnv = Object.keys(environment).length > 0;
           const ams: HAAMS = {
-            entity_id: humidityEntity?.entity_id || trayEntities[0].entity_id,
+            entity_id: humidityIndexEntity?.entity_id || humidityPctEntity?.entity_id || trayEntities[0].entity_id,
             // The AMS 3H keeps its own display name, not the numeric "AMS 33".
             name: isAms3h ? AMS_3H_NAME : amsNumber >= 128 ? `AMS HT${amsNumber > 128 ? ` ${amsNumber - 127}` : ''}` : `AMS ${amsNumber}`,
             ams_number: amsNumber,
             trays: [],
+            ...(hasEnv ? { environment } : {}),
           };
 
           for (const trayEntity of trayEntities) {
@@ -1114,10 +1209,34 @@ export class HomeAssistantClient {
       // Build HAAMS units from box map
       const amsUnits: HAAMS[] = [];
       for (const [boxNum, trays] of boxMap) {
-        // Find humidity entity for this box
+        // Find humidity and temperature entities for this CFS box
         const humidityEntity = allPrinterEntities.find(e =>
           e.entity_id.includes(`cfs_box_${boxNum}_humidity`)
         );
+        const tempEntity = allPrinterEntities.find(e =>
+          e.entity_id.includes(`cfs_box_${boxNum}_temp`)
+        );
+
+        const environment: HAAMSEnvironment = {};
+        if (humidityEntity) {
+          const st = stateMap.get(humidityEntity.entity_id);
+          const val = parseFloat(st?.state ?? '');
+          if (Number.isFinite(val) && val >= 0 && val <= 100) {
+            environment.humidity_percent = Math.round(val);
+            environment.humidity_entity_id = humidityEntity.entity_id;
+          }
+        }
+        if (tempEntity) {
+          const st = stateMap.get(tempEntity.entity_id);
+          const val = parseFloat(st?.state ?? '');
+          if (Number.isFinite(val) && val > -50 && val < 200) {
+            environment.temperature = Math.round(val * 10) / 10;
+            environment.temperature_unit = typeof st?.attributes.unit_of_measurement === 'string'
+              ? st.attributes.unit_of_measurement
+              : '°C';
+            environment.temperature_entity_id = tempEntity.entity_id;
+          }
+        }
 
         trays.sort((a, b) => a.tray_number - b.tray_number);
 
@@ -1126,6 +1245,7 @@ export class HomeAssistantClient {
           name: `CFS Box ${boxNum}`,
           ams_number: boxNum,
           trays,
+          ...(Object.keys(environment).length > 0 ? { environment } : {}),
         });
       }
       amsUnits.sort((a, b) => a.ams_number - b.ams_number);
@@ -1264,6 +1384,51 @@ export class HomeAssistantClient {
       method: 'POST',
       body: JSON.stringify(serviceData),
     });
+  }
+
+  /**
+   * List available `notify.<service>` targets registered in Home Assistant
+   * (e.g. mobile_app_pixel, pushover). Excludes internal non-push entries.
+   */
+  async getNotifyServices(): Promise<string[]> {
+    const domains = await this.fetch<Array<{ domain: string; services?: Record<string, unknown> }>>('/services');
+    const notifyDomain = domains.find((d) => d.domain === 'notify');
+    if (!notifyDomain?.services) return [];
+    const excluded = new Set(['persistent_notification', 'send_message']);
+    return Object.keys(notifyDomain.services)
+      .filter((name) => !excluded.has(name))
+      .sort((a, b) => a.localeCompare(b));
+  }
+
+  /**
+   * List Home Assistant humidity and temperature sensors for linking to Virtual
+   * Printers (dry boxes / dryers).
+   */
+  async getEnvironmentSensors(): Promise<{ humidity: HASensorOption[]; temperature: HASensorOption[] }> {
+    const states = await this.getStates();
+    const humidity: HASensorOption[] = [];
+    const temperature: HASensorOption[] = [];
+
+    for (const s of states) {
+      if (!s.entity_id.startsWith('sensor.')) continue;
+      const deviceClass = s.attributes.device_class;
+      const name = typeof s.attributes.friendly_name === 'string' && s.attributes.friendly_name.trim()
+        ? s.attributes.friendly_name.trim()
+        : s.entity_id;
+      const unit = typeof s.attributes.unit_of_measurement === 'string'
+        ? s.attributes.unit_of_measurement
+        : undefined;
+
+      if (deviceClass === 'humidity') {
+        humidity.push({ entity_id: s.entity_id, name, state: s.state, unit });
+      } else if (deviceClass === 'temperature') {
+        temperature.push({ entity_id: s.entity_id, name, state: s.state, unit });
+      }
+    }
+
+    humidity.sort((a, b) => a.name.localeCompare(b.name));
+    temperature.sort((a, b) => a.name.localeCompare(b.name));
+    return { humidity, temperature };
   }
 
   // ============================================
@@ -1521,7 +1686,8 @@ function getEffectiveTranslationKey(entity: EntityRegistryEntry): string | null 
   const knownKeys = [
     'print_status', 'print_weight', 'print_progress', 'print_length', 'subtask_name', 'gcode_file',
     'tray_1', 'tray_2', 'tray_3', 'tray_4', 'tray_5', 'tray_6', 'tray_7', 'tray_8', 'tray_9',
-    'external_spool', 'humidity_index', 'active_tray', 'stage',
+    'external_spool', 'humidity_index', 'humidity', 'ams_temp', 'dry_time', 'remaining_drying_time',
+    'active_tray', 'stage',
   ];
   for (const key of knownKeys) {
     if (entity.unique_id.endsWith(`_${key}`)) return key;

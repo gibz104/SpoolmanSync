@@ -1,11 +1,14 @@
 'use client';
 
-import { ChevronDown, ChevronUp } from 'lucide-react';
+import { ChevronDown, ChevronUp, Droplets, Flame, Thermometer } from 'lucide-react';
 import { Button } from '@/components/ui/button';
+import { Badge } from '@/components/ui/badge';
 import { Card, CardAction, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { TraySlot } from './tray-slot';
 import type { HATray } from '@/lib/api/homeassistant';
 import type { Spool } from '@/lib/api/spoolman';
+import type { SpoolMoistureWarning, UnitMoistureSummary } from '@/lib/moisture';
+import type { RunoutWarning } from '@/lib/runout-guard';
 
 interface MismatchInfo {
   type: 'material' | 'color' | 'both';
@@ -24,12 +27,15 @@ interface TrayWithSpool extends HATray {
   assigned_spool?: Spool;
   mismatch?: MismatchInfo;
   suggested_spool_ids?: number[];
+  can_sync_to_printer?: boolean;
 }
 
 interface AMSWithSpools {
   entity_id: string;
   name: string;
   trays: TrayWithSpool[];
+  moisture?: UnitMoistureSummary;
+  is_dryer?: boolean;
 }
 
 interface PrinterWithSpools {
@@ -45,12 +51,37 @@ interface PrinterCardProps {
   spools: Spool[];
   onSpoolAssign: (trayId: string, spoolId: number, saveSerial?: boolean) => void;
   onSpoolUnassign: (spoolId: number) => void;
+  onSyncToPrinter?: (trayId: string, spoolId: number) => Promise<void>;
+  onMarkDried?: (spoolId: number) => Promise<void>;
+  runoutWarnings?: RunoutWarning[];
   showSpoolLocation?: boolean;
   /** Buttons to move the printer up or down the dashboard; a missing handler disables its button. */
   reorder?: { onMoveUp?: () => void; onMoveDown?: () => void };
 }
 
-export function PrinterCard({ printer, spools, onSpoolAssign, onSpoolUnassign, showSpoolLocation, reorder }: PrinterCardProps) {
+function moisturePillClasses(level: UnitMoistureSummary['level']): string {
+  if (level === 'wet') {
+    return 'bg-amber-100 text-amber-800 border-amber-300 dark:bg-amber-900/30 dark:text-amber-300 dark:border-amber-700';
+  }
+  if (level === 'moderate') {
+    return 'bg-blue-50 text-blue-700 border-blue-200 dark:bg-blue-950/40 dark:text-blue-300 dark:border-blue-800';
+  }
+  return 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-300 dark:border-emerald-800';
+}
+
+export function PrinterCard({
+  printer,
+  spools,
+  onSpoolAssign,
+  onSpoolUnassign,
+  onSyncToPrinter,
+  onMarkDried,
+  runoutWarnings = [],
+  showSpoolLocation,
+  reorder,
+}: PrinterCardProps) {
+  const runoutByTray = new Map(runoutWarnings.map((w) => [w.trayKey, w]));
+
   return (
     <Card className="w-full">
       <CardHeader className="pb-3">
@@ -86,28 +117,79 @@ export function PrinterCard({ printer, spools, onSpoolAssign, onSpoolUnassign, s
         )}
       </CardHeader>
       <CardContent className="space-y-6">
-        {printer.ams_units.map((ams) => (
-          <div key={ams.entity_id} className="space-y-3">
-            <h4 className="text-sm font-medium text-muted-foreground">
-              {ams.name}
-            </h4>
-            <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
-              {ams.trays.map((tray) => (
-                <TraySlot
-                  key={tray.entity_id}
-                  tray={tray}
-                  assignedSpool={tray.assigned_spool}
-                  spools={spools}
-                  onAssign={(spoolId, saveSerial) => onSpoolAssign(tray.unique_id || tray.entity_id, spoolId, saveSerial)}
-                  onUnassign={onSpoolUnassign}
-                  mismatch={tray.mismatch}
-                  showLocation={showSpoolLocation}
-                  suggestedSpoolIds={tray.suggested_spool_ids}
-                />
-              ))}
+        {printer.ams_units.map((ams) => {
+          const moistureByTray = new Map<string, SpoolMoistureWarning>(
+            (ams.moisture?.warnings ?? []).map((w) => [w.trayKey, w])
+          );
+          return (
+            <div key={ams.entity_id} className="space-y-3">
+              <div className="flex flex-wrap items-center gap-2">
+                <h4 className="text-sm font-medium text-muted-foreground">
+                  {ams.name}
+                </h4>
+                {ams.is_dryer && (
+                  <Badge variant="outline" className="text-[11px] font-normal gap-1 py-0">
+                    <Flame className="h-3 w-3 text-orange-500" />
+                    Dryer
+                  </Badge>
+                )}
+                {ams.moisture && (ams.moisture.humidityLabel || ams.moisture.temperatureLabel) && (
+                  <span
+                    className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[11px] font-medium ${moisturePillClasses(ams.moisture.level)}`}
+                    title={ams.moisture.warningSummary || 'AMS / dry-box environment'}
+                  >
+                    {ams.moisture.humidityLabel && (
+                      <span className="inline-flex items-center gap-0.5">
+                        <Droplets className="h-3 w-3" />
+                        {ams.moisture.humidityLabel}
+                      </span>
+                    )}
+                    {ams.moisture.humidityLabel && ams.moisture.temperatureLabel && (
+                      <span aria-hidden className="opacity-50">·</span>
+                    )}
+                    {ams.moisture.temperatureLabel && (
+                      <span className="inline-flex items-center gap-0.5">
+                        <Thermometer className="h-3 w-3" />
+                        {ams.moisture.temperatureLabel}
+                      </span>
+                    )}
+                    {ams.moisture.warnings.length > 0 && (
+                      <span className="ml-0.5 font-semibold">• Check desiccant</span>
+                    )}
+                  </span>
+                )}
+                {ams.moisture?.dryingLabel && (
+                  <span className="inline-flex items-center gap-1 rounded-full border border-orange-300 bg-orange-100 px-2 py-0.5 text-[11px] font-medium text-orange-800 dark:border-orange-700 dark:bg-orange-900/30 dark:text-orange-300">
+                    <Flame className="h-3 w-3" />
+                    {ams.moisture.dryingLabel}
+                  </span>
+                )}
+              </div>
+              <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+                {ams.trays.map((tray) => {
+                  const trayKey = tray.unique_id || tray.entity_id;
+                  return (
+                    <TraySlot
+                      key={tray.entity_id}
+                      tray={tray}
+                      assignedSpool={tray.assigned_spool}
+                      spools={spools}
+                      onAssign={(spoolId, saveSerial) => onSpoolAssign(trayKey, spoolId, saveSerial)}
+                      onUnassign={onSpoolUnassign}
+                      onSyncToPrinter={tray.can_sync_to_printer && onSyncToPrinter ? (spoolId) => onSyncToPrinter(trayKey, spoolId) : undefined}
+                      onMarkDried={onMarkDried}
+                      mismatch={tray.mismatch}
+                      runoutWarning={runoutByTray.get(trayKey)}
+                      moistureWarning={moistureByTray.get(trayKey)}
+                      showLocation={showSpoolLocation}
+                      suggestedSpoolIds={tray.suggested_spool_ids}
+                    />
+                  );
+                })}
+              </div>
             </div>
-          </div>
-        ))}
+          );
+        })}
 
         {/* External spool slots - only show if discovered in HA */}
         {printer.external_spools.length > 0 && (
@@ -116,20 +198,24 @@ export function PrinterCard({ printer, spools, onSpoolAssign, onSpoolUnassign, s
               {printer.external_spools.length > 1 ? 'External Spools' : 'External Spool'}
             </h4>
             <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
-              {printer.external_spools.map((extSpool) => (
-                <TraySlot
-                  key={extSpool.entity_id}
-                  tray={extSpool}
-                  assignedSpool={extSpool.assigned_spool}
-                  spools={spools}
-                  onAssign={(spoolId, saveSerial) => {
-                    onSpoolAssign(extSpool.unique_id || extSpool.entity_id, spoolId, saveSerial);
-                  }}
-                  onUnassign={onSpoolUnassign}
-                  showLocation={showSpoolLocation}
-                  suggestedSpoolIds={extSpool.suggested_spool_ids}
-                />
-              ))}
+              {printer.external_spools.map((extSpool) => {
+                const trayKey = extSpool.unique_id || extSpool.entity_id;
+                return (
+                  <TraySlot
+                    key={extSpool.entity_id}
+                    tray={extSpool}
+                    assignedSpool={extSpool.assigned_spool}
+                    spools={spools}
+                    onAssign={(spoolId, saveSerial) => onSpoolAssign(trayKey, spoolId, saveSerial)}
+                    onUnassign={onSpoolUnassign}
+                    onSyncToPrinter={extSpool.can_sync_to_printer && onSyncToPrinter ? (spoolId) => onSyncToPrinter(trayKey, spoolId) : undefined}
+                    onMarkDried={onMarkDried}
+                    runoutWarning={runoutByTray.get(trayKey)}
+                    showLocation={showSpoolLocation}
+                    suggestedSpoolIds={extSpool.suggested_spool_ids}
+                  />
+                );
+              })}
             </div>
           </div>
         )}

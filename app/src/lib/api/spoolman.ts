@@ -21,6 +21,9 @@ export interface Filament {
   density: number;
   diameter: number;
   weight?: number;
+  settings_extruder_temp?: number | null;
+  settings_bed_temp?: number | null;
+  extra?: Record<string, string>;
 }
 
 export interface Spool {
@@ -650,6 +653,30 @@ export class SpoolmanClient {
       body: JSON.stringify({
         name,
         field_type: fieldType,
+      }),
+    });
+  }
+
+  /**
+   * Ensure the optional `last_dried` extra field exists on Spoolman spools.
+   * Called lazily only when a user or dryer actually stamps a drying date.
+   */
+  async ensureLastDriedFieldExist(): Promise<void> {
+    const existingFields = await this.getSpoolExtraFields();
+    if (!existingFields.some((f) => f.key === 'last_dried')) {
+      await this.createSpoolExtraField('last_dried', 'Last Dried', 'datetime');
+    }
+  }
+
+  /**
+   * Record when a spool was last dried in Spoolman's `extra.last_dried` field.
+   */
+  async markSpoolDried(spoolId: number, driedAt: string = new Date().toISOString()): Promise<Spool> {
+    await this.ensureLastDriedFieldExist();
+    return this.fetch<Spool>(`/spool/${positiveId(spoolId, 'spool ID')}`, {
+      method: 'PATCH',
+      body: JSON.stringify({
+        extra: await this.extraPatch(spoolId, { last_dried: JSON.stringify(driedAt) }),
       }),
     });
   }

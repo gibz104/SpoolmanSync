@@ -16,6 +16,12 @@ export interface TrayWatch {
   external: boolean;
 }
 
+export interface AmsDryingWatch {
+  amsName: string;
+  entityId: string;
+  trayKeys: string[];
+}
+
 export interface PrinterWatch {
   prefix: string;
   name: string;
@@ -36,6 +42,8 @@ export interface PrinterWatch {
   stage?: string;
   /** Creality: used_material_length (cm), for integration versions whose status lacks the counter. */
   usedLength?: string;
+  /** Bambu AMS 2 Pro / AMS HT drying-time sensors for auto-stamping `last_dried` on finish. */
+  amsDrying?: AmsDryingWatch[];
   trays: TrayWatch[];
   /**
    * ha-bambulab's names for trays in print_weight's attributes ("AMS 1 Tray 2"),
@@ -48,20 +56,30 @@ export interface PrinterWatch {
 export function watchFor(printer: HAPrinter): PrinterWatch | null {
   if (printer.brand !== 'bambu_lab' && printer.brand !== 'creality') return null;
   const trays: TrayWatch[] = [];
+  const amsDrying: AmsDryingWatch[] = [];
   const slicerNames: Record<string, string> = {};
   const name = (slicer: string, key: string) => {
     slicerNames[slicer] = slicer in slicerNames && slicerNames[slicer] !== key ? '' : key;
   };
 
   for (const ams of printer.ams_units) {
+    const amsTrayKeys: string[] = [];
     for (const tray of ams.trays) {
       const key = tray.unique_id || tray.entity_id;
+      amsTrayKeys.push(key);
       trays.push({ key, entityId: tray.entity_id, label: `${ams.name} ${printer.brand === 'creality' ? 'Slot' : 'Tray'} ${tray.tray_number}`, external: false });
       // ha-bambulab names the trays of AMS 1-4 and each AMS HT in print_weight's
       // attributes, but not an AMS 3H's (as of 2.4): with no split to settle
       // to, a print from one is billed by which tray fed when.
       if (ams.ams_number >= 128) name(`AMS HT ${ams.ams_number - 127}`, key);
       else if (ams.ams_number <= 4) name(`AMS ${ams.ams_number} Tray ${tray.tray_number}`, key);
+    }
+    if (ams.environment?.drying_entity_id && amsTrayKeys.length > 0) {
+      amsDrying.push({
+        amsName: ams.name,
+        entityId: ams.environment.drying_entity_id,
+        trayKeys: amsTrayKeys,
+      });
     }
   }
   for (const ext of printer.external_spools) {
@@ -88,6 +106,7 @@ export function watchFor(printer: HAPrinter): PrinterWatch | null {
     skipped: printer.skipped_objects_entity,
     stage: printer.current_stage_entity,
     usedLength: printer.used_material_entity,
+    ...(amsDrying.length > 0 ? { amsDrying } : {}),
     trays,
     slicerNames,
   };
@@ -98,5 +117,6 @@ export function watchedEntities(watches: PrinterWatch[]): string[] {
   return [...new Set(watches.flatMap(w => [
     w.status, w.progress, w.weight, w.jobName, w.gcodeFile, w.skipped, w.stage, w.usedLength,
     ...w.trays.map(t => t.entityId),
+    ...(w.amsDrying ?? []).map(d => d.entityId),
   ].filter((id): id is string => !!id)))];
 }

@@ -43,6 +43,8 @@ export const spoolEvents = processGlobal('events', () => new EventEmitter());
 export const SPOOL_UPDATED = 'spool_updated';
 export const ACTIVITY_LOG_CREATED = 'activity_log_created';
 export const ALERT_UPDATED = 'alert_updated';
+export const RUNOUT_WARNING_UPDATED = 'runout_warning_updated';
+export const HUMIDITY_ALERT_UPDATED = 'humidity_alert_updated';
 
 export interface SpoolUpdateEvent {
   type: 'usage' | 'assign' | 'unassign' | 'tray_change';

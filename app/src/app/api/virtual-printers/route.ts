@@ -9,9 +9,11 @@ import {
   rekeyVirtualAssignments,
   migrateVirtualKeys,
   withVirtualLock,
+  sanitizeSensorEntityId,
   VirtualPrinter,
   VirtualSlot,
 } from '@/lib/virtual-printers';
+import { HomeAssistantClient, type HASensorOption } from '@/lib/api/homeassistant';
 import { SpoolmanClient } from '@/lib/api/spoolman';
 import { createActivityLog } from '@/lib/activity-log';
 import { isLocationSyncEnabled, applyLocationSync, virtualLocationLabel } from '@/lib/spool-location';
@@ -58,12 +60,23 @@ async function unassignKeys(client: SpoolmanClient, keys: string[]): Promise<voi
   }
 }
 
-export async function GET() {
+export async function GET(request: NextRequest) {
   try {
     const client = await getSpoolmanClient();
     if (client) await withVirtualLock(() => migrateVirtualKeys(client));
     const virtualPrinters = await getVirtualPrinters();
-    return NextResponse.json({ virtualPrinters });
+
+    let haSensors: { humidity: HASensorOption[]; temperature: HASensorOption[] } | undefined;
+    if (request.nextUrl.searchParams.get('includeSensors') === 'true') {
+      try {
+        const ha = await HomeAssistantClient.fromConnection();
+        if (ha) haSensors = await ha.getEnvironmentSensors();
+      } catch (err) {
+        console.warn('Could not fetch Home Assistant environment sensors:', err);
+      }
+    }
+
+    return NextResponse.json({ virtualPrinters, ...(haSensors ? { haSensors } : {}) });
   } catch (error) {
     console.error('Error fetching virtual printers:', error);
     return NextResponse.json({ error: 'Failed to fetch virtual printers' }, { status: 500 });
@@ -92,7 +105,17 @@ export async function POST(request: NextRequest) {
       }
 
       const slots: VirtualSlot[] = Array.from({ length: slotCount }, (_, i) => ({ id: randomUUID(), number: i + 1 }));
-      const printer: VirtualPrinter = { id: randomUUID(), name, slots };
+      const humidityEntityId = sanitizeSensorEntityId(body.humidityEntityId);
+      const temperatureEntityId = sanitizeSensorEntityId(body.temperatureEntityId);
+      const isDryer = body.isDryer === true ? true : undefined;
+      const printer: VirtualPrinter = {
+        id: randomUUID(),
+        name,
+        slots,
+        ...(humidityEntityId ? { humidityEntityId } : {}),
+        ...(temperatureEntityId ? { temperatureEntityId } : {}),
+        ...(isDryer ? { isDryer } : {}),
+      };
       printers.push(printer);
       await saveVirtualPrinters(printers);
 
@@ -179,6 +202,22 @@ export async function PATCH(request: NextRequest) {
           await unassignKeys(client, [virtualSlotKey(printer.name, slotNumber)]);
           printer.slots = printer.slots.filter((s) => s.number !== slotNumber);
         }
+      }
+
+      // Optional linked HA sensors and active-dryer flag
+      if ('humidityEntityId' in body) {
+        const clean = sanitizeSensorEntityId(body.humidityEntityId);
+        if (clean) printer.humidityEntityId = clean;
+        else delete printer.humidityEntityId;
+      }
+      if ('temperatureEntityId' in body) {
+        const clean = sanitizeSensorEntityId(body.temperatureEntityId);
+        if (clean) printer.temperatureEntityId = clean;
+        else delete printer.temperatureEntityId;
+      }
+      if (typeof body.isDryer === 'boolean') {
+        if (body.isDryer) printer.isDryer = true;
+        else delete printer.isDryer;
       }
 
       await saveVirtualPrinters(printers);

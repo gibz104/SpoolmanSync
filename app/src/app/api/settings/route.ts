@@ -22,6 +22,7 @@ import {
   rememberGranularity,
 } from '@/lib/spool-location';
 import { SUGGEST_SPOOLS_KEY } from '@/lib/spool-suggestions';
+import { BAMBU_WRITEBACK_KEY } from '@/lib/bambu-writeback';
 
 export async function GET() {
   try {
@@ -63,6 +64,7 @@ export async function GET() {
       const neverAutoClearSetting = await prisma.settings.findUnique({ where: { key: 'never_auto_clear_tray' } });
       const ignoreColorSetting = await prisma.settings.findUnique({ where: { key: 'ignore_color_mismatch' } });
       const suggestSpoolsSetting = await prisma.settings.findUnique({ where: { key: SUGGEST_SPOOLS_KEY } });
+      const bambuWritebackSetting = await prisma.settings.findUnique({ where: { key: BAMBU_WRITEBACK_KEY } });
       const syncLocationSetting = await prisma.settings.findUnique({ where: { key: 'sync_spoolman_location' } });
       const unassignedLocationSetting = await prisma.settings.findUnique({ where: { key: UNASSIGNED_LOCATION_KEY } });
       const locationGranularitySetting = await prisma.settings.findUnique({ where: { key: LOCATION_GRANULARITY_KEY } });
@@ -85,6 +87,7 @@ export async function GET() {
         neverAutoClearTray: neverAutoClearSetting?.value === 'true',
         ignoreColorMismatch: ignoreColorSetting?.value === 'true',
         suggestSpoolsForSerial: suggestSpoolsSetting?.value === 'true',
+        bambuFilamentWriteback: bambuWritebackSetting?.value === 'true',
         syncSpoolmanLocation: syncLocationSetting?.value === 'true',
         unassignedSpoolLocation: unassignedLocationSetting?.value ?? '',
         locationGranularity: parseLocationGranularity(locationGranularitySetting?.value),
@@ -276,6 +279,7 @@ export async function GET() {
     const neverAutoClearSetting = await prisma.settings.findUnique({ where: { key: 'never_auto_clear_tray' } });
     const ignoreColorSetting = await prisma.settings.findUnique({ where: { key: 'ignore_color_mismatch' } });
     const suggestSpoolsSetting = await prisma.settings.findUnique({ where: { key: SUGGEST_SPOOLS_KEY } });
+    const bambuWritebackSetting = await prisma.settings.findUnique({ where: { key: BAMBU_WRITEBACK_KEY } });
     const syncLocationSetting = await prisma.settings.findUnique({ where: { key: 'sync_spoolman_location' } });
     const unassignedLocationSetting = await prisma.settings.findUnique({ where: { key: UNASSIGNED_LOCATION_KEY } });
     const locationGranularitySetting = await prisma.settings.findUnique({ where: { key: LOCATION_GRANULARITY_KEY } });
@@ -294,6 +298,7 @@ export async function GET() {
       neverAutoClearTray: neverAutoClearSetting?.value === 'true',
       ignoreColorMismatch: ignoreColorSetting?.value === 'true',
       suggestSpoolsForSerial: suggestSpoolsSetting?.value === 'true',
+      bambuFilamentWriteback: bambuWritebackSetting?.value === 'true',
       syncSpoolmanLocation: syncLocationSetting?.value === 'true',
       unassignedSpoolLocation: unassignedLocationSetting?.value ?? '',
       locationGranularity: parseLocationGranularity(locationGranularitySetting?.value),
@@ -489,6 +494,18 @@ export async function POST(request: NextRequest) {
       await prisma.settings.upsert({
         where: { key: SUGGEST_SPOOLS_KEY },
         create: { key: SUGGEST_SPOOLS_KEY, value: String(enabled) },
+        update: { value: String(enabled) },
+      });
+      return NextResponse.json({ success: true });
+    }
+
+    if (type === BAMBU_WRITEBACK_KEY) {
+      // Push assigned spool material, color, and nozzle temps to non-RFID Bambu
+      // Lab AMS/external trays via HA's bambu_lab.set_filament service. Off by default.
+      const enabled = body.enabled === true;
+      await prisma.settings.upsert({
+        where: { key: BAMBU_WRITEBACK_KEY },
+        create: { key: BAMBU_WRITEBACK_KEY, value: String(enabled) },
         update: { value: String(enabled) },
       });
       return NextResponse.json({ success: true });

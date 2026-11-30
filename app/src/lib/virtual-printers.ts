@@ -22,8 +22,9 @@
  */
 import { randomUUID } from 'crypto';
 import prisma from '@/lib/db';
-import type { HAPrinter, HATray } from '@/lib/api/homeassistant';
+import type { HAAMSEnvironment, HAPrinter, HAState, HATray } from '@/lib/api/homeassistant';
 import { SpoolmanClient } from '@/lib/api/spoolman';
+import { isPathSegment } from '@/lib/url-safety';
 
 export const VIRTUAL_PRINTERS_KEY = 'virtual_printers';
 export const VIRTUAL_KEY_PREFIX = 'virtual_';
@@ -39,6 +40,21 @@ export interface VirtualPrinter {
   id: string;
   name: string;
   slots: VirtualSlot[];
+  /** Optional HA humidity sensor entity_id (e.g. sensor.drybox_a_humidity). */
+  humidityEntityId?: string;
+  /** Optional HA temperature sensor entity_id (e.g. sensor.drybox_a_temperature). */
+  temperatureEntityId?: string;
+  /** When true, moving a spool out of this unit stamps Spoolman's `extra.last_dried`. */
+  isDryer?: boolean;
+}
+
+/** Validate an optional HA sensor entity_id for a virtual printer. */
+export function sanitizeSensorEntityId(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (!trimmed.startsWith('sensor.') || !isPathSegment(trimmed)) return undefined;
+  return trimmed;
 }
 
 /**
@@ -94,11 +110,19 @@ export async function getVirtualPrinters(): Promise<VirtualPrinter[]> {
     if (!Array.isArray(parsed)) return [];
     return parsed
       .filter((p): p is Record<string, unknown> => !!p && typeof p === 'object' && typeof p.id === 'string' && typeof p.name === 'string')
-      .map((p) => ({
-        id: p.id as string,
-        name: p.name as string,
-        slots: normalizeSlots(p.slots),
-      }));
+      .map((p) => {
+        const humidityEntityId = sanitizeSensorEntityId(p.humidityEntityId);
+        const temperatureEntityId = sanitizeSensorEntityId(p.temperatureEntityId);
+        const isDryer = p.isDryer === true ? true : undefined;
+        return {
+          id: p.id as string,
+          name: p.name as string,
+          slots: normalizeSlots(p.slots),
+          ...(humidityEntityId ? { humidityEntityId } : {}),
+          ...(temperatureEntityId ? { temperatureEntityId } : {}),
+          ...(isDryer ? { isDryer } : {}),
+        };
+      });
   } catch {
     return [];
   }
@@ -235,18 +259,58 @@ export async function migrateVirtualKeys(client: SpoolmanClient): Promise<void> 
 }
 
 /**
+ * Return the virtual printer if `trayKey` belongs to one marked `isDryer: true`,
+ * else null. Used to auto-stamp `extra.last_dried` when a spool leaves a dryer.
+ */
+export function findVirtualDryerForKey(trayKey: string | null | undefined, printers: VirtualPrinter[]): VirtualPrinter | null {
+  if (!trayKey) return null;
+  for (const vp of printers) {
+    if (!vp.isDryer) continue;
+    for (const slot of vp.slots) {
+      if (virtualSlotKey(vp.name, slot.number) === trayKey) return vp;
+    }
+  }
+  return null;
+}
+
+/**
  * Convert virtual printers into HAPrinter-shaped objects so they can be merged
  * into the dashboard's printer list and reuse the existing PrinterCard / TraySlot
  * rendering and assignment flow. Each slot becomes a "Tray N" keyed by its
- * friendly assignment key.
+ * friendly assignment key. Optional HA states hydrate linked humidity/temperature sensors.
  */
-export function virtualPrintersToHAPrinters(printers: VirtualPrinter[]): HAPrinter[] {
+export function virtualPrintersToHAPrinters(
+  printers: VirtualPrinter[],
+  haStateMap?: Map<string, HAState>
+): HAPrinter[] {
   return printers.map((vp) => {
     const trays: HATray[] = vp.slots.map((slot) => ({
       entity_id: virtualSlotKey(vp.name, slot.number),
       unique_id: virtualSlotKey(vp.name, slot.number),
       tray_number: slot.number,
     }));
+
+    const environment: HAAMSEnvironment = {};
+    if (vp.humidityEntityId && haStateMap) {
+      const st = haStateMap.get(vp.humidityEntityId);
+      const val = parseFloat(st?.state ?? '');
+      if (Number.isFinite(val) && val >= 0 && val <= 100) {
+        environment.humidity_percent = Math.round(val);
+        environment.humidity_entity_id = vp.humidityEntityId;
+      }
+    }
+    if (vp.temperatureEntityId && haStateMap) {
+      const st = haStateMap.get(vp.temperatureEntityId);
+      const val = parseFloat(st?.state ?? '');
+      if (Number.isFinite(val) && val > -50 && val < 200) {
+        environment.temperature = Math.round(val * 10) / 10;
+        environment.temperature_unit = typeof st?.attributes.unit_of_measurement === 'string'
+          ? st.attributes.unit_of_measurement
+          : '°C';
+        environment.temperature_entity_id = vp.temperatureEntityId;
+      }
+    }
+    const hasEnv = Object.keys(environment).length > 0;
 
     return {
       brand: 'virtual',
@@ -256,7 +320,14 @@ export function virtualPrintersToHAPrinters(printers: VirtualPrinter[]): HAPrint
       state: 'idle',
       prefix: `virtual_${vp.id}`,
       ams_units: trays.length > 0
-        ? [{ entity_id: `${VIRTUAL_KEY_PREFIX}${vp.id}_slots`, name: vp.name, ams_number: 1, trays }]
+        ? [{
+            entity_id: `${VIRTUAL_KEY_PREFIX}${vp.id}_slots`,
+            name: vp.name,
+            ams_number: 1,
+            trays,
+            ...(hasEnv ? { environment } : {}),
+            ...(vp.isDryer ? { is_dryer: true } : {}),
+          }]
         : [],
       external_spools: [],
     };

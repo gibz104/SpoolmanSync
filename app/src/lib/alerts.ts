@@ -1,9 +1,9 @@
 import prisma from '@/lib/db';
 import { SpoolmanClient, Spool } from '@/lib/api/spoolman';
-import { HomeAssistantClient } from '@/lib/api/homeassistant';
 import { createActivityLog } from '@/lib/activity-log';
 import { spoolEvents, ALERT_UPDATED } from '@/lib/events';
 import { processGlobal } from '@/lib/process-global';
+import { dispatchNotification, dismissPersistentNotification } from '@/lib/notifications';
 
 export type ThresholdType = 'percentage' | 'grams';
 export type GroupingStrategy = 'material' | 'material_name' | 'material_name_vendor';
@@ -291,41 +291,37 @@ async function runCheck(): Promise<ActiveAlert[]> {
 
 async function sendHANotifications(alerts: ActiveAlert[]): Promise<void> {
   if (alerts.length === 0) return;
-  try {
-    const ha = await HomeAssistantClient.fromConnection();
-    if (!ha) return;
+  for (const alert of alerts) {
+    const notificationId = `${HA_NOTIFICATION_PREFIX}${sanitizeForNotificationId(alert.groupKey)}`;
+    const remaining = alert.lowestPercentage > 0
+      ? `${alert.lowestRemaining}g (${alert.lowestPercentage}%)`
+      : `${alert.lowestRemaining}g`;
+    const message = `Your last ${alert.groupLabel} spool has ${remaining} remaining. Time to reorder!`;
 
-    for (const alert of alerts) {
-      const notificationId = `${HA_NOTIFICATION_PREFIX}${sanitizeForNotificationId(alert.groupKey)}`;
-      const remaining = alert.lowestPercentage > 0
-        ? `${alert.lowestRemaining}g (${alert.lowestPercentage}%)`
-        : `${alert.lowestRemaining}g`;
-      const message = `Your last ${alert.groupLabel} spool has ${remaining} remaining. Time to reorder!`;
-
-      await ha.callService('persistent_notification', 'create', {
+    try {
+      await dispatchNotification({
+        id: notificationId,
         title: `Low Filament: ${alert.groupLabel}`,
         message,
-        notification_id: notificationId,
+        severity: 'warning',
+        category: 'low_filament',
+        details: {
+          groupKey: alert.groupKey,
+          groupLabel: alert.groupLabel,
+          lowestRemaining: alert.lowestRemaining,
+          lowestPercentage: alert.lowestPercentage,
+        },
       });
+    } catch (err) {
+      console.error('Failed to send low filament notifications:', err);
     }
-  } catch (err) {
-    console.error('Failed to send HA notifications:', err);
   }
 }
 
 async function dismissHANotifications(alerts: ActiveAlert[]): Promise<void> {
   if (alerts.length === 0) return;
-  try {
-    const ha = await HomeAssistantClient.fromConnection();
-    if (!ha) return;
-
-    for (const alert of alerts) {
-      const notificationId = `${HA_NOTIFICATION_PREFIX}${sanitizeForNotificationId(alert.groupKey)}`;
-      await ha.callService('persistent_notification', 'dismiss', {
-        notification_id: notificationId,
-      });
-    }
-  } catch (err) {
-    console.error('Failed to dismiss HA notifications:', err);
+  for (const alert of alerts) {
+    const notificationId = `${HA_NOTIFICATION_PREFIX}${sanitizeForNotificationId(alert.groupKey)}`;
+    await dismissPersistentNotification(notificationId);
   }
 }

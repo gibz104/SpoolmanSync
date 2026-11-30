@@ -10,6 +10,8 @@ import { SUGGEST_SPOOLS_KEY, suggestSpoolsForTray } from '@/lib/spool-suggestion
 import { reconcileSpoolLocations } from '@/lib/spool-location';
 import { filterHiddenPrinters } from '@/lib/hidden-printers';
 import { PRINTER_ORDER_KEY, parsePrinterOrder, sortPrinters } from '@/lib/printer-order';
+import { isTrayWritebackEligible } from '@/lib/bambu-writeback';
+import { evaluateUnitMoisture, getMoistureConfig, syncHumidityAlerts, type EnrichedPrinterForMoisture } from '@/lib/moisture';
 
 export async function GET() {
   try {
@@ -27,10 +29,19 @@ export async function GET() {
     const printers = filterHiddenPrinters(allPrinters, hiddenPrintersList);
 
     // Merge in user-defined virtual printers (dry boxes / dryers, issue #67).
-    // They have no HA entity and no automation record, so they're enriched with
-    // spool data below and rendered like any printer, but are skipped by the
-    // staleness check and never receive usage webhooks.
-    const virtualPrinters = virtualPrintersToHAPrinters(await getVirtualPrinters());
+    // They have no HA printer entity and no automation record, so they're enriched
+    // with spool data (and any linked HA humidity/temperature sensors) below.
+    const storedVirtualPrinters = await getVirtualPrinters();
+    let virtualSensorStates: Map<string, Awaited<ReturnType<typeof haClient.getStates>>[number]> | undefined;
+    if (storedVirtualPrinters.some((vp) => vp.humidityEntityId || vp.temperatureEntityId)) {
+      try {
+        const states = await haClient.getStates();
+        virtualSensorStates = new Map(states.map((s) => [s.entity_id, s]));
+      } catch (err) {
+        console.warn('Could not read HA sensor states for virtual printers:', err);
+      }
+    }
+    const virtualPrinters = virtualPrintersToHAPrinters(storedVirtualPrinters, virtualSensorStates);
     printers.push(...virtualPrinters);
 
     // If Spoolman is configured, enrich with spool data
@@ -137,17 +148,24 @@ export async function GET() {
       // yet, listed first in the tray's assignment dialog (issue #104).
       const suggestSetting = await prisma.settings.findUnique({ where: { key: SUGGEST_SPOOLS_KEY } });
       const suggest = suggestSetting?.value === 'true';
+      const moistureConfig = await getMoistureConfig();
 
-      // Enrich printer data with spool info and mismatch detection
-      // Match by unique_id (stable across entity renames)
+      // Enrich printer data with spool info, mismatch detection, Bambu write-back
+      // eligibility, and per-unit moisture summaries.
       for (const printer of printers) {
         for (const ams of printer.ams_units) {
+          const assignedInUnit: Array<{ trayKey: string; spool: typeof spools[0] }> = [];
           for (const tray of ams.trays) {
+            const trayKey = tray.unique_id || tray.entity_id;
             const assignedSpool = tray.unique_id ? traySpoolMap.get(tray.unique_id) : traySpoolMap.get(tray.entity_id);
             const trayRecord = tray as unknown as Record<string, unknown>;
+            if (isTrayWritebackEligible(printer, tray)) {
+              trayRecord.can_sync_to_printer = true;
+            }
 
             if (assignedSpool) {
               trayRecord.assigned_spool = assignedSpool;
+              assignedInUnit.push({ trayKey, spool: assignedSpool });
 
               const mismatch = detectTrayMismatch(tray, assignedSpool, { brand: printer.brand, ignoreColor });
               if (mismatch) {
@@ -155,14 +173,22 @@ export async function GET() {
               }
             }
             if (suggest) {
-              const suggested = suggestSpoolsForTray(tray, tray.unique_id || tray.entity_id, printer.brand, spools);
+              const suggested = suggestSpoolsForTray(tray, trayKey, printer.brand, spools);
               if (suggested.length > 0) trayRecord.suggested_spool_ids = suggested.map(s => s.id);
             }
+          }
+
+          const moisture = evaluateUnitMoisture(ams.environment, assignedInUnit, moistureConfig.overrideMaxHumidity);
+          if (moisture) {
+            (ams as unknown as Record<string, unknown>).moisture = moisture;
           }
         }
         for (const extSpool of printer.external_spools) {
           const assignedSpool = extSpool.unique_id ? traySpoolMap.get(extSpool.unique_id) : traySpoolMap.get(extSpool.entity_id);
           const extRecord = extSpool as unknown as Record<string, unknown>;
+          if (isTrayWritebackEligible(printer, extSpool)) {
+            extRecord.can_sync_to_printer = true;
+          }
           if (assignedSpool) {
             extRecord.assigned_spool = assignedSpool;
           }
@@ -172,6 +198,10 @@ export async function GET() {
           }
         }
       }
+
+      // Evaluate & dispatch/dismiss high-humidity alerts asynchronously (non-blocking).
+      void syncHumidityAlerts(printers as unknown as EnrichedPrinterForMoisture[])
+        .catch((err) => console.warn('Humidity alert check failed (non-fatal):', err));
     }
 
     // Check if automations are stale (entity_ids changed or new trays added)

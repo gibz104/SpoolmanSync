@@ -15,6 +15,10 @@ import { toast } from 'sonner';
 import { AddPrinterDialog } from '@/components/add-printer-dialog';
 import { LabelWithHint } from '@/components/label-with-hint';
 import type { AlertConfig, ActiveAlert, AvailableGroup } from '@/lib/alerts';
+import type { NotificationConfig, WebhookFormat } from '@/lib/notifications';
+import type { RunoutGuardConfig } from '@/lib/runout-guard';
+import type { MoistureAlertConfig, ActiveHumidityAlert } from '@/lib/moisture';
+import type { HASensorOption } from '@/lib/api/homeassistant';
 import { copyText } from '@/lib/clipboard';
 
 interface FilterField {
@@ -42,6 +46,7 @@ interface Settings {
   neverAutoClearTray?: boolean;
   ignoreColorMismatch?: boolean;
   suggestSpoolsForSerial?: boolean;
+  bambuFilamentWriteback?: boolean;
   webhookConfigured?: boolean;
 }
 
@@ -61,6 +66,9 @@ interface VirtualPrinter {
   id: string;
   name: string;
   slots: VirtualPrinterSlot[];
+  humidityEntityId?: string;
+  temperatureEntityId?: string;
+  isDryer?: boolean;
 }
 
 function SettingsContent() {
@@ -104,6 +112,7 @@ function SettingsContent() {
   const [neverAutoClearTray, setNeverAutoClearTray] = useState(false);
   const [ignoreColorMismatch, setIgnoreColorMismatch] = useState(false);
   const [suggestSpoolsForSerial, setSuggestSpoolsForSerial] = useState(false);
+  const [bambuFilamentWriteback, setBambuFilamentWriteback] = useState(false);
   const [syncSpoolmanLocation, setSyncSpoolmanLocation] = useState(false);
   const [locationGranularity, setLocationGranularity] = useState<'tray' | 'ams'>('tray');
   // Optional "holding pen" for unassigned spools. Empty = clear the location
@@ -127,10 +136,40 @@ function SettingsContent() {
   const [availableGroups, setAvailableGroups] = useState<AvailableGroup[]>([]);
   const [savingAlerts, setSavingAlerts] = useState(false);
 
+  // Notification channels, Runout Guard, and Moisture Alerts
+  const [notificationConfig, setNotificationConfig] = useState<NotificationConfig>({
+    haPersistent: true,
+    haNotifyTargets: [],
+    webhookUrl: '',
+    webhookFormat: 'auto',
+  });
+  const [haNotifyServices, setHaNotifyServices] = useState<string[]>([]);
+  const [savingNotifications, setSavingNotifications] = useState(false);
+  const [testingNotifications, setTestingNotifications] = useState(false);
+  const [runoutConfig, setRunoutConfig] = useState<RunoutGuardConfig>({
+    enabled: true,
+    safetyMarginPercent: 5,
+    crealityMinGrams: 50,
+  });
+  const [savingRunout, setSavingRunout] = useState(false);
+  const [moistureConfig, setMoistureConfig] = useState<MoistureAlertConfig>({
+    enabled: false,
+    overrideMaxHumidity: null,
+  });
+  const [humidityAlerts, setHumidityAlerts] = useState<ActiveHumidityAlert[]>([]);
+  const [savingMoisture, setSavingMoisture] = useState(false);
+
   // Virtual printers states
   const [virtualPrinters, setVirtualPrinters] = useState<VirtualPrinter[]>([]);
+  const [haSensors, setHaSensors] = useState<{ humidity: HASensorOption[]; temperature: HASensorOption[] }>({
+    humidity: [],
+    temperature: [],
+  });
   const [newVpName, setNewVpName] = useState('');
   const [newVpSlotCount, setNewVpSlotCount] = useState(1);
+  const [newVpHumiditySensor, setNewVpHumiditySensor] = useState('');
+  const [newVpTempSensor, setNewVpTempSensor] = useState('');
+  const [newVpIsDryer, setNewVpIsDryer] = useState(false);
   const [existingLocations, setExistingLocations] = useState<string[]>([]);
   const [creatingVp, setCreatingVp] = useState(false);
   const [mutatingVp, setMutatingVp] = useState<string | null>(null);
@@ -166,6 +205,7 @@ function SettingsContent() {
   useEffect(() => {
     if (settings?.homeassistant?.connected) {
       fetchPrinters();
+      fetchVirtualPrinters();
       const interval = setInterval(fetchPrinters, 10000);
       return () => clearInterval(interval);
     }
@@ -178,6 +218,23 @@ function SettingsContent() {
       fetchAlertConfig();
     }
   }, [settings?.spoolman]);
+
+  // Fetch notification channels + HA notify.* targets whenever HA or Spoolman connects
+  useEffect(() => {
+    if (!settings?.spoolman && !settings?.homeassistant?.connected) return;
+    let cancelled = false;
+    fetch('/api/notifications')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (cancelled || !data) return;
+        if (data.config) setNotificationConfig(data.config);
+        if (Array.isArray(data.haNotifyServices)) setHaNotifyServices(data.haNotifyServices);
+      })
+      .catch(() => {
+        // Silently fail
+      });
+    return () => { cancelled = true; };
+  }, [settings?.spoolman, settings?.homeassistant?.connected]);
 
   // Refresh the Spoolman location suggestions whenever this tab regains focus.
   // Locations are managed in Spoolman, out of band from this app — without this
@@ -228,6 +285,9 @@ function SettingsContent() {
       }
       if (data.suggestSpoolsForSerial !== undefined) {
         setSuggestSpoolsForSerial(data.suggestSpoolsForSerial);
+      }
+      if (data.bambuFilamentWriteback !== undefined) {
+        setBambuFilamentWriteback(data.bambuFilamentWriteback);
       }
       if (data.neverAutoClearTray !== undefined) {
         setNeverAutoClearTray(data.neverAutoClearTray);
@@ -503,9 +563,107 @@ function SettingsContent() {
         if (data.config) setAlertConfig(data.config);
         if (data.alerts) setActiveAlerts(data.alerts);
         if (data.availableGroups) setAvailableGroups(data.availableGroups);
+        if (data.runoutConfig) setRunoutConfig(data.runoutConfig);
+        if (data.moistureConfig) setMoistureConfig(data.moistureConfig);
+        if (data.humidityAlerts) setHumidityAlerts(data.humidityAlerts);
       }
     } catch {
       // Silently fail
+    }
+  };
+
+  const saveNotificationSettings = async () => {
+    setSavingNotifications(true);
+    try {
+      const res = await fetch('/api/notifications', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(notificationConfig),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to save notification channels');
+      if (data.config) setNotificationConfig(data.config);
+      toast.success('Notification channels saved');
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to save notification channels');
+    } finally {
+      setSavingNotifications(false);
+    }
+  };
+
+  const sendTestNotification = async () => {
+    setTestingNotifications(true);
+    try {
+      // Save first so the test uses the latest typed URL / checkboxes
+      const saveRes = await fetch('/api/notifications', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(notificationConfig),
+      });
+      if (!saveRes.ok) {
+        const errData = await saveRes.json().catch(() => ({}));
+        throw new Error(errData.error || 'Invalid notification settings');
+      }
+      const res = await fetch('/api/notifications', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'test' }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to send test notification');
+      const results = (data.results || []) as Array<{ channel: string; ok: boolean; error?: string }>;
+      if (results.length === 0) {
+        toast.info('No notification channels are enabled');
+      } else {
+        const failed = results.filter((r) => !r.ok);
+        if (failed.length === 0) {
+          toast.success(`Test sent to ${results.length} channel${results.length === 1 ? '' : 's'}`);
+        } else {
+          toast.warning(`Delivered ${results.length - failed.length}/${results.length}: ${failed.map((f) => `${f.channel} (${f.error})`).join(', ')}`);
+        }
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to send test notification');
+    } finally {
+      setTestingNotifications(false);
+    }
+  };
+
+  const saveRunoutSettings = async () => {
+    setSavingRunout(true);
+    try {
+      const res = await fetch('/api/alerts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ type: 'runout_guard', ...runoutConfig }),
+      });
+      if (!res.ok) throw new Error('Failed to save runout guard settings');
+      const data = await res.json();
+      if (data.runoutConfig) setRunoutConfig(data.runoutConfig);
+      toast.success('Runout guard settings saved');
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to save runout guard settings');
+    } finally {
+      setSavingRunout(false);
+    }
+  };
+
+  const saveMoistureSettings = async () => {
+    setSavingMoisture(true);
+    try {
+      const res = await fetch('/api/alerts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ type: 'moisture', ...moistureConfig }),
+      });
+      if (!res.ok) throw new Error('Failed to save humidity alert settings');
+      const data = await res.json();
+      if (data.moistureConfig) setMoistureConfig(data.moistureConfig);
+      toast.success('Humidity alert settings saved');
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to save humidity alert settings');
+    } finally {
+      setSavingMoisture(false);
     }
   };
 
@@ -546,13 +704,38 @@ function SettingsContent() {
 
   const fetchVirtualPrinters = async () => {
     try {
-      const res = await fetch('/api/virtual-printers');
+      const res = await fetch('/api/virtual-printers?includeSensors=true');
       if (res.ok) {
         const data = await res.json();
         setVirtualPrinters(data.virtualPrinters || []);
+        if (data.haSensors) setHaSensors(data.haSensors);
       }
     } catch {
       // Silently fail
+    }
+  };
+
+  const updateVirtualPrinterSettings = async (
+    vp: VirtualPrinter,
+    patch: { humidityEntityId?: string; temperatureEntityId?: string; isDryer?: boolean }
+  ) => {
+    setMutatingVp(vp.id);
+    try {
+      const res = await fetch('/api/virtual-printers', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: vp.id, ...patch }),
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        throw new Error(data.error || 'Failed to update virtual printer');
+      }
+      toast.success(`Updated ${vp.name}`);
+      fetchVirtualPrinters();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to update virtual printer');
+    } finally {
+      setMutatingVp(null);
     }
   };
 
@@ -635,7 +818,13 @@ function SettingsContent() {
       const res = await fetch('/api/virtual-printers', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name, slotCount: newVpSlotCount }),
+        body: JSON.stringify({
+          name,
+          slotCount: newVpSlotCount,
+          ...(newVpHumiditySensor ? { humidityEntityId: newVpHumiditySensor } : {}),
+          ...(newVpTempSensor ? { temperatureEntityId: newVpTempSensor } : {}),
+          ...(newVpIsDryer ? { isDryer: true } : {}),
+        }),
       });
 
       if (!res.ok) {
@@ -646,6 +835,9 @@ function SettingsContent() {
       toast.success('Virtual printer created');
       setNewVpName('');
       setNewVpSlotCount(1);
+      setNewVpHumiditySensor('');
+      setNewVpTempSensor('');
+      setNewVpIsDryer(false);
       fetchVirtualPrinters();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to create virtual printer');
@@ -1227,6 +1419,63 @@ function SettingsContent() {
                         </Button>
                       </div>
                     </div>
+
+                    {/* Linked HA environment sensors & dryer flag */}
+                    <div className="pt-2 border-t border-border/60 space-y-2">
+                      {(haSensors.humidity.length > 0 || haSensors.temperature.length > 0 || vp.humidityEntityId || vp.temperatureEntityId) && (
+                        <div className="grid gap-2 sm:grid-cols-2">
+                          <div className="space-y-1">
+                            <Label className="text-xs text-muted-foreground">Humidity sensor (optional)</Label>
+                            <select
+                              value={vp.humidityEntityId || ''}
+                              disabled={mutatingVp === vp.id}
+                              onChange={(e) => updateVirtualPrinterSettings(vp, { humidityEntityId: e.target.value })}
+                              className="flex h-8 w-full rounded-md border border-input bg-background px-2 text-xs"
+                            >
+                              <option value="">None</option>
+                              {vp.humidityEntityId && !haSensors.humidity.some((s) => s.entity_id === vp.humidityEntityId) && (
+                                <option value={vp.humidityEntityId}>{vp.humidityEntityId}</option>
+                              )}
+                              {haSensors.humidity.map((s) => (
+                                <option key={s.entity_id} value={s.entity_id}>
+                                  {s.name} ({s.state}{s.unit || '%'})
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                          <div className="space-y-1">
+                            <Label className="text-xs text-muted-foreground">Temperature sensor (optional)</Label>
+                            <select
+                              value={vp.temperatureEntityId || ''}
+                              disabled={mutatingVp === vp.id}
+                              onChange={(e) => updateVirtualPrinterSettings(vp, { temperatureEntityId: e.target.value })}
+                              className="flex h-8 w-full rounded-md border border-input bg-background px-2 text-xs"
+                            >
+                              <option value="">None</option>
+                              {vp.temperatureEntityId && !haSensors.temperature.some((s) => s.entity_id === vp.temperatureEntityId) && (
+                                <option value={vp.temperatureEntityId}>{vp.temperatureEntityId}</option>
+                              )}
+                              {haSensors.temperature.map((s) => (
+                                <option key={s.entity_id} value={s.entity_id}>
+                                  {s.name} ({s.state}{s.unit || '°C'})
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                        </div>
+                      )}
+                      <div className="flex items-center space-x-2">
+                        <Checkbox
+                          id={`vp-dryer-${vp.id}`}
+                          checked={vp.isDryer === true}
+                          disabled={mutatingVp === vp.id}
+                          onCheckedChange={(checked) => updateVirtualPrinterSettings(vp, { isDryer: checked === true })}
+                        />
+                        <Label htmlFor={`vp-dryer-${vp.id}`} className="cursor-pointer text-xs text-muted-foreground">
+                          Filament dryer (auto-update &ldquo;Last Dried&rdquo; in Spoolman when a spool is removed)
+                        </Label>
+                      </div>
+                    </div>
                   </div>
                 ))}
 
@@ -1284,6 +1533,52 @@ function SettingsContent() {
                         ))}
                       </datalist>
                     )}
+                  </div>
+                  {(haSensors.humidity.length > 0 || haSensors.temperature.length > 0) && (
+                    <div className="grid gap-2 sm:grid-cols-2">
+                      <div className="space-y-1">
+                        <Label htmlFor="new-vp-humidity" className="text-xs text-muted-foreground">Humidity sensor (optional)</Label>
+                        <select
+                          id="new-vp-humidity"
+                          value={newVpHumiditySensor}
+                          onChange={(e) => setNewVpHumiditySensor(e.target.value)}
+                          className="flex h-9 w-full rounded-md border border-input bg-background px-2 text-xs"
+                        >
+                          <option value="">None</option>
+                          {haSensors.humidity.map((s) => (
+                            <option key={s.entity_id} value={s.entity_id}>
+                              {s.name} ({s.state}{s.unit || '%'})
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <div className="space-y-1">
+                        <Label htmlFor="new-vp-temp" className="text-xs text-muted-foreground">Temperature sensor (optional)</Label>
+                        <select
+                          id="new-vp-temp"
+                          value={newVpTempSensor}
+                          onChange={(e) => setNewVpTempSensor(e.target.value)}
+                          className="flex h-9 w-full rounded-md border border-input bg-background px-2 text-xs"
+                        >
+                          <option value="">None</option>
+                          {haSensors.temperature.map((s) => (
+                            <option key={s.entity_id} value={s.entity_id}>
+                              {s.name} ({s.state}{s.unit || '°C'})
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    </div>
+                  )}
+                  <div className="flex items-center space-x-2">
+                    <Checkbox
+                      id="new-vp-dryer"
+                      checked={newVpIsDryer}
+                      onCheckedChange={(checked) => setNewVpIsDryer(checked === true)}
+                    />
+                    <Label htmlFor="new-vp-dryer" className="cursor-pointer text-xs text-muted-foreground">
+                      Filament dryer (auto-update &ldquo;Last Dried&rdquo; in Spoolman when a spool leaves)
+                    </Label>
                   </div>
                 </div>
               </div>
@@ -1415,6 +1710,35 @@ function SettingsContent() {
                       hint="Bambu Lab only. When a tray holds a Bambu spool whose RFID serial no spool has yet, its assignment dialog lists the likely matches first: the same material and color, a Bambu or blank vendor, no serial yet, and in no other tray. Picking one asks whether to save the serial to it right away, so the spool is assigned automatically whenever it's loaded. Otherwise the serial is saved after the spool's first print."
                     >
                       Suggest spools for new Bambu spools
+                    </LabelWithHint>
+                  </div>
+
+                  <div className="flex items-center space-x-3">
+                    <Checkbox
+                      id="bambu-filament-writeback"
+                      checked={bambuFilamentWriteback}
+                      onCheckedChange={async (checked) => {
+                        const enabled = checked === true;
+                        setBambuFilamentWriteback(enabled);
+                        try {
+                          const res = await fetch('/api/settings', {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ type: 'bambu_filament_writeback', enabled }),
+                          });
+                          if (!res.ok) throw new Error();
+                          toast.success(enabled ? 'Non-RFID Bambu trays will sync material, color, and temps on assign' : 'Bambu tray write-back turned off');
+                        } catch {
+                          setBambuFilamentWriteback(!enabled);
+                          toast.error('Failed to save setting');
+                        }
+                      }}
+                    />
+                    <LabelWithHint
+                      htmlFor="bambu-filament-writeback"
+                      hint={'Bambu Lab only. When enabled, assigning a third-party or non-RFID spool pushes its material, color, and nozzle temperatures to the printer via ha-bambulab\'s set_filament service (using Bambu generic material presets or an optional bambu_profile_id extra field on the filament in Spoolman). Official Bambu RFID slots are never overwritten, and you can also trigger sync manually from any eligible tray dialog.'}
+                    >
+                      Sync assigned spools to Bambu Lab printer
                     </LabelWithHint>
                   </div>
 
@@ -1600,6 +1924,229 @@ function SettingsContent() {
             </>
           )}
 
+          {/* Notification Channels (shared by Low Filament, Runout Guard, and Humidity Alerts) */}
+          {settings?.spoolman && (
+            <>
+              <Separator />
+              <Card>
+                <CardHeader>
+                  <CardTitle>Notification Channels</CardTitle>
+                  <CardDescription>
+                    Choose where SpoolmanSync sends alerts for low filament stock, pre-print runout warnings, and high humidity.
+                  </CardDescription>
+                </CardHeader>
+                <CardContent className="space-y-4">
+                  <div className="flex items-center space-x-3">
+                    <Checkbox
+                      id="notif-ha-persistent"
+                      checked={notificationConfig.haPersistent}
+                      onCheckedChange={(checked) =>
+                        setNotificationConfig((prev) => ({ ...prev, haPersistent: checked === true }))
+                      }
+                    />
+                    <Label htmlFor="notif-ha-persistent" className="cursor-pointer">
+                      Home Assistant persistent notifications (sidebar bell)
+                    </Label>
+                  </div>
+
+                  {haNotifyServices.length > 0 && (
+                    <div className="space-y-2">
+                      <Label className="text-sm font-medium">Home Assistant notify services (mobile app, push, etc.)</Label>
+                      <div className="grid gap-2 sm:grid-cols-2 pl-2">
+                        {haNotifyServices.map((svc) => (
+                          <div key={svc} className="flex items-center space-x-2">
+                            <Checkbox
+                              id={`notify-svc-${svc}`}
+                              checked={notificationConfig.haNotifyTargets.includes(svc)}
+                              onCheckedChange={(checked) => {
+                                setNotificationConfig((prev) => ({
+                                  ...prev,
+                                  haNotifyTargets: checked === true
+                                    ? [...new Set([...prev.haNotifyTargets, svc])]
+                                    : prev.haNotifyTargets.filter((t) => t !== svc),
+                                }));
+                              }}
+                            />
+                            <Label htmlFor={`notify-svc-${svc}`} className="cursor-pointer text-sm font-mono">
+                              notify.{svc}
+                            </Label>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="space-y-2">
+                    <LabelWithHint
+                      htmlFor="notif-webhook-url"
+                      hint="Optional. Paste a Discord webhook URL, an ntfy topic URL (e.g. https://ntfy.sh/my-printers), or any HTTP(S) JSON webhook. Especially useful in Embedded Docker mode when you don't use the Home Assistant mobile app."
+                    >
+                      External Webhook URL (Discord / ntfy / JSON)
+                    </LabelWithHint>
+                    <div className="flex flex-col sm:flex-row gap-2">
+                      <Input
+                        id="notif-webhook-url"
+                        type="url"
+                        placeholder="https://ntfy.sh/my-printers or https://discord.com/api/webhooks/..."
+                        value={notificationConfig.webhookUrl}
+                        onChange={(e) => setNotificationConfig((prev) => ({ ...prev, webhookUrl: e.target.value }))}
+                        className="flex-1"
+                      />
+                      <select
+                        aria-label="Webhook format"
+                        value={notificationConfig.webhookFormat}
+                        onChange={(e) => setNotificationConfig((prev) => ({ ...prev, webhookFormat: e.target.value as WebhookFormat }))}
+                        className="flex h-10 w-full sm:w-44 rounded-md border border-input bg-background px-3 py-2 text-sm"
+                      >
+                        <option value="auto">Auto-detect format</option>
+                        <option value="discord">Discord</option>
+                        <option value="ntfy">ntfy (plain text)</option>
+                        <option value="json">Generic JSON</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap gap-2">
+                    <Button onClick={saveNotificationSettings} disabled={savingNotifications}>
+                      {savingNotifications ? 'Saving...' : 'Save Channels'}
+                    </Button>
+                    <Button variant="outline" onClick={sendTestNotification} disabled={testingNotifications}>
+                      {testingNotifications ? 'Sending...' : 'Send Test Notification'}
+                    </Button>
+                  </div>
+                </CardContent>
+              </Card>
+
+              <Separator />
+              {/* Pre-Print Runout Guard */}
+              <Card>
+                <CardHeader>
+                  <CardTitle>Pre-Print Runout Guard</CardTitle>
+                  <CardDescription>
+                    Checks assigned spools as a print starts and warns immediately if a tray won&apos;t have enough filament
+                    (and no matching backup spool in the same AMS/CFS covers the shortfall). Warn-only — never pauses printers.
+                  </CardDescription>
+                </CardHeader>
+                <CardContent className="space-y-4">
+                  <div className="flex items-center space-x-3">
+                    <Checkbox
+                      id="runout-enabled"
+                      checked={runoutConfig.enabled}
+                      onCheckedChange={(checked) => setRunoutConfig((prev) => ({ ...prev, enabled: checked === true }))}
+                    />
+                    <Label htmlFor="runout-enabled" className="cursor-pointer">
+                      Enable pre-print filament runout warnings
+                    </Label>
+                  </div>
+
+                  {runoutConfig.enabled && (
+                    <div className="grid gap-4 sm:grid-cols-2 pl-6">
+                      <div className="space-y-1">
+                        <LabelWithHint
+                          htmlFor="runout-margin"
+                          hint="Bambu Lab prints: add this extra percentage on top of the slicer weight to allow for purges and measurement drift."
+                        >
+                          Bambu safety margin (%)
+                        </LabelWithHint>
+                        <Input
+                          id="runout-margin"
+                          type="number"
+                          min={0}
+                          max={50}
+                          value={runoutConfig.safetyMarginPercent}
+                          onChange={(e) => setRunoutConfig((prev) => ({ ...prev, safetyMarginPercent: Math.max(0, Math.min(50, Number(e.target.value) || 0)) }))}
+                          className="w-32"
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <LabelWithHint
+                          htmlFor="runout-creality-floor"
+                          hint="Creality printers do not publish total print weight upfront, so SpoolmanSync warns when a print starts on a spool below this remaining weight (0 disables)."
+                        >
+                          Creality minimum spool weight (g)
+                        </LabelWithHint>
+                        <Input
+                          id="runout-creality-floor"
+                          type="number"
+                          min={0}
+                          max={2000}
+                          value={runoutConfig.crealityMinGrams}
+                          onChange={(e) => setRunoutConfig((prev) => ({ ...prev, crealityMinGrams: Math.max(0, Math.min(2000, Number(e.target.value) || 0)) }))}
+                          className="w-32"
+                        />
+                      </div>
+                    </div>
+                  )}
+
+                  <Button onClick={saveRunoutSettings} disabled={savingRunout}>
+                    {savingRunout ? 'Saving...' : 'Save Runout Guard'}
+                  </Button>
+                </CardContent>
+              </Card>
+
+              <Separator />
+              {/* High Humidity Alerts */}
+              <Card>
+                <CardHeader>
+                  <div className="flex items-center gap-2">
+                    <CardTitle>AMS &amp; Dry-Box Humidity Alerts</CardTitle>
+                    {humidityAlerts.length > 0 && (
+                      <Badge variant="secondary">{humidityAlerts.length} active</Badge>
+                    )}
+                  </div>
+                  <CardDescription>
+                    Live humidity and temperature pills always appear on the dashboard for Bambu AMS, Creality CFS, and
+                    Virtual Printers with linked Home Assistant sensors. Enable alerts below to get notified when loaded
+                    filament exceeds its safe moisture range (PA/Nylon 20%, TPU/PC 25%, PETG/ABS/ASA 35%, PLA 50%).
+                  </CardDescription>
+                </CardHeader>
+                <CardContent className="space-y-4">
+                  <div className="flex items-center space-x-3">
+                    <Checkbox
+                      id="moisture-alerts-enabled"
+                      checked={moistureConfig.enabled}
+                      onCheckedChange={(checked) => setMoistureConfig((prev) => ({ ...prev, enabled: checked === true }))}
+                    />
+                    <Label htmlFor="moisture-alerts-enabled" className="cursor-pointer">
+                      Send notifications when AMS / CFS / dry-box humidity is too high for loaded filament
+                    </Label>
+                  </div>
+
+                  {moistureConfig.enabled && (
+                    <div className="pl-6 space-y-1">
+                      <LabelWithHint
+                        htmlFor="moisture-override"
+                        hint="Optional. Leave blank to automatically apply material-specific limits (e.g., Nylon ≤20%, PETG ≤35%, PLA ≤50%). Enter a number (5–95) to use one fixed RH% threshold for all materials."
+                      >
+                        Override max humidity % (optional)
+                      </LabelWithHint>
+                      <Input
+                        id="moisture-override"
+                        type="number"
+                        min={5}
+                        max={95}
+                        placeholder="Material defaults"
+                        value={moistureConfig.overrideMaxHumidity ?? ''}
+                        onChange={(e) => {
+                          const raw = e.target.value.trim();
+                          setMoistureConfig((prev) => ({
+                            ...prev,
+                            overrideMaxHumidity: raw === '' ? null : Number(raw),
+                          }));
+                        }}
+                        className="w-44"
+                      />
+                    </div>
+                  )}
+
+                  <Button onClick={saveMoistureSettings} disabled={savingMoisture}>
+                    {savingMoisture ? 'Saving...' : 'Save Humidity Alerts'}
+                  </Button>
+                </CardContent>
+              </Card>
+            </>
+          )}
+
           {/* Low Filament Alerts */}
           {settings?.spoolman && (
             <>
@@ -1614,7 +2161,7 @@ function SettingsContent() {
                   </div>
                   <CardDescription>
                     Get notified when you&apos;re down to your last spool of a filament type and it&apos;s running low.
-                    Alerts are checked after each print and sent as Home Assistant persistent notifications.
+                    Alerts are checked after each print and delivered via your configured Notification Channels above.
                   </CardDescription>
                 </CardHeader>
                 <CardContent className="space-y-4">

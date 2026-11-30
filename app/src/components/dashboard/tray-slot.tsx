@@ -1,7 +1,7 @@
 'use client';
 
 import { useState, useEffect, useMemo, useCallback } from 'react';
-import { Link2, Loader2, Nfc } from 'lucide-react';
+import { Droplets, Flame, Link2, Loader2, Nfc, Send } from 'lucide-react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import {
@@ -36,6 +36,8 @@ import { buildSpoolSearchValue, parseExtraValue } from '@/lib/api/spoolman';
 import { linkTag } from '@/lib/scan-client';
 import { useNfcBlocker } from '@/lib/use-nfc-blocker';
 import { useTagTap } from '@/lib/use-tag-tap';
+import { formatDriedAgo, parseLastDried, type SpoolMoistureWarning } from '@/lib/moisture-format';
+import type { RunoutWarning } from '@/lib/runout-guard';
 
 type SortBy = 'id' | 'name' | 'material' | 'vendor';
 
@@ -66,7 +68,13 @@ interface TraySlotProps {
   /** With `saveSerial`, the tray's Bambu serial is also saved to the spool now (#104). */
   onAssign: (spoolId: number, saveSerial?: boolean) => void;
   onUnassign?: (spoolId: number) => void;
+  /** Manual Bambu AMS write-back for eligible non-RFID trays. */
+  onSyncToPrinter?: (spoolId: number) => Promise<void>;
+  /** Mark the currently assigned spool as dried in Spoolman (`extra.last_dried`). */
+  onMarkDried?: (spoolId: number) => Promise<void>;
   mismatch?: MismatchInfo;
+  runoutWarning?: RunoutWarning;
+  moistureWarning?: SpoolMoistureWarning;
   showLocation?: boolean;
   /** Spools that could be the Bambu spool in this tray, when that setting is on (#104). */
   suggestedSpoolIds?: number[];
@@ -129,8 +137,23 @@ async function linkPickedTag(spoolId: number, uid: string) {
   else toast.error(`The tag was not linked: ${result.error}`);
 }
 
-export function TraySlot({ tray, assignedSpool, spools, onAssign, onUnassign, mismatch, showLocation, suggestedSpoolIds }: TraySlotProps) {
+export function TraySlot({
+  tray,
+  assignedSpool,
+  spools,
+  onAssign,
+  onUnassign,
+  onSyncToPrinter,
+  onMarkDried,
+  mismatch,
+  runoutWarning,
+  moistureWarning,
+  showLocation,
+  suggestedSpoolIds,
+}: TraySlotProps) {
   const [open, setOpen] = useState(false);
+  const [syncingPrinter, setSyncingPrinter] = useState(false);
+  const [markingDried, setMarkingDried] = useState(false);
   // A suggested spool that was picked, waiting for the user to say whether to save the serial to it
   const [confirming, setConfirming] = useState<Spool | null>(null);
   const [filters, setFilters] = useState<Record<string, string | null>>({});
@@ -310,6 +333,27 @@ export function TraySlot({ tray, assignedSpool, spools, onAssign, onUnassign, mi
 
   const externalLabel = tray.slot_name?.trim() || 'External';
   const trayLabel = tray.is_external ? externalLabel : `Tray ${tray.tray_number}`;
+  const lastDriedLabel = assignedSpool ? formatDriedAgo(parseLastDried(assignedSpool)) : null;
+
+  const handleSyncToPrinter = async () => {
+    if (!assignedSpool || !onSyncToPrinter) return;
+    setSyncingPrinter(true);
+    try {
+      await onSyncToPrinter(assignedSpool.id);
+    } finally {
+      setSyncingPrinter(false);
+    }
+  };
+
+  const handleMarkDried = async () => {
+    if (!assignedSpool || !onMarkDried) return;
+    setMarkingDried(true);
+    try {
+      await onMarkDried(assignedSpool.id);
+    } finally {
+      setMarkingDried(false);
+    }
+  };
 
   // Check if any enabled filters have values to show
   const hasFilterOptions = enabledFields.some(f => f.values.length > 0);
@@ -321,16 +365,31 @@ export function TraySlot({ tray, assignedSpool, spools, onAssign, onUnassign, mi
       <div className="relative h-full">
       <DialogTrigger asChild>
         <button
-          className="@container relative flex h-full w-full flex-col rounded-lg border-2 border-border p-3 transition-colors hover:border-primary hover:bg-accent text-left"
+          className={`@container relative flex h-full w-full flex-col rounded-lg border-2 p-3 transition-colors hover:border-primary hover:bg-accent text-left ${
+            runoutWarning
+              ? 'border-destructive/70 bg-destructive/5'
+              : 'border-border'
+          }`}
         >
-          {/* Header row: tray label, with any mismatch warning beside it rather
+          {/* Header row: tray label, with any status badge beside it rather
               than in a row of its own, which would make this card taller than
               the rest. The unassign control overlays the right end. */}
           <div className="flex h-5 w-full min-w-0 items-center gap-1.5 mb-2 pr-6">
             <span className="shrink-0 text-[10px] font-medium text-muted-foreground uppercase tracking-wide">
               {trayLabel}
             </span>
-            {mismatch && assignedSpool && (
+            {runoutWarning && assignedSpool ? (
+              <span
+                className="flex min-w-0 items-center gap-1 px-1.5 py-px rounded bg-red-100 dark:bg-red-900/30 border border-red-300 dark:border-red-700"
+                title={`Runout risk: ${runoutWarning.remainingGrams}g left, print needs ${runoutWarning.neededGrams}g`}
+              >
+                <span aria-hidden className="text-red-600 dark:text-red-400 text-[10px]">!</span>
+                <span className="sr-only">Filament runout risk</span>
+                <span aria-hidden className="hidden @[11rem]:inline text-[10px] font-medium text-red-700 dark:text-red-300 truncate">
+                  Low for print
+                </span>
+              </span>
+            ) : mismatch && assignedSpool ? (
               <span
                 className="flex min-w-0 items-center gap-1 px-1.5 py-px rounded bg-amber-100 dark:bg-amber-900/30 border border-amber-300 dark:border-amber-700"
                 title={`RFID: ${mismatch.printerReports.color} (${mismatch.printerReports.material}) | Assigned: ${mismatch.spoolmanHas.color} (${mismatch.spoolmanHas.material})`}
@@ -342,7 +401,18 @@ export function TraySlot({ tray, assignedSpool, spools, onAssign, onUnassign, mi
                   Wrong spool?
                 </span>
               </span>
-            )}
+            ) : moistureWarning && assignedSpool ? (
+              <span
+                className="flex min-w-0 items-center gap-1 px-1.5 py-px rounded bg-amber-100 dark:bg-amber-900/30 border border-amber-300 dark:border-amber-700"
+                title={`High humidity for ${moistureWarning.material} (recommended ≤${moistureWarning.maxHumidityPercent}%)`}
+              >
+                <Droplets className="h-2.5 w-2.5 shrink-0 text-amber-600 dark:text-amber-400" />
+                <span className="sr-only">High humidity for {moistureWarning.material}</span>
+                <span aria-hidden className="hidden @[11rem]:inline text-[10px] font-medium text-amber-700 dark:text-amber-300 truncate">
+                  Humid
+                </span>
+              </span>
+            ) : null}
           </div>
 
           {assignedSpool ? (
@@ -397,6 +467,60 @@ export function TraySlot({ tray, assignedSpool, spools, onAssign, onUnassign, mi
               : 'Search and select a spool from your Spoolman inventory.'}
           </DialogDescription>
         </DialogHeader>
+
+        {/* Currently assigned spool actions (Sync to Bambu printer & Mark as dried) */}
+        {assignedSpool && (onSyncToPrinter || onMarkDried) && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border bg-muted/40 px-3 py-2 text-xs">
+            <div className="flex items-center gap-2 min-w-0">
+              <SpoolColorSwatch filament={assignedSpool.filament} size="h-4 w-4" />
+              <span className="font-medium truncate">
+                #{assignedSpool.id} {assignedSpool.filament.name || assignedSpool.filament.material}
+              </span>
+              {lastDriedLabel && (
+                <Badge variant="outline" className="text-[10px] font-normal py-0 shrink-0">
+                  {lastDriedLabel}
+                </Badge>
+              )}
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              {onMarkDried && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="h-7 px-2 text-xs"
+                  onClick={handleMarkDried}
+                  disabled={markingDried}
+                >
+                  {markingDried ? <Loader2 className="h-3 w-3 animate-spin" /> : <Flame className="h-3 w-3" />}
+                  Mark dried
+                </Button>
+              )}
+              {onSyncToPrinter && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="h-7 px-2 text-xs"
+                  onClick={handleSyncToPrinter}
+                  disabled={syncingPrinter}
+                  title="Push material, color, and nozzle temps to this Bambu tray"
+                >
+                  {syncingPrinter ? <Loader2 className="h-3 w-3 animate-spin" /> : <Send className="h-3 w-3" />}
+                  Sync to printer
+                </Button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Runout warning in dialog */}
+        {runoutWarning && (
+          <div className="rounded-lg bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-800 p-3 text-xs text-red-700 dark:text-red-300">
+            <strong>Filament runout risk:</strong> {runoutWarning.remainingGrams}g left on this spool, but the active print needs {runoutWarning.neededGrams}g
+            {runoutWarning.backupGrams > 0 ? ` (+${runoutWarning.backupGrams}g matching backup)` : ' and no matching backup spool is loaded'}.
+          </div>
+        )}
 
         {/* Mismatch warning in dialog */}
         {mismatch && (

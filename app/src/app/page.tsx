@@ -7,10 +7,12 @@ import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { toast } from 'sonner';
-import { RefreshCw } from 'lucide-react';
+import { Droplets, RefreshCw } from 'lucide-react';
 import type { HAPrinter } from '@/lib/api/homeassistant';
 import type { Spool } from '@/lib/api/spoolman';
 import type { ActiveAlert } from '@/lib/alerts';
+import type { RunoutWarning } from '@/lib/runout-guard';
+import type { ActiveHumidityAlert } from '@/lib/moisture';
 import { movePrinter, sortPrinters } from '@/lib/printer-order';
 import Link from 'next/link';
 
@@ -50,6 +52,8 @@ export default function Dashboard() {
   const [printers, setPrinters] = useState<PrinterWithSpools[]>([]);
   const [spools, setSpools] = useState<Spool[]>([]);
   const [lowFilamentAlerts, setLowFilamentAlerts] = useState<ActiveAlert[]>([]);
+  const [runoutWarnings, setRunoutWarnings] = useState<RunoutWarning[]>([]);
+  const [humidityAlerts, setHumidityAlerts] = useState<ActiveHumidityAlert[]>([]);
   const [automationsStale, setAutomationsStale] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -118,6 +122,8 @@ export default function Dashboard() {
         if (alertsRes.ok) {
           const alertsData = await alertsRes.json();
           setLowFilamentAlerts(alertsData.alerts || []);
+          setRunoutWarnings(alertsData.runoutWarnings || []);
+          setHumidityAlerts(alertsData.humidityAlerts || []);
         }
 
         return printersRes.ok && spoolsRes.ok && alertsRes.ok;
@@ -194,6 +200,10 @@ export default function Dashboard() {
           fetchData();
         } else if (data.type === 'alert_update') {
           setLowFilamentAlerts(data.alerts || []);
+        } else if (data.type === 'runout_warning_update') {
+          setRunoutWarnings(data.warnings || []);
+        } else if (data.type === 'humidity_alert_update') {
+          setHumidityAlerts(data.alerts || []);
         }
       } catch (err) {
         console.error('Error parsing SSE message:', err);
@@ -254,12 +264,55 @@ export default function Dashboard() {
       }
 
       const data = await res.json();
-      if (!saveSerial) toast.success('Spool assigned successfully');
-      else if (data.serialSaved) toast.success('Spool assigned, and its serial saved');
-      else toast.warning(`Spool assigned, but its serial was not saved because ${data.serialError}. It will be saved after the spool's first print.`);
+      const driedSuffix = data.markedDried ? ' (updated Last Dried date)' : '';
+      if (saveSerial && !data.serialSaved) {
+        toast.warning(`Spool assigned${driedSuffix}, but its serial was not saved because ${data.serialError}. It will be saved after the spool's first print.`);
+      } else if (data.writeback?.attempted && !data.writeback.ok) {
+        toast.warning(`Spool assigned${driedSuffix}, but printer sync failed: ${data.writeback.error}`);
+      } else if (data.writeback?.ok) {
+        toast.success(`Spool assigned and synced to Bambu tray${driedSuffix}`);
+      } else if (saveSerial && data.serialSaved) {
+        toast.success(`Spool assigned, and its serial saved${driedSuffix}`);
+      } else {
+        toast.success(`Spool assigned successfully${driedSuffix}`);
+      }
       fetchData(); // Refresh data
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to assign spool');
+    }
+  };
+
+  const handleSyncToPrinter = async (trayId: string, spoolId: number) => {
+    try {
+      const res = await fetch('/api/printers/sync-filament', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ trayId, spoolId }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.ok) {
+        toast.warning(data.skippedReason || data.error || 'Could not sync filament to printer');
+        return;
+      }
+      toast.success(`Synced ${data.payload?.tray_type || 'filament'} settings to Bambu tray`);
+      fetchData();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to sync filament to printer');
+    }
+  };
+
+  const handleMarkDried = async (spoolId: number) => {
+    try {
+      const res = await fetch('/api/spools/dried', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ spoolId }),
+      });
+      if (!res.ok) throw new Error('Failed to update last dried date');
+      toast.success(`Updated Last Dried date for spool #${spoolId}`);
+      fetchData();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to mark spool dried');
     }
   };
 
@@ -292,7 +345,8 @@ export default function Dashboard() {
         throw new Error('Failed to unassign spool');
       }
 
-      toast.success('Spool unassigned');
+      const data = await res.json();
+      toast.success(data.markedDried ? 'Spool unassigned — updated Last Dried date' : 'Spool unassigned');
       await fetchData(); // Refresh data - await to ensure UI updates
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to unassign spool');
@@ -462,6 +516,57 @@ export default function Dashboard() {
               </Alert>
             )}
 
+            {/* Pre-print filament runout risk banner */}
+            {runoutWarnings.length > 0 && (
+              <Alert variant="destructive">
+                <svg
+                  className="h-4 w-4"
+                  fill="none"
+                  viewBox="0 0 24 24"
+                  stroke="currentColor"
+                >
+                  <path
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    strokeWidth={2}
+                    d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-2.5L13.732 4.5c-.77-.833-2.694-.833-3.464 0L3.34 16.5c-.77.833.192 2.5 1.732 2.5z"
+                  />
+                </svg>
+                <AlertTitle>Filament Runout Risk</AlertTitle>
+                <AlertDescription>
+                  <div className="space-y-1">
+                    {runoutWarnings.map((w) => (
+                      <div key={`${w.printerPrefix}:${w.trayKey}`}>
+                        <strong>{w.printerName} — {w.trayLabel}</strong> ({w.spoolName} #{w.spoolId}):{' '}
+                        {w.reason === 'insufficient_for_print'
+                          ? `${w.remainingGrams}g left, print needs ${w.neededGrams}g${w.backupGrams > 0 ? ` (+${w.backupGrams}g backup)` : ' (no matching backup loaded)'}`
+                          : `only ${w.remainingGrams}g left (below ${w.neededGrams}g safety floor, no matching backup loaded)`}
+                      </div>
+                    ))}
+                  </div>
+                </AlertDescription>
+              </Alert>
+            )}
+
+            {/* High humidity alert banner */}
+            {humidityAlerts.length > 0 && (
+              <Alert className="border-amber-500/50 bg-amber-50/50 text-amber-900 dark:bg-amber-950/20 dark:text-amber-200 [&>svg]:text-amber-600 dark:[&>svg]:text-amber-400">
+                <Droplets className="h-4 w-4" />
+                <AlertTitle>High Humidity Detected</AlertTitle>
+                <AlertDescription>
+                  <div className="space-y-1">
+                    {humidityAlerts.map((a) => (
+                      <div key={a.unitKey}>
+                        <strong>{a.printerName === a.unitName ? a.unitName : `${a.printerName} — ${a.unitName}`}</strong>{' '}
+                        is at {a.humidityLabel} — check desiccant for{' '}
+                        {a.affectedSpools.map((s) => `${s.spoolName} (${s.material} ≤${s.maxHumidityPercent}%)`).join(', ')}.
+                      </div>
+                    ))}
+                  </div>
+                </AlertDescription>
+              </Alert>
+            )}
+
             {/* Low filament stock alert banner */}
             {lowFilamentAlerts.length > 0 && (
               <Alert variant="destructive">
@@ -517,6 +622,9 @@ export default function Dashboard() {
                 spools={spools}
                 onSpoolAssign={handleSpoolAssign}
                 onSpoolUnassign={handleSpoolUnassign}
+                onSyncToPrinter={handleSyncToPrinter}
+                onMarkDried={handleMarkDried}
+                runoutWarnings={runoutWarnings.filter((w) => w.printerPrefix === printer.prefix)}
                 showSpoolLocation={settings?.showSpoolLocation}
                 reorder={printers.length > 1 ? {
                   onMoveUp: index > 0 ? () => handlePrinterMove(printer.prefix, -1) : undefined,

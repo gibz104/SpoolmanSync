@@ -1,5 +1,14 @@
 import { NextRequest } from 'next/server';
-import { spoolEvents, SPOOL_UPDATED, ACTIVITY_LOG_CREATED, ALERT_UPDATED, SpoolUpdateEvent, ActivityLogEvent } from '@/lib/events';
+import {
+  spoolEvents,
+  SPOOL_UPDATED,
+  ACTIVITY_LOG_CREATED,
+  ALERT_UPDATED,
+  RUNOUT_WARNING_UPDATED,
+  HUMIDITY_ALERT_UPDATED,
+  SpoolUpdateEvent,
+  ActivityLogEvent,
+} from '@/lib/events';
 
 /**
  * Server-Sent Events endpoint for real-time dashboard updates
@@ -69,6 +78,26 @@ export async function GET(request: NextRequest): Promise<Response> {
         }
       });
 
+      // Subscribe to pre-print runout warning events
+      const unsubscribeRunout = spoolEvents.on(RUNOUT_WARNING_UPDATED, (data: unknown) => {
+        try {
+          const message = `data: ${JSON.stringify({ type: 'runout_warning_update', warnings: data })}\n\n`;
+          controller.enqueue(encoder.encode(message));
+        } catch {
+          cleanup();
+        }
+      });
+
+      // Subscribe to high-humidity alert events
+      const unsubscribeHumidity = spoolEvents.on(HUMIDITY_ALERT_UPDATED, (data: unknown) => {
+        try {
+          const message = `data: ${JSON.stringify({ type: 'humidity_alert_update', alerts: data })}\n\n`;
+          controller.enqueue(encoder.encode(message));
+        } catch {
+          cleanup();
+        }
+      });
+
       // Send heartbeat every 30 seconds to keep connection alive
       const heartbeatInterval = setInterval(() => {
         try {
@@ -90,6 +119,8 @@ export async function GET(request: NextRequest): Promise<Response> {
         unsubscribeSpool();
         unsubscribeLog();
         unsubscribeAlert();
+        unsubscribeRunout();
+        unsubscribeHumidity();
         clearInterval(heartbeatInterval);
       };
 
