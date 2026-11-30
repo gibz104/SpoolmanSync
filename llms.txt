@@ -16,6 +16,10 @@ Works with filament from any vendor (Polymaker, Sunlu, Elegoo, Hatchbox, eSUN, B
 - Automatic filament usage tracking: deducted per tray as a print runs, settled to the slicer's per-tray figures when it finishes, with each print listed under Reports → Recent Prints
 - Multi-AMS and multi-CFS support (multiple filament units per printer)
 - Multi-brand printers on the same dashboard (e.g., Bambu Lab + Creality side by side)
+- Optional Bambu Lab AMS / external spool write-back (`bambu_lab.set_filament`): pushes third-party spool material, color, and nozzle temperatures (using Bambu generic material presets or an optional `bambu_profile_id` extra field in Spoolman) back to non-RFID Bambu trays automatically on assign or on demand
+- Pre-print filament runout guard: compares starting print needs against assigned spool remaining weight, accounting for matching backup spools loaded in other AMS/CFS trays on the same printer, and warns immediately if a tray is predicted to run out
+- AMS, CFS, and Virtual Dry-Box moisture & drying tracking: live humidity and temperature pills on Bambu AMS (exact % or 1–5 index), Creality CFS, and Virtual Printers linked to any Home Assistant hygrometer/thermometer; material-aware high-humidity alerts (PA/Nylon ≤20%, TPU/PC ≤25%, PETG/ABS/ASA ≤35%, PLA ≤50%); `last_dried` date tracking in Spoolman (one-tap manual button, automatic on Bambu AMS 2 Pro / AMS HT drying-cycle completion, and automatic when moving a spool out of a Virtual Dryer)
+- Multi-channel notifications: Home Assistant persistent notifications, auto-discovered Home Assistant `notify.*` mobile targets, and optional external webhooks (Discord, ntfy, or generic JSON) for Embedded Docker users
 - QR code scanning (scan Spoolman QR codes or custom barcodes)
 - Generate and print QR code labels for spools (scan with phone to assign)
 - Write spool links to NFC sticker tags (tap with phone to assign, Android only), and link them to the spool in Spoolman 0.27+
