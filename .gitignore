@@ -6,9 +6,6 @@ node_modules/
 .next/
 app/.next/
 
-# Local scratch (issue-response drafts, etc.)
-response.txt
-
 # Development databases
 *.db
 *.db-journal
