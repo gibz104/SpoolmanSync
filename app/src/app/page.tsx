@@ -346,7 +346,7 @@ export default function Dashboard() {
       }
 
       const data = await res.json();
-      toast.success(data.markedDried ? 'Spool unassigned — updated Last Dried date' : 'Spool unassigned');
+      toast.success(data.markedDried ? 'Spool unassigned. Updated Last Dried date.' : 'Spool unassigned');
       await fetchData(); // Refresh data - await to ensure UI updates
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to unassign spool');
@@ -516,7 +516,7 @@ export default function Dashboard() {
               </Alert>
             )}
 
-            {/* Pre-print filament runout risk banner */}
+            {/* Pre-print filament runout warning banner */}
             {runoutWarnings.length > 0 && (
               <Alert variant="destructive">
                 <svg
@@ -532,15 +532,15 @@ export default function Dashboard() {
                     d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-2.5L13.732 4.5c-.77-.833-2.694-.833-3.464 0L3.34 16.5c-.77.833.192 2.5 1.732 2.5z"
                   />
                 </svg>
-                <AlertTitle>Filament Runout Risk</AlertTitle>
+                <AlertTitle>Low Filament for Print</AlertTitle>
                 <AlertDescription>
                   <div className="space-y-1">
                     {runoutWarnings.map((w) => (
                       <div key={`${w.printerPrefix}:${w.trayKey}`}>
-                        <strong>{w.printerName} — {w.trayLabel}</strong> ({w.spoolName} #{w.spoolId}):{' '}
+                        <strong>{w.printerName}, {w.trayLabel}</strong> ({w.spoolName} #{w.spoolId}):{' '}
                         {w.reason === 'insufficient_for_print'
-                          ? `${w.remainingGrams}g left, print needs ${w.neededGrams}g${w.backupGrams > 0 ? ` (+${w.backupGrams}g backup)` : ' (no matching backup loaded)'}`
-                          : `only ${w.remainingGrams}g left (below ${w.neededGrams}g safety floor, no matching backup loaded)`}
+                          ? `${w.remainingGrams}g left${w.backupGrams > 0 ? ` (+${w.backupGrams}g backup)` : ''}, needs ${w.neededGrams}g.${w.backupGrams === 0 ? ' No matching backup spool.' : ''}`
+                          : `${w.remainingGrams}g left (minimum ${w.neededGrams}g). No matching backup spool.`}
                       </div>
                     ))}
                   </div>
@@ -552,14 +552,14 @@ export default function Dashboard() {
             {humidityAlerts.length > 0 && (
               <Alert className="border-amber-500/50 bg-amber-50/50 text-amber-900 dark:bg-amber-950/20 dark:text-amber-200 [&>svg]:text-amber-600 dark:[&>svg]:text-amber-400">
                 <Droplets className="h-4 w-4" />
-                <AlertTitle>High Humidity Detected</AlertTitle>
+                <AlertTitle>High Humidity</AlertTitle>
                 <AlertDescription>
                   <div className="space-y-1">
                     {humidityAlerts.map((a) => (
                       <div key={a.unitKey}>
-                        <strong>{a.printerName === a.unitName ? a.unitName : `${a.printerName} — ${a.unitName}`}</strong>{' '}
-                        is at {a.humidityLabel} — check desiccant for{' '}
-                        {a.affectedSpools.map((s) => `${s.spoolName} (${s.material} ≤${s.maxHumidityPercent}%)`).join(', ')}.
+                        <strong>{a.printerName === a.unitName ? a.unitName : `${a.printerName}, ${a.unitName}`}</strong>{' '}
+                        is at {a.humidityLabel}. Check desiccant for{' '}
+                        {a.affectedSpools.map((s) => `${s.spoolName} (max ${s.maxHumidityPercent}%)`).join(', ')}.
                       </div>
                     ))}
                   </div>
@@ -595,8 +595,7 @@ export default function Dashboard() {
                           />
                         )}
                         <span>
-                          <strong>{alert.groupLabel}</strong>
-                          {' '}&mdash;{' '}
+                          <strong>{alert.groupLabel}</strong>:{' '}
                           {alert.spoolCount === 1
                             ? `${alert.lowestRemaining}g remaining`
                             : `${alert.spoolCount} spools, lowest: ${alert.lowestRemaining}g`

@@ -95,7 +95,7 @@ export default function KioskPage() {
                 </li>
                 <li>Navigation is simplified for kiosk use</li>
                 <li>
-                  Only affects this browser — other devices are unchanged
+                  Only affects this browser. Other devices are unchanged.
                 </li>
               </ul>
             </div>

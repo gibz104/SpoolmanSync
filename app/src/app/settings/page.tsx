@@ -1472,7 +1472,7 @@ function SettingsContent() {
                           onCheckedChange={(checked) => updateVirtualPrinterSettings(vp, { isDryer: checked === true })}
                         />
                         <Label htmlFor={`vp-dryer-${vp.id}`} className="cursor-pointer text-xs text-muted-foreground">
-                          Filament dryer (auto-update &ldquo;Last Dried&rdquo; in Spoolman when a spool is removed)
+                          Filament dryer (update Last Dried in Spoolman when a spool is removed)
                         </Label>
                       </div>
                     </div>
@@ -1577,7 +1577,7 @@ function SettingsContent() {
                       onCheckedChange={(checked) => setNewVpIsDryer(checked === true)}
                     />
                     <Label htmlFor="new-vp-dryer" className="cursor-pointer text-xs text-muted-foreground">
-                      Filament dryer (auto-update &ldquo;Last Dried&rdquo; in Spoolman when a spool leaves)
+                      Filament dryer (update Last Dried in Spoolman when a spool is removed)
                     </Label>
                   </div>
                 </div>
@@ -1727,7 +1727,7 @@ function SettingsContent() {
                             body: JSON.stringify({ type: 'bambu_filament_writeback', enabled }),
                           });
                           if (!res.ok) throw new Error();
-                          toast.success(enabled ? 'Non-RFID Bambu trays will sync material, color, and temps on assign' : 'Bambu tray write-back turned off');
+                          toast.success(enabled ? 'Bambu tray write-back enabled' : 'Bambu tray write-back disabled');
                         } catch {
                           setBambuFilamentWriteback(!enabled);
                           toast.error('Failed to save setting');
@@ -1736,7 +1736,7 @@ function SettingsContent() {
                     />
                     <LabelWithHint
                       htmlFor="bambu-filament-writeback"
-                      hint={'Bambu Lab only. When enabled, assigning a third-party or non-RFID spool pushes its material, color, and nozzle temperatures to the printer via ha-bambulab\'s set_filament service (using Bambu generic material presets or an optional bambu_profile_id extra field on the filament in Spoolman). Official Bambu RFID slots are never overwritten, and you can also trigger sync manually from any eligible tray dialog.'}
+                      hint={'Bambu Lab only. Pushes material, color, and nozzle temperatures to non-RFID slots via ha-bambulab\'s set_filament service. Uses Bambu generic presets, or a filament\'s bambu_profile_id extra field in Spoolman. Never overwrites official Bambu RFID slots.'}
                     >
                       Sync assigned spools to Bambu Lab printer
                     </LabelWithHint>
@@ -1765,7 +1765,7 @@ function SettingsContent() {
                     />
                     <LabelWithHint
                       htmlFor="sync-spoolman-location"
-                      hint={'When enabled, assigning a spool to a tray writes Spoolman\'s native location field — real printers as "Printer - AMS 1 Tray 3" by default and virtual printers as their name — so Spoolman reporting shows where every spool is (in a printer or in storage). Only spools you assign/unassign are affected; a location you set by hand is left alone. Applies to future assignments (existing ones update as spools are re-assigned).'}
+                      hint={'Writes Spoolman\'s location field when you assign a spool. Real printers use "Printer - AMS 1 Tray 3" by default, and virtual printers use their name. Locations you set by hand are never overwritten. Applies to future assignments.'}
                     >
                       Sync spool locations to Spoolman
                     </LabelWithHint>
@@ -1800,7 +1800,7 @@ function SettingsContent() {
                     <div className="ml-7 space-y-2">
                       <LabelWithHint
                         htmlFor="unassigned-spool-location"
-                        hint="Optional. When a spool is removed from a tray, park it in this location instead of clearing the field — so it stays visible in Spoolman rather than disappearing until you remember to file it. Leave empty to keep the default behavior of clearing the location. As above, a location you set by hand is never overwritten."
+                        hint="Optional. When a spool is removed from a tray, move it to this location instead of clearing the field. Leave empty to clear the location. Locations you set by hand are never overwritten."
                       >
                         Location when unassigned
                       </LabelWithHint>
@@ -1932,7 +1932,7 @@ function SettingsContent() {
                 <CardHeader>
                   <CardTitle>Notification Channels</CardTitle>
                   <CardDescription>
-                    Choose where SpoolmanSync sends alerts for low filament stock, pre-print runout warnings, and high humidity.
+                    Choose where to send low stock, runout, and humidity alerts.
                   </CardDescription>
                 </CardHeader>
                 <CardContent className="space-y-4">
@@ -1979,7 +1979,7 @@ function SettingsContent() {
                   <div className="space-y-2">
                     <LabelWithHint
                       htmlFor="notif-webhook-url"
-                      hint="Optional. Paste a Discord webhook URL, an ntfy topic URL (e.g. https://ntfy.sh/my-printers), or any HTTP(S) JSON webhook. Especially useful in Embedded Docker mode when you don't use the Home Assistant mobile app."
+                      hint="Optional. SpoolmanSync posts directly to this URL with no Home Assistant setup needed. Supports Discord webhooks, ntfy topics, and generic JSON endpoints."
                     >
                       External Webhook URL (Discord / ntfy / JSON)
                     </LabelWithHint>
@@ -2023,8 +2023,7 @@ function SettingsContent() {
                 <CardHeader>
                   <CardTitle>Pre-Print Runout Guard</CardTitle>
                   <CardDescription>
-                    Checks assigned spools as a print starts and warns immediately if a tray won&apos;t have enough filament
-                    (and no matching backup spool in the same AMS/CFS covers the shortfall). Warn-only — never pauses printers.
+                    Checks assigned spools when a print starts and warns if a tray may run out. Ignores trays covered by a matching backup spool on the same printer. Warn only. Never pauses printers.
                   </CardDescription>
                 </CardHeader>
                 <CardContent className="space-y-4">
@@ -2044,7 +2043,7 @@ function SettingsContent() {
                       <div className="space-y-1">
                         <LabelWithHint
                           htmlFor="runout-margin"
-                          hint="Bambu Lab prints: add this extra percentage on top of the slicer weight to allow for purges and measurement drift."
+                          hint="Bambu Lab only. Adds an extra percentage to slicer weight for purges and measurement drift."
                         >
                           Bambu safety margin (%)
                         </LabelWithHint>
@@ -2061,7 +2060,7 @@ function SettingsContent() {
                       <div className="space-y-1">
                         <LabelWithHint
                           htmlFor="runout-creality-floor"
-                          hint="Creality printers do not publish total print weight upfront, so SpoolmanSync warns when a print starts on a spool below this remaining weight (0 disables)."
+                          hint="Creality printers do not report total print weight upfront. Warn when a print starts on a spool below this weight (0 disables)."
                         >
                           Creality minimum spool weight (g)
                         </LabelWithHint>
@@ -2095,9 +2094,7 @@ function SettingsContent() {
                     )}
                   </div>
                   <CardDescription>
-                    Live humidity and temperature pills always appear on the dashboard for Bambu AMS, Creality CFS, and
-                    Virtual Printers with linked Home Assistant sensors. Enable alerts below to get notified when loaded
-                    filament exceeds its safe moisture range (PA/Nylon 20%, TPU/PC 25%, PETG/ABS/ASA 35%, PLA 50%).
+                    Humidity and temperature readings always appear on the dashboard for Bambu AMS, Creality CFS, and linked virtual sensors. Enable alerts below to be notified when loaded filament exceeds its safe limit (PA/Nylon 20%, TPU/PC 25%, PETG/ABS/ASA 35%, PLA 50%).
                   </CardDescription>
                 </CardHeader>
                 <CardContent className="space-y-4">
@@ -2108,7 +2105,7 @@ function SettingsContent() {
                       onCheckedChange={(checked) => setMoistureConfig((prev) => ({ ...prev, enabled: checked === true }))}
                     />
                     <Label htmlFor="moisture-alerts-enabled" className="cursor-pointer">
-                      Send notifications when AMS / CFS / dry-box humidity is too high for loaded filament
+                      Alert when AMS, CFS, or dry-box humidity is too high for loaded filament
                     </Label>
                   </div>
 
@@ -2116,7 +2113,7 @@ function SettingsContent() {
                     <div className="pl-6 space-y-1">
                       <LabelWithHint
                         htmlFor="moisture-override"
-                        hint="Optional. Leave blank to automatically apply material-specific limits (e.g., Nylon ≤20%, PETG ≤35%, PLA ≤50%). Enter a number (5–95) to use one fixed RH% threshold for all materials."
+                        hint="Optional. Leave blank to use material limits (Nylon 20%, PETG 35%, PLA 50%). Enter a number from 5 to 95 for one fixed humidity limit."
                       >
                         Override max humidity % (optional)
                       </LabelWithHint>

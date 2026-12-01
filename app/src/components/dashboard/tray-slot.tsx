@@ -381,10 +381,10 @@ export function TraySlot({
             {runoutWarning && assignedSpool ? (
               <span
                 className="flex min-w-0 items-center gap-1 px-1.5 py-px rounded bg-red-100 dark:bg-red-900/30 border border-red-300 dark:border-red-700"
-                title={`Runout risk: ${runoutWarning.remainingGrams}g left, print needs ${runoutWarning.neededGrams}g`}
+                title={`Low for print: ${runoutWarning.remainingGrams}g left, needs ${runoutWarning.neededGrams}g`}
               >
                 <span aria-hidden className="text-red-600 dark:text-red-400 text-[10px]">!</span>
-                <span className="sr-only">Filament runout risk</span>
+                <span className="sr-only">Low filament for print</span>
                 <span aria-hidden className="hidden @[11rem]:inline text-[10px] font-medium text-red-700 dark:text-red-300 truncate">
                   Low for print
                 </span>
@@ -404,7 +404,7 @@ export function TraySlot({
             ) : moistureWarning && assignedSpool ? (
               <span
                 className="flex min-w-0 items-center gap-1 px-1.5 py-px rounded bg-amber-100 dark:bg-amber-900/30 border border-amber-300 dark:border-amber-700"
-                title={`High humidity for ${moistureWarning.material} (recommended ≤${moistureWarning.maxHumidityPercent}%)`}
+                title={`High humidity for ${moistureWarning.material} (max ${moistureWarning.maxHumidityPercent}%)`}
               >
                 <Droplets className="h-2.5 w-2.5 shrink-0 text-amber-600 dark:text-amber-400" />
                 <span className="sr-only">High humidity for {moistureWarning.material}</span>
@@ -517,8 +517,9 @@ export function TraySlot({
         {/* Runout warning in dialog */}
         {runoutWarning && (
           <div className="rounded-lg bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-800 p-3 text-xs text-red-700 dark:text-red-300">
-            <strong>Filament runout risk:</strong> {runoutWarning.remainingGrams}g left on this spool, but the active print needs {runoutWarning.neededGrams}g
-            {runoutWarning.backupGrams > 0 ? ` (+${runoutWarning.backupGrams}g matching backup)` : ' and no matching backup spool is loaded'}.
+            <strong>Low filament for print:</strong> {runoutWarning.remainingGrams}g left
+            {runoutWarning.backupGrams > 0 ? ` (+${runoutWarning.backupGrams}g backup)` : ''}, needs {runoutWarning.neededGrams}g.
+            {runoutWarning.backupGrams === 0 ? ' No matching backup spool loaded.' : ''}
           </div>
         )}
 

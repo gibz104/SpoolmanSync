@@ -85,17 +85,17 @@ export function writebackSkipReason(
   tray: Pick<HATray, 'entity_id' | 'tray_uuid'>
 ): string | null {
   if (printer.brand !== 'bambu_lab' || printer.is_virtual) {
-    return 'Filament write-back is only supported on Bambu Lab printers';
+    return 'Only supported on Bambu Lab printers';
   }
   if (!tray.entity_id || !tray.entity_id.startsWith('sensor.')) {
-    return 'This slot has no Home Assistant tray entity';
+    return 'Slot has no Home Assistant tray entity';
   }
   if (isValidTrayUuid(tray.tray_uuid)) {
-    return 'Bambu RFID spool is managed automatically by the printer';
+    return 'Bambu RFID spools are managed by the printer';
   }
   const state = (printer.state || '').trim().toLowerCase();
   if (BUSY_PRINTER_STATES.has(state)) {
-    return 'Printer is currently printing — sync once idle';
+    return 'Printer is busy. Try again when idle.';
   }
   return null;
 }
@@ -149,7 +149,7 @@ export function buildBambuFilamentPayload(entityId: string, spool: Spool): Bambu
 
 /**
  * Push spool filament details to a Bambu Lab tray via Home Assistant's
- * `bambu_lab.set_filament` service. Never throws — returns a structured result
+ * `bambu_lab.set_filament` service. Never throws; returns a structured result
  * so Spoolman assignments are never blocked by printer/firmware errors.
  */
 export async function syncSpoolToBambuTray(
@@ -170,7 +170,7 @@ export async function syncSpoolToBambuTray(
   } catch (err) {
     const raw = err instanceof Error ? err.message : String(err);
     const hint = raw.includes('400') || raw.includes('500')
-      ? 'Check that ha-bambulab is up to date and LAN / Developer Mode allows filament changes.'
+      ? 'Printer rejected the update. Check ha-bambulab version and LAN/Developer Mode.'
       : raw;
     return { attempted: true, ok: false, error: hint, payload };
   }

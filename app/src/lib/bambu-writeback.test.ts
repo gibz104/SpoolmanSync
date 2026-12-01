@@ -62,7 +62,7 @@ describe('isTrayWritebackEligible & writebackSkipReason', () => {
       { brand: 'bambu_lab', state: 'running' },
       { entity_id: 'sensor.x1c_ams_1_tray_2', tray_uuid: '' }
     );
-    expect(reason).toMatch(/printing/i);
+    expect(reason).toMatch(/busy|idle/i);
   });
 });
 
@@ -135,6 +135,6 @@ describe('syncSpoolToBambuTray', () => {
     );
     expect(res.attempted).toBe(true);
     expect(res.ok).toBe(false);
-    expect(res.error).toMatch(/LAN \/ Developer Mode/i);
+    expect(res.error).toMatch(/LAN\/Developer Mode/i);
   });
 });

@@ -127,7 +127,7 @@ describe('evaluateRunoutRisk (Bambu)', () => {
       backupGrams: 0,
       reason: 'insufficient_for_print',
     });
-    expect(formatRunoutMessage(warnings).message).toContain('no matching backup loaded');
+    expect(formatRunoutMessage(warnings).message).toContain('No matching backup spool.');
   });
 
   it('suppresses warning when a matching backup spool in another AMS tray covers the shortfall', () => {

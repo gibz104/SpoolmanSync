@@ -3,7 +3,7 @@
  * `last_dried` date helpers.
  *
  * Evaluates live humidity (exact % from AMS 2 Pro/HT, Creality CFS, or linked
- * HA dry-box sensors, or Bambu classic 1–5 `humidity_index`) against the
+ * HA dry-box sensors, or Bambu classic 1-5 `humidity_index`) against the
  * moisture sensitivity of the spools currently loaded in that unit.
  */
 import prisma from '@/lib/db';
@@ -204,7 +204,7 @@ export function evaluateUnitMoisture(
 
   const level: MoistureLevel = warnings.length > 0 ? 'wet' : baseLevel;
   const warningSummary = warnings.length > 0
-    ? `High humidity (${humidityLabel}) for ${warnings.map((w) => `${w.material} ≤${w.maxHumidityPercent}%`).join(', ')}`
+    ? `High humidity (${humidityLabel}) for ${warnings.map((w) => `${w.material} (max ${w.maxHumidityPercent}%)`).join(', ')}`
     : undefined;
 
   return {
@@ -273,21 +273,21 @@ export async function syncHumidityAlerts(
   for (const alert of added) {
     const label = alert.printerName === alert.unitName
       ? alert.unitName
-      : `${alert.printerName} — ${alert.unitName}`;
+      : `${alert.printerName}, ${alert.unitName}`;
     const spoolList = alert.affectedSpools
-      .map((s) => `${s.spoolName} (${s.material}, max ${s.maxHumidityPercent}%)`)
+      .map((s) => `${s.spoolName} (max ${s.maxHumidityPercent}%)`)
       .join(', ');
     await dispatchNotification({
       id: `${HA_HUMIDITY_NOTIFICATION_PREFIX}${sanitizeUnitId(alert.unitKey)}`,
       title: `High Humidity: ${label}`,
-      message: `${label} is at ${alert.humidityLabel}, which is high for loaded filament: ${spoolList}. Check desiccant or dry spools.`,
+      message: `${label} is at ${alert.humidityLabel}. Check desiccant or dry spools: ${spoolList}.`,
       severity: 'warning',
       category: 'high_humidity',
       details: { unitKey: alert.unitKey, humidityLabel: alert.humidityLabel, affectedSpools: alert.affectedSpools },
     });
     await createActivityLog({
       type: 'high_humidity_alert',
-      message: `High humidity in ${label} (${alert.humidityLabel}) for ${spoolList}`,
+      message: `High humidity in ${label} (${alert.humidityLabel}): ${spoolList}`,
       details: { unitKey: alert.unitKey, humidityLabel: alert.humidityLabel },
     });
   }

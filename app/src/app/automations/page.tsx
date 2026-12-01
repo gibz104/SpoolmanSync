@@ -606,10 +606,10 @@ export default function AutomationsPage() {
 
                   <Alert>
                     <AlertDescription>
-                      A full restart is required — <strong>reloading automations is not enough</strong>. The
-                      <code className="mx-1">rest_command</code> above is only created on restart. Without it the
-                      automations load but tray changes never reach SpoolmanSync. Filament usage does not depend on
-                      this: SpoolmanSync reads it from your printers directly.
+                      A full restart is required. <strong>Reloading automations is not enough.</strong> The
+                      <code className="mx-1">rest_command</code> above is only created on restart. Without it, tray
+                      changes will not reach SpoolmanSync. Filament usage does not depend on this because SpoolmanSync
+                      reads it directly from Home Assistant.
                     </AlertDescription>
                   </Alert>
 

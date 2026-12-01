@@ -34,8 +34,8 @@ async function logMissingEntities(missing: MissingEntityReport[]): Promise<void>
   await createActivityLog({
     type: 'error',
     message: breaking.length > 0
-      ? `Filament usage tracking is disabled for ${breaking.length} printer(s) — required Home Assistant entities were not found: ${summary}`
-      : `Some Home Assistant entities were not found: ${summary}`,
+      ? `Usage tracking disabled for ${breaking.length} printer(s). Missing Home Assistant entities: ${summary}`
+      : `Missing Home Assistant entities: ${summary}`,
     details: { missingEntities: missing },
   });
 }

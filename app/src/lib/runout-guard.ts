@@ -2,7 +2,7 @@
  * Pre-print "Enough Filament?" Runout Guard.
  *
  * When a print starts, compares the filament needed against the assigned spool's
- * remaining weight in Spoolman — accounting for matching backup spools loaded in
+ * remaining weight in Spoolman, accounting for matching backup spools loaded in
  * other AMS/CFS trays of the same printer (auto-refill). Warn-only: never pauses
  * or writes commands to the printer.
  */
@@ -17,7 +17,7 @@ import { dispatchNotification, dismissPersistentNotification } from '@/lib/notif
 
 export interface RunoutGuardConfig {
   enabled: boolean;
-  /** Extra percentage buffer added to slicer weight when checking Bambu prints (0–50). */
+  /** Extra percentage buffer added to slicer weight when checking Bambu prints (0-50). */
   safetyMarginPercent: number;
   /** Creality fallback: warn if print starts on an assigned spool below this weight (grams). */
   crealityMinGrams: number;
@@ -304,13 +304,14 @@ function notificationIdForPrinter(prefix: string): string {
 export function formatRunoutMessage(warnings: RunoutWarning[]): { title: string; message: string } {
   const first = warnings[0];
   const jobSuffix = first.jobName ? ` ("${first.jobName}")` : '';
-  const title = `Filament Runout Risk: ${first.printerName}`;
+  const title = `Low Filament for Print: ${first.printerName}`;
   const lines = warnings.map((w) => {
     if (w.reason === 'insufficient_for_print') {
-      const backupNote = w.backupGrams > 0 ? ` (+${w.backupGrams}g backup)` : ', no matching backup loaded';
-      return `${w.trayLabel} (${w.spoolName} #${w.spoolId}) has ${w.remainingGrams}g left${backupNote}, but this print needs ${w.neededGrams}g.`;
+      const backupNote = w.backupGrams > 0 ? ` (+${w.backupGrams}g backup)` : '';
+      const noBackup = w.backupGrams === 0 ? ' No matching backup spool.' : '';
+      return `${w.trayLabel} (${w.spoolName} #${w.spoolId}): ${w.remainingGrams}g left${backupNote}, needs ${w.neededGrams}g.${noBackup}`;
     }
-    return `${w.trayLabel} (${w.spoolName} #${w.spoolId}) started printing with only ${w.remainingGrams}g left (below ${w.neededGrams}g safety floor) and no matching backup loaded.`;
+    return `${w.trayLabel} (${w.spoolName} #${w.spoolId}): ${w.remainingGrams}g left (minimum ${w.neededGrams}g). No matching backup spool.`;
   });
   return {
     title,
@@ -346,7 +347,7 @@ export async function reportRunoutWarnings(printerPrefix: string, warnings: Runo
 
   await createActivityLog({
     type: 'runout_warning',
-    message: `${title} — ${warnings.map((w) => `${w.trayLabel}: ${w.remainingGrams}g left / ${w.neededGrams}g needed`).join('; ')}`,
+    message: `${title}. ${warnings.map((w) => `${w.trayLabel}: ${w.remainingGrams}g left, needs ${w.neededGrams}g`).join('; ')}`,
     details: { printerPrefix, warnings },
   });
 }

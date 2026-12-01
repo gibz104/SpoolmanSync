@@ -613,7 +613,7 @@ export async function startUsageTracker(): Promise<void> {
       if (stamped.length > 0) {
         await createActivityLog({
           type: 'spool_dried',
-          message: `${printerName} ${amsName} finished drying — updated last dried date on spool(s) ${stamped.map((id) => `#${id}`).join(', ')}`,
+          message: `${printerName} ${amsName} finished drying. Updated Last Dried date on spool(s) ${stamped.map((id) => `#${id}`).join(', ')}.`,
           details: { printerName, amsName, spoolIds: stamped, driedAt, source: 'ams_drying' },
         });
       }

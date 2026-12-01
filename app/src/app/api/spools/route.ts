@@ -117,7 +117,7 @@ export async function POST(request: NextRequest) {
         }
       }
     } catch {
-      // Best-effort — never block assignment
+      // Best-effort; never block assignment
     }
 
     const updatedSpool = await client.assignSpoolToTray(spoolId, trayId);

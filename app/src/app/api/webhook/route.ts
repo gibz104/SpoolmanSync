@@ -140,8 +140,8 @@ export async function POST(request: NextRequest) {
         await createActivityLog({
           type: 'tray_change_ignored',
           message: reason === 'unidentified_spool'
-            ? `Tray ${tray_entity_id} holds a spool the printer has not identified (name="?") — assignment preserved`
-            : `Ignored transient tray state for ${tray_entity_id} (name="${name}") — assignment preserved`,
+            ? `Tray ${tray_entity_id} has an unidentified spool (name="?"). Assignment kept.`
+            : `Ignored transient tray state for ${tray_entity_id} (name="${name}"). Assignment kept.`,
           details: { trayId: tray_entity_id, reason, name },
         });
         return NextResponse.json({ status: 'ignored', reason });
@@ -153,7 +153,7 @@ export async function POST(request: NextRequest) {
         if (neverClearSetting?.value === 'true') {
           await createActivityLog({
             type: 'tray_empty_detected',
-            message: `Detected empty tray ${tray_entity_id} but auto-clear is disabled — assignment preserved`,
+            message: `Tray ${tray_entity_id} reported empty, but auto-clear is off. Assignment kept.`,
             details: { trayId: tray_entity_id, reason: 'auto_clear_disabled' },
           });
           return NextResponse.json({ status: 'ignored', reason: 'auto_clear_disabled' });
@@ -166,7 +166,7 @@ export async function POST(request: NextRequest) {
         if (isActivePrintState(current_print_state)) {
           await createActivityLog({
             type: 'tray_change_ignored',
-            message: `Detected empty tray ${tray_entity_id} while printer is ${current_print_state} — assignment preserved for usage accounting`,
+            message: `Tray ${tray_entity_id} reported empty while printer is ${current_print_state}. Assignment kept for usage tracking.`,
             details: { trayId: tray_entity_id, reason: 'active_print_empty_tray', currentPrintState: current_print_state },
           });
           return NextResponse.json({ status: 'ignored', reason: 'active_print_empty_tray' });
@@ -188,7 +188,7 @@ export async function POST(request: NextRequest) {
             if (!stillEmpty) {
               await createActivityLog({
                 type: 'tray_change_ignored',
-                message: `Tray ${tray_entity_id} reported empty but live state no longer empty — assignment preserved`,
+                message: `Tray ${tray_entity_id} reported empty, but live state is not empty. Assignment kept.`,
                 details: { trayId: tray_entity_id, reason: 'tray_no_longer_empty', liveName, liveState },
               });
               return NextResponse.json({ status: 'ignored', reason: 'tray_no_longer_empty' });
@@ -196,7 +196,7 @@ export async function POST(request: NextRequest) {
           } else {
             await createActivityLog({
               type: 'tray_change_ignored',
-              message: `Could not confirm empty state for ${tray_entity_id} (HA not connected) — assignment preserved`,
+              message: `Could not confirm empty tray ${tray_entity_id} (Home Assistant not connected). Assignment kept.`,
               details: { trayId: tray_entity_id, reason: 'ha_unavailable' },
             });
             return NextResponse.json({ status: 'ignored', reason: 'ha_unavailable' });
@@ -205,7 +205,7 @@ export async function POST(request: NextRequest) {
           console.warn('Could not re-query live HA state before unassign; preserving assignment:', err);
           await createActivityLog({
             type: 'tray_change_ignored',
-            message: `Could not confirm empty state for ${tray_entity_id} (HA unreachable) — assignment preserved`,
+            message: `Could not confirm empty tray ${tray_entity_id} (Home Assistant unreachable). Assignment kept.`,
             details: { trayId: tray_entity_id, reason: 'ha_unreachable' },
           });
           return NextResponse.json({ status: 'ignored', reason: 'ha_unreachable' });

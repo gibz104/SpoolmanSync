@@ -35,7 +35,7 @@ export async function POST(request: NextRequest) {
       const results = await dispatchNotification({
         id: 'spoolmansync_test_notification',
         title: 'SpoolmanSync Test Notification',
-        message: 'Notifications are working! You will receive alerts here for low filament, runout risks, and high humidity.',
+        message: 'Test notification from SpoolmanSync. Low stock, runout, and humidity alerts will be sent here.',
         severity: 'info',
         category: 'test',
       });

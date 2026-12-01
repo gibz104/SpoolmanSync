@@ -69,9 +69,9 @@ export async function GET(request: NextRequest) {
     if (isNetworkError(err) && !isTimeoutError(err)) {
       console.error('[OAuth] Pre-flight to %s failed (network):', haUrl, err);
       return NextResponse.json({
-        error: `SpoolmanSync's server cannot reach Home Assistant at ${haUrl}. ` +
-          'Your browser reaching it is not enough — the SpoolmanSync server itself needs network access to this address. ' +
-          'Check Docker networking, firewall rules, and that the URL is reachable from inside the container.',
+        error: `SpoolmanSync server cannot reach Home Assistant at ${haUrl}. ` +
+          'Your browser reaching it is not enough. The server container needs network access to this address. ' +
+          'Check Docker networking, firewall rules, and the URL.',
       }, { status: 400 });
     }
     // Timeout, TLS, or anything else: log and continue with the normal flow.

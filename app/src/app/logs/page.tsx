@@ -432,7 +432,7 @@ export default function LogsPage() {
         </div>
 
         <p className="mb-4 text-xs text-muted-foreground">
-          By default, editing or deleting a usage event only corrects SpoolmanSync statistics — it does not change the
+          By default, editing or deleting a usage event only updates SpoolmanSync statistics. It does not change the
           spool&apos;s remaining weight in Spoolman unless you opt in.
         </p>
 

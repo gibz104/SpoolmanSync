@@ -25,7 +25,7 @@ export interface UnitMoistureSummary {
   level: MoistureLevel;
   /** Human-readable humidity display (e.g. "22%" or "Dry (5/5)"). */
   humidityLabel?: string;
-  /** Effective humidity % used for comparisons (exact % or mapped from Bambu 1–5 index). */
+  /** Effective humidity % used for comparisons (exact % or mapped from Bambu 1-5 index). */
   effectiveHumidityPercent?: number;
   /** Temperature display (e.g. "26.4°C" or "78.1°F"). */
   temperatureLabel?: string;
