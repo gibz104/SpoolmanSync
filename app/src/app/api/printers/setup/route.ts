@@ -116,7 +116,7 @@ export async function POST(request: NextRequest) {
           if (msg.includes('404') || msg.includes('Invalid handler')) {
             const integrationName = targetDomain === 'ha_creality_ws' ? 'ha_creality_ws' : 'ha-bambulab';
             return NextResponse.json({
-              error: `The ${integrationName} integration is not installed in Home Assistant. Please install it via HACS first, then try again.`,
+              error: `The ${integrationName} integration is not installed in Home Assistant. Install it from the Home Assistant Marketplace (formerly HACS), then try again.`,
             }, { status: 400 });
           }
           throw err;

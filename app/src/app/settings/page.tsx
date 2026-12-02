@@ -992,8 +992,8 @@ function SettingsContent() {
                     </div>
                   )}
                   <p className="text-xs text-muted-foreground">
-                    The Bambu Lab integration must be installed via HACS in your Home Assistant instance.
-                    Add your printers in the Bambu Lab section below.
+                    Install ha-bambulab or ha_creality_ws from the Home Assistant Marketplace (formerly HACS), then add
+                    your printers in the Printers section below.
                   </p>
                 </div>
               ) : settings?.embeddedMode ? (
@@ -1177,8 +1177,8 @@ function SettingsContent() {
                     </div>
                   ) : null}
                   <p className="text-xs text-muted-foreground">
-                    The embedded Home Assistant is pre-configured with HACS and the Bambu Lab integration.
-                    Add your printers in the Bambu Lab section below.
+                    Embedded Home Assistant includes ha-bambulab, ha_creality_ws, and the built-in Home Assistant
+                    Marketplace. Add your printers in the Printers section below.
                   </p>
                 </div>
               ) : settings?.homeassistant ? (

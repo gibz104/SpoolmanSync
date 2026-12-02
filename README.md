@@ -58,7 +58,7 @@ Print custom QR label sheets, write NFC sticker tags, and tag AMS trays or stora
 | **Database** | Spoolman | Spoolman | Built-in | Spoolman | Spoolman |
 | **Any filament brand** | Yes | Yes | Yes | Yes | Yes |
 | **Extra hardware** | None (optional phone QR/NFC) | None (optional NFC) | Dedicated console / scale | None (optional CFTag RFID) | None |
-| **Install modes** | HA Add-on, Embedded Docker, External HA | Docker | Custom hardware + slicer fork | Docker | Manual YAML + HACS |
+| **Install modes** | HA Add-on, Embedded Docker, External HA | Docker | Custom hardware + slicer fork | Docker | Manual YAML + Marketplace |
 | **YAML editing** | None (add-on/embedded) / paste once (external) | None | None | None | Extensive |
 | **Slicer-settled usage** | Yes (Bambu per-tray + Creality length) | Yes | Yes (scale + progress) | Yes | Manual templates |
 | **Bambu AMS write-back** | Yes (opt-in via HA) | Yes | Yes | N/A | Manual automation |
@@ -80,7 +80,7 @@ Choose the option that fits your setup:
 3. Install **SpoolmanSync**, start it, and enable **Show in sidebar**.
 4. Open SpoolmanSync from the sidebar and enter your Spoolman URL in **Settings**.
 
-Requires [Spoolman](https://github.com/Donkie/Spoolman) plus [ha-bambulab](https://github.com/greghesp/ha-bambulab) (for Bambu Lab) or [ha_creality_ws](https://github.com/3dg1luk43/ha_creality_ws) (for Creality), both available in [HACS](https://hacs.xyz/).
+Requires [Spoolman](https://github.com/Donkie/Spoolman) plus [ha-bambulab](https://github.com/greghesp/ha-bambulab) (for Bambu Lab) or [ha_creality_ws](https://github.com/3dg1luk43/ha_creality_ws) (for Creality), both available in the Home Assistant Marketplace (formerly [HACS](https://hacs.xyz/)).
 
 ### Option 2: Embedded Mode (no Home Assistant needed)
 
@@ -170,8 +170,8 @@ Finished Bambu Lab prints settle to the exact slicer per-tray weight (including 
 **Do I need to edit YAML?**
 No for add-on and embedded modes. External mode requires pasting generated YAML once for tray-change automations. Usage tracking needs no YAML in any mode.
 
-**Why is SpoolmanSync not in HACS?**
-HACS only installs Home Assistant integrations and frontend cards. SpoolmanSync runs in its own container as a Home Assistant app (add-on), so it is installed from its add-on repository.
+**Why is SpoolmanSync not in the Home Assistant Marketplace (formerly HACS)?**
+The Home Assistant Marketplace only installs in-process integrations, dashboard cards, themes, and templates. SpoolmanSync runs in its own container as a Home Assistant app (add-on), so it is installed from its add-on repository under **Settings -> Apps**.
 
 **Can I run more than one SpoolmanSync instance?**
 Run one instance per Home Assistant + Spoolman pair. Every connected instance deducts print usage.

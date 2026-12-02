@@ -23,8 +23,8 @@ You can also configure the Spoolman URL from the SpoolmanSync Settings page afte
 ## Requirements
 
 - **Spoolman** running and accessible from Home Assistant
-- For Bambu Lab printers: **ha-bambulab** integration installed via [HACS](https://hacs.xyz/)
-- For Creality printers: **ha_creality_ws** integration installed via [HACS](https://hacs.xyz/)
+- For Bambu Lab printers: **ha-bambulab** integration installed from the Home Assistant Marketplace (formerly [HACS](https://hacs.xyz/))
+- For Creality printers: **ha_creality_ws** integration installed from the Home Assistant Marketplace (formerly [HACS](https://hacs.xyz/))
 
 ## Full Documentation
 

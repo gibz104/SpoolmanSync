@@ -1,13 +1,8 @@
 FROM homeassistant/home-assistant:stable
 
 # Create default_config directory for pre-seeded files
+# Home Assistant 2026.11+ includes the built-in Marketplace natively (no manual HACS install needed).
 RUN mkdir -p /default_config/custom_components
-
-# Install HACS to default_config (will be copied to /config on first run)
-RUN cd /default_config/custom_components && \
-    wget -O hacs.zip https://github.com/hacs/integration/releases/latest/download/hacs.zip && \
-    unzip hacs.zip -d hacs && \
-    rm hacs.zip
 
 # Install ha-bambulab integration
 RUN cd /default_config/custom_components && \

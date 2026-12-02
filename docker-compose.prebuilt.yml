@@ -34,7 +34,7 @@ services:
       - HA_MODE=external
 
   # Embedded Home Assistant mode (recommended)
-  # Includes a bundled Home Assistant pre-configured with HACS and ha-bambulab
+  # Includes a bundled Home Assistant pre-configured with ha-bambulab and ha_creality_ws
   app-embedded:
     <<: *app-common
     profiles: ["embedded"]

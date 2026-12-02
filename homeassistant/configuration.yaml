@@ -45,5 +45,5 @@ http:
 # Enable automations
 automation: !include automations.yaml
 
-# Enable HACS (will show in integrations after first start)
-# Users need to add their Bambu printers via the ha-bambulab integration
+# Home Assistant 2026.11+ loads the built-in Marketplace automatically
+# Printers are configured via ha-bambulab or ha_creality_ws in SpoolmanSync Settings

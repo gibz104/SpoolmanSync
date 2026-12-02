@@ -35,7 +35,7 @@ if [ ! -f "$CONFIG_DIR/configuration.yaml" ]; then
     # Note: We don't pre-seed .storage files - HA will create them during onboarding
     # This is more reliable than trying to pre-seed auth files
 
-    # Copy custom_components (HACS, ha-bambulab)
+    # Copy bundled custom_components (bambu_lab, ha_creality_ws)
     echo "Copying custom_components..."
     mkdir -p "$CONFIG_DIR/custom_components"
     if [ -d "$DEFAULT_CONFIG_DIR/custom_components" ]; then
@@ -54,8 +54,8 @@ fi
 # SpoolmanSync image, which is rebuilt with the latest ha-bambulab), refresh the
 # integrations we bundle whenever the bundled version is newer than what is
 # installed. This is what lets embedded-mode users receive ha-bambulab fixes by
-# just updating the image, with no manual steps. We never downgrade, and HACS is
-# left alone because it manages its own updates.
+# just updating the image, with no manual steps. We never downgrade, so newer
+# versions installed via the Home Assistant Marketplace are preserved.
 # This block is best-effort and must never stop Home Assistant from starting:
 # every command is guarded and the calls below are wrapped in `|| true`.
 update_bundled_integration() {
