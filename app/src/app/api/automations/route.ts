@@ -6,12 +6,18 @@ import {
   detectPackagesConfig, addPackagesDirective, addPackageEntry,
   repairDuplicatePackagesDirective,
   stripSpoolmanSyncConfig, toPackageFileContent,
+  upsertSecretEntry, HA_SECRET_KEY,
   type MissingEntityReport,
 } from '@/lib/ha-config-generator';
 import { createActivityLog } from '@/lib/activity-log';
 import { getHiddenPrinters } from '@/app/api/printers/setup/route';
 import { filterHiddenPrinters } from '@/lib/hidden-printers';
-import { getOrCreateWebhookSecret, enableWebhookAuth } from '@/lib/webhook-secret';
+import {
+  getOrCreateWebhookSecret,
+  enableWebhookAuth,
+  getUseHaSecrets,
+  setUseHaSecrets,
+} from '@/lib/webhook-secret';
 import { parseJsonObject } from '@/lib/url-safety';
 import * as fs from 'fs/promises';
 
@@ -51,12 +57,14 @@ export async function GET() {
     const haConnected = isAddonMode() || !!(await prisma.hAConnection.findFirst());
     const embeddedMode = isEmbeddedMode();
     const addonMode = isAddonMode();
+    const useHaSecrets = await getUseHaSecrets();
 
     return NextResponse.json({
       automations,
       haConnected,
       embeddedMode,
       addonMode,
+      useHaSecrets,
       configured: automations.length > 0,
     });
   } catch (error) {
@@ -74,6 +82,12 @@ export async function POST(request: NextRequest) {
     const body = parsed.data;
     const action = body.action;
     const webhookUrl = typeof body.webhookUrl === 'string' ? body.webhookUrl : '';
+
+    if (action === 'set-use-secrets') {
+      const enabled = body.useSecrets === true;
+      await setUseHaSecrets(enabled);
+      return NextResponse.json({ success: true, useHaSecrets: enabled });
+    }
 
     const haClient = await HomeAssistantClient.fromConnection();
     if (!haClient) {
@@ -94,10 +108,14 @@ export async function POST(request: NextRequest) {
         }, { status: 400 });
       }
 
+      const useSecrets = typeof body.useSecrets === 'boolean'
+        ? (await setUseHaSecrets(body.useSecrets), body.useSecrets)
+        : await getUseHaSecrets();
+
       // Use the same config generator as embedded mode for consistency.
       // Generate/inject the webhook secret so the produced automations authenticate.
       const webhookSecret = await getOrCreateWebhookSecret();
-      const config = generateHAConfig(printers, webhookUrl, webhookSecret);
+      const config = generateHAConfig(printers, webhookUrl, webhookSecret, { useSecrets });
 
       // Return printer registration data so the frontend can register
       // automations in the same per-printer format as auto-configure
@@ -117,6 +135,8 @@ export async function POST(request: NextRequest) {
         printerCount: config.printerCount,
         automationsYaml: config.automationsYaml,
         configurationYaml: config.configurationAdditions,
+        secretsYaml: config.secretsYaml,
+        useHaSecrets: useSecrets,
         printerRegistrations,
         missingEntities: config.missingEntities,
       });
@@ -221,10 +241,14 @@ export async function POST(request: NextRequest) {
         ? `http://127.0.0.1:${addonPort}/api/webhook`
         : 'http://spoolmansync-app:3000/api/webhook';
 
+      const useSecrets = typeof body.useSecrets === 'boolean'
+        ? (await setUseHaSecrets(body.useSecrets), body.useSecrets)
+        : await getUseHaSecrets();
+
       // Generate configuration. Generate/inject the webhook secret so the
       // produced automations authenticate to the webhook.
       const webhookSecret = await getOrCreateWebhookSecret();
-      const config = generateHAConfig(printers, internalWebhookUrl, webhookSecret);
+      const config = generateHAConfig(printers, internalWebhookUrl, webhookSecret, { useSecrets });
 
       // Write config files to HA config directory
       // Addon mode: /config/ (mounted via config:rw mapping)
@@ -232,8 +256,30 @@ export async function POST(request: NextRequest) {
       const haConfigPath = isAddonMode() ? '/config' : '/ha-config';
       const automationsPath = `${haConfigPath}/automations.yaml`;
       const configPath = `${haConfigPath}/configuration.yaml`;
+      const secretsPath = `${haConfigPath}/secrets.yaml`;
 
       try {
+        // Validate secrets.yaml upfront before modifying any files (#110).
+        let existingSecrets = '';
+        let secretsExisted = false;
+        let nextSecretsContent = '';
+        if (useSecrets) {
+          try {
+            existingSecrets = await fs.readFile(secretsPath, 'utf-8');
+            secretsExisted = true;
+          } catch (err) {
+            const code = (err as NodeJS.ErrnoException | null)?.code;
+            if (code !== 'ENOENT') throw err;
+          }
+          const secretResult = upsertSecretEntry(existingSecrets, HA_SECRET_KEY, webhookSecret);
+          if (secretResult.conflict) {
+            return NextResponse.json({
+              error: `Cannot configure automatically: ${secretResult.conflict}.`,
+            }, { status: 400 });
+          }
+          nextSecretsContent = secretResult.content;
+        }
+
         // Merge automations.yaml (preserves user-created automations)
         let existingAutomations = '';
         try {
@@ -294,6 +340,13 @@ export async function POST(request: NextRequest) {
           packageFilePath = `${dirPath}/spoolmansync.yaml`;
         }
 
+        let existingPackageContent: string | null = null;
+        try {
+          existingPackageContent = await fs.readFile(/*turbopackIgnore: true*/ packageFilePath, 'utf-8');
+        } catch {
+          existingPackageContent = null;
+        }
+
         const packageContent = toPackageFileContent(config.configurationAdditions);
         await fs.writeFile(packageFilePath, packageContent, 'utf-8');
         console.log(`Wrote package file: ${packageFilePath}`);
@@ -349,6 +402,20 @@ export async function POST(request: NextRequest) {
           configModified = true;
         }
 
+        // Step 5: Write secrets.yaml when !secret mode is enabled (#110).
+        // Never write a secrets.yaml.bak file (it could sit outside .gitignore);
+        // keep the original contents in memory for rollback if checkConfig fails.
+        let secretsWritten = false;
+        if (useSecrets) {
+          if (secretsExisted) {
+            await fs.writeFile(secretsPath, nextSecretsContent, 'utf-8');
+          } else {
+            await fs.writeFile(secretsPath, nextSecretsContent, { encoding: 'utf-8', mode: 0o600 });
+          }
+          secretsWritten = true;
+          console.log('Updated secrets.yaml');
+        }
+
         if (configModified) {
           // Back up before writing
           await fs.writeFile(`${configPath}.bak`, existingConfig, 'utf-8');
@@ -356,22 +423,37 @@ export async function POST(request: NextRequest) {
 
           await fs.writeFile(configPath, finalConfig, 'utf-8');
           console.log('Wrote modified configuration.yaml');
+        }
 
+        if (configModified || secretsWritten) {
           // Validate configuration via HA API
           try {
             const checkResult = await haClient.checkConfig();
             if (checkResult.result === 'invalid') {
               console.error('Configuration validation failed:', checkResult.errors);
 
-              // Revert configuration.yaml from backup
-              await fs.writeFile(configPath, existingConfig, 'utf-8');
-              console.log('Reverted configuration.yaml from backup');
+              if (configModified) {
+                await fs.writeFile(configPath, existingConfig, 'utf-8');
+                console.log('Reverted configuration.yaml from backup');
+              }
 
-              // Clean up package file
-              try { await fs.unlink(packageFilePath); } catch { /* ignore */ }
+              if (existingPackageContent !== null) {
+                await fs.writeFile(packageFilePath, existingPackageContent, 'utf-8');
+              } else {
+                try { await fs.unlink(packageFilePath); } catch { /* ignore */ }
+              }
+
+              if (secretsWritten) {
+                if (secretsExisted) {
+                  await fs.writeFile(secretsPath, existingSecrets, 'utf-8');
+                } else {
+                  try { await fs.unlink(secretsPath); } catch { /* ignore */ }
+                }
+                console.log('Reverted secrets.yaml');
+              }
 
               return NextResponse.json({
-                error: `Configuration validation failed. Your configuration.yaml has been restored from backup. Error: ${checkResult.errors}`,
+                error: `Configuration validation failed. Previous configuration files have been restored. Error: ${checkResult.errors}`,
               }, { status: 400 });
             }
             console.log('Configuration validated successfully');

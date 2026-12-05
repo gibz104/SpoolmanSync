@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { parse as parseYaml } from 'yaml';
-import { generateHAConfig, mergeAutomations, stripSpoolmanSyncConfig } from './ha-config-generator';
+import { generateHAConfig, mergeAutomations, stripSpoolmanSyncConfig, upsertSecretEntry, HA_SECRET_KEY } from './ha-config-generator';
 import type { HAPrinter } from './api/homeassistant';
 
 function bambuPrinter(): HAPrinter {
@@ -80,8 +80,71 @@ describe('generateHAConfig — webhook shared secret injection', () => {
   });
 
   it('omits the token header entirely when no secret is provided', () => {
-    const { configurationAdditions } = generateHAConfig([bambuPrinter()], 'http://hook');
+    const { configurationAdditions, secretsYaml } = generateHAConfig([bambuPrinter()], 'http://hook');
     expect(configurationAdditions).not.toContain('X-SpoolmanSync-Token');
+    expect(secretsYaml).toBe('');
+  });
+
+  it('references the token via !secret and returns a secrets.yaml snippet when useSecrets is enabled (#110)', () => {
+    const { configurationAdditions, secretsYaml } = generateHAConfig([bambuPrinter()], 'http://hook', 'SECRET123', { useSecrets: true });
+    expect(configurationAdditions).toContain(`X-SpoolmanSync-Token: !secret ${HA_SECRET_KEY}`);
+    expect(configurationAdditions).not.toContain('SECRET123');
+    expect(secretsYaml).toBe(`${HA_SECRET_KEY}: "SECRET123"\n`);
+    expect(parseYaml(secretsYaml)).toEqual({ [HA_SECRET_KEY]: 'SECRET123' });
+  });
+
+  it('omits both !secret and secretsYaml when useSecrets is enabled without a secret', () => {
+    const { configurationAdditions, secretsYaml } = generateHAConfig([bambuPrinter()], 'http://hook', '', { useSecrets: true });
+    expect(configurationAdditions).not.toContain('X-SpoolmanSync-Token');
+    expect(secretsYaml).toBe('');
+  });
+});
+
+describe('upsertSecretEntry (#110)', () => {
+  it('creates a valid secrets.yaml from an empty file', () => {
+    const res = upsertSecretEntry('', HA_SECRET_KEY, 'abc123');
+    expect(res.conflict).toBeNull();
+    expect(res.content).toBe('spoolmansync_token: "abc123"\n');
+    expect(parseYaml(res.content)).toEqual({ spoolmansync_token: 'abc123' });
+  });
+
+  it('appends to an existing secrets.yaml while preserving comments and other keys', () => {
+    const existing = '# Home Assistant secrets\nhttp_password: "secret"\n';
+    const res = upsertSecretEntry(existing, HA_SECRET_KEY, 'abc123');
+    expect(res.conflict).toBeNull();
+    expect(res.content).toBe('# Home Assistant secrets\nhttp_password: "secret"\nspoolmansync_token: "abc123"\n');
+    expect(parseYaml(res.content)).toEqual({ http_password: 'secret', spoolmansync_token: 'abc123' });
+  });
+
+  it('updates an existing spoolmansync_token in place without touching comments or similar keys', () => {
+    const existing = [
+      '# spoolmansync_token: "commented"',
+      'spoolmansync_token_2: "keep"',
+      'spoolmansync_token: oldvalue # inline comment',
+      'other: "yes"',
+      '',
+    ].join('\n');
+    const res = upsertSecretEntry(existing, HA_SECRET_KEY, 'newvalue');
+    expect(res.conflict).toBeNull();
+    expect(res.content).toContain('# spoolmansync_token: "commented"');
+    expect(parseYaml(res.content)).toEqual({
+      spoolmansync_token_2: 'keep',
+      spoolmansync_token: 'newvalue',
+      other: 'yes',
+    });
+  });
+
+  it('preserves UTF-8 BOM and CRLF line endings', () => {
+    const existing = '\uFEFFother: "1"\r\nspoolmansync_token: "old"\r\n';
+    const res = upsertSecretEntry(existing, HA_SECRET_KEY, 'fresh');
+    expect(res.conflict).toBeNull();
+    expect(res.content).toBe('\uFEFFother: "1"\r\nspoolmansync_token: "fresh"\r\n');
+  });
+
+  it('refuses multi-line, duplicate, or non-mapping secrets.yaml files', () => {
+    expect(upsertSecretEntry('spoolmansync_token: >\n  old\n', HA_SECRET_KEY, 'x').conflict).toMatch(/multi-line/);
+    expect(upsertSecretEntry('spoolmansync_token: "a"\nspoolmansync_token: "b"\n', HA_SECRET_KEY, 'x').conflict).toMatch(/multiple/);
+    expect(upsertSecretEntry('- item1\n- item2\n', HA_SECRET_KEY, 'x').conflict).toMatch(/mapping/);
   });
 });
 

@@ -16,6 +16,7 @@ import prisma from '@/lib/db';
 
 export const WEBHOOK_SECRET_KEY = 'webhook_secret';
 export const WEBHOOK_AUTH_ENABLED_KEY = 'webhook_auth_enabled';
+export const USE_HA_SECRETS_KEY = 'use_ha_secrets';
 export const WEBHOOK_TOKEN_HEADER = 'x-spoolmansync-token';
 
 /** Return the stored webhook secret, or null if one has not been generated yet. */
@@ -66,6 +67,35 @@ export async function getOrCreateWebhookSecret(): Promise<string> {
   if (stored) return stored;
   await prisma.settings.update({ where: { key: WEBHOOK_SECRET_KEY }, data: { value: secret } });
   return secret;
+}
+
+/**
+ * Replace the stored webhook secret with a new random value (#110).
+ * Callers must remind the user to update Home Assistant and restart it.
+ */
+export async function regenerateWebhookSecret(): Promise<string> {
+  const secret = randomBytes(32).toString('hex');
+  await prisma.settings.upsert({
+    where: { key: WEBHOOK_SECRET_KEY },
+    create: { key: WEBHOOK_SECRET_KEY, value: secret },
+    update: { value: secret },
+  });
+  return secret;
+}
+
+/** Whether generated Home Assistant config should reference the token via !secret (#110). */
+export async function getUseHaSecrets(): Promise<boolean> {
+  const setting = await prisma.settings.findUnique({ where: { key: USE_HA_SECRETS_KEY } });
+  return setting?.value === 'true';
+}
+
+/** Persist the !secret preference for Home Assistant config generation (#110). */
+export async function setUseHaSecrets(enabled: boolean): Promise<void> {
+  await prisma.settings.upsert({
+    where: { key: USE_HA_SECRETS_KEY },
+    create: { key: USE_HA_SECRETS_KEY, value: String(enabled) },
+    update: { value: String(enabled) },
+  });
 }
 
 /** Constant-time comparison of a provided token against the configured secret. */

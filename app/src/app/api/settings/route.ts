@@ -11,7 +11,7 @@ import {
 } from '@/lib/api/homeassistant';
 import { createActivityLog } from '@/lib/activity-log';
 import { reconnectUsageTracker, NEVER_AUTO_LEARN_SERIAL_KEY } from '@/lib/usage/tracker';
-import { isWebhookAuthEnabled } from '@/lib/webhook-secret';
+import { isWebhookAuthEnabled, regenerateWebhookSecret } from '@/lib/webhook-secret';
 import { parseJsonObject, parseServiceUrl, trimTrailingSlashes } from '@/lib/url-safety';
 import { PRINTER_ORDER_KEY, isPrinterOrder, mergePrinterOrder, parsePrinterOrder } from '@/lib/printer-order';
 import {
@@ -545,6 +545,17 @@ export async function POST(request: NextRequest) {
         where: { key: CREALITY_WRITEBACK_KEY },
         create: { key: CREALITY_WRITEBACK_KEY, value: String(enabled) },
         update: { value: String(enabled) },
+      });
+      return NextResponse.json({ success: true });
+    }
+
+    if (type === 'regenerate_webhook_secret') {
+      // Rotate the webhook shared secret if it was exposed (#110).
+      // Do not echo the new secret here; Automations renders it when needed.
+      await regenerateWebhookSecret();
+      await createActivityLog({
+        type: 'connection',
+        message: 'Webhook token regenerated. Update your Home Assistant configuration and restart Home Assistant.',
       });
       return NextResponse.json({ success: true });
     }

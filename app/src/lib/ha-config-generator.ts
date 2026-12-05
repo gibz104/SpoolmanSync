@@ -27,12 +27,22 @@ export interface MissingEntityReport {
   breaksUsageTracking: boolean;
 }
 
+/** Key written to Home Assistant's secrets.yaml when !secret mode is enabled (#110). */
+export const HA_SECRET_KEY = 'spoolmansync_token';
+
 export interface GeneratedConfig {
   automationsYaml: string;
   configurationAdditions: string;
+  /** Snippet for Home Assistant's secrets.yaml when useSecrets is enabled, else empty. */
+  secretsYaml: string;
   printerCount: number;
   trayCount: number;
   missingEntities: MissingEntityReport[];
+}
+
+export interface GenerateHAConfigOptions {
+  /** Reference the webhook token via `!secret spoolmansync_token` instead of a literal value (#110). */
+  useSecrets?: boolean;
 }
 
 /** Automation ids this generator writes; anything else in automations.yaml is the user's. */
@@ -44,12 +54,14 @@ const GENERATED_AUTOMATION_ID = /^spoolmansync_(?:update_spool|tray_change)_[A-Z
 export function generateHAConfig(
   printers: HAPrinter[],
   webhookUrl: string,
-  webhookSecret: string = ''
+  webhookSecret: string = '',
+  options: GenerateHAConfigOptions = {},
 ): GeneratedConfig {
   if (printers.length === 0) {
     return {
       automationsYaml: '[]',
       configurationAdditions: '',
+      secretsYaml: '',
       printerCount: 0,
       trayCount: 0,
       missingEntities: [],
@@ -109,9 +121,11 @@ export function generateHAConfig(
     ));
   }
 
+  const useSecrets = options.useSecrets === true;
   return {
     automationsYaml: automations.join('\n'),
-    configurationAdditions: configurationAdditions(printers.map(p => p.prefix), webhookUrl, webhookSecret),
+    configurationAdditions: configurationAdditions(printers.map(p => p.prefix), webhookUrl, webhookSecret, useSecrets),
+    secretsYaml: useSecrets && webhookSecret ? `${HA_SECRET_KEY}: ${JSON.stringify(webhookSecret)}\n` : '',
     // Printers actually configured — differs from printers.length only when one
     // was skipped above for having no trays.
     printerCount,
@@ -194,8 +208,17 @@ ${creality
 /**
  * The rest_command the tray-change automations call.
  */
-function configurationAdditions(prefixes: string[], webhookUrl: string, webhookSecret: string = ''): string {
-  const secretHeader = webhookSecret ? `\n      X-SpoolmanSync-Token: "${webhookSecret}"` : '';
+function configurationAdditions(
+  prefixes: string[],
+  webhookUrl: string,
+  webhookSecret: string = '',
+  useSecrets: boolean = false,
+): string {
+  const secretHeader = webhookSecret
+    ? useSecrets
+      ? `\n      X-SpoolmanSync-Token: !secret ${HA_SECRET_KEY}`
+      : `\n      X-SpoolmanSync-Token: "${webhookSecret}"`
+    : '';
   return `
 # =============================================================================
 # SpoolmanSync Configuration
@@ -583,4 +606,84 @@ export function toPackageFileContent(configurationAdditions: string): string {
 
   return '# SpoolmanSync package — auto-generated, do not edit manually\n' +
     lines.slice(firstKeyIndex).join('\n');
+}
+
+export interface UpsertSecretResult {
+  content: string;
+  /** Human-readable reason secrets.yaml was not modified; null on success. */
+  conflict: string | null;
+}
+
+/**
+ * Add or update a single top-level key in Home Assistant's secrets.yaml (#110).
+ *
+ * Preserves comments, unrelated keys, UTF-8 BOM, and CRLF line endings. Refuses
+ * with a conflict when secrets.yaml is not a top-level mapping, has duplicate
+ * entries for the key, or stores the key as a multi-line value.
+ */
+export function upsertSecretEntry(existingContent: string, key: string, value: string): UpsertSecretResult {
+  const eol = existingContent.includes('\r\n') ? '\r\n' : '\n';
+  const hasBom = existingContent.charCodeAt(0) === 0xfeff;
+  const body = hasBom ? existingContent.slice(1) : existingContent;
+  const entry = `${key}: ${JSON.stringify(value)}`;
+
+  if (!body.trim()) {
+    return { content: (hasBom ? '\uFEFF' : '') + entry + eol, conflict: null };
+  }
+
+  const rawLines = body.split(/\r?\n/);
+  if (body.endsWith('\n')) rawLines.pop();
+
+  for (const line of rawLines) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const indent = line.length - line.trimStart().length;
+    if (indent === 0 && /^(?:-(\s|$)|[\[{])/.test(line)) {
+      return {
+        content: existingContent,
+        conflict: 'secrets.yaml is not a key-value YAML mapping',
+      };
+    }
+  }
+
+  const escapedKey = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const keyPattern = new RegExp(`^${escapedKey}\\s*:(.*)$`);
+  const matches: number[] = [];
+  for (let i = 0; i < rawLines.length; i++) {
+    if (keyPattern.test(rawLines[i])) matches.push(i);
+  }
+
+  if (matches.length > 1) {
+    return {
+      content: existingContent,
+      conflict: `secrets.yaml has multiple ${key} entries that SpoolmanSync cannot update automatically`,
+    };
+  }
+
+  if (matches.length === 1) {
+    const idx = matches[0];
+    const rest = (keyPattern.exec(rawLines[idx])?.[1] ?? '').replace(/#.*$/, '').trim();
+    const isBlockScalar = /^[|>][-+]?\d*$/.test(rest);
+    let hasIndentedContinuation = false;
+    for (let j = idx + 1; j < rawLines.length; j++) {
+      const trimmed = rawLines[j].trim();
+      if (!trimmed || trimmed.startsWith('#')) continue;
+      hasIndentedContinuation = rawLines[j].length > rawLines[j].trimStart().length;
+      break;
+    }
+    if (isBlockScalar || hasIndentedContinuation) {
+      return {
+        content: existingContent,
+        conflict: `secrets.yaml has a multi-line ${key} entry that SpoolmanSync cannot update automatically`,
+      };
+    }
+    rawLines[idx] = entry;
+  } else {
+    rawLines.push(entry);
+  }
+
+  return {
+    content: (hasBom ? '\uFEFF' : '') + rawLines.join(eol) + eol,
+    conflict: null,
+  };
 }

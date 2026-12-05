@@ -7,6 +7,8 @@ import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
 import { Alert, AlertDescription } from '@/components/ui/alert';
+import { Checkbox } from '@/components/ui/checkbox';
+import { Label } from '@/components/ui/label';
 import {
   Dialog,
   DialogContent,
@@ -35,6 +37,7 @@ interface AutomationData {
   printerCount: number;
   automationsYaml: string;
   configurationYaml: string;
+  secretsYaml?: string;
   printerRegistrations: PrinterRegistration[];
   missingEntities?: MissingEntityReport[];
 }
@@ -102,6 +105,8 @@ export default function AutomationsPage() {
   const [embeddedMode, setEmbeddedMode] = useState(false);
   const [addonMode, setAddonMode] = useState(false);
   const [configured, setConfigured] = useState(false);
+  const [useHaSecrets, setUseHaSecrets] = useState(false);
+  const [copiedSecrets, setCopiedSecrets] = useState(false);
   const [copiedConfig, setCopiedConfig] = useState(false);
   const [copiedAutomations, setCopiedAutomations] = useState(false);
   const [printerCount, setPrinterCount] = useState<number | null>(null);
@@ -150,9 +155,28 @@ export default function AutomationsPage() {
       setHaConnected(data.haConnected);
       setEmbeddedMode(data.embeddedMode || false);
       setAddonMode(data.addonMode || false);
+      setUseHaSecrets(data.useHaSecrets || false);
       setConfigured(data.configured || false);
     } catch (err) {
       console.error('Failed to fetch automations:', err);
+    }
+  };
+
+  const toggleUseHaSecrets = async (enabled: boolean) => {
+    setUseHaSecrets(enabled);
+    try {
+      const res = await fetch('/api/automations', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'set-use-secrets', useSecrets: enabled }),
+      });
+      if (!res.ok) throw new Error();
+      if (!embeddedMode && !addonMode && automationData && webhookUrl.trim()) {
+        await generateConfig(enabled);
+      }
+    } catch {
+      setUseHaSecrets(!enabled);
+      toast.error('Failed to save secrets.yaml preference');
     }
   };
 
@@ -165,6 +189,7 @@ export default function AutomationsPage() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           action: 'auto-configure',
+          useSecrets: useHaSecrets,
         }),
       });
 
@@ -215,11 +240,12 @@ export default function AutomationsPage() {
   };
 
   // Generate config for manual mode
-  const generateConfig = async () => {
+  const generateConfig = async (useSecretsOverride?: boolean) => {
     if (!webhookUrl.trim()) {
       toast.error('Please enter the SpoolmanSync URL');
       return;
     }
+    const useSecrets = useSecretsOverride ?? useHaSecrets;
     setLoading(true);
     try {
       // Append /api/webhook to the base URL
@@ -232,6 +258,7 @@ export default function AutomationsPage() {
         body: JSON.stringify({
           action: 'discover',
           webhookUrl: fullWebhookUrl,
+          useSecrets,
         }),
       });
 
@@ -243,7 +270,9 @@ export default function AutomationsPage() {
       const data = await res.json();
       setAutomationData(data);
       setMissingEntities(data.missingEntities || []);
-      toast.success(`Found ${data.trayCount} trays to monitor`);
+      if (useSecretsOverride === undefined) {
+        toast.success(`Found ${data.trayCount} trays to monitor`);
+      }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to generate config');
     } finally {
@@ -251,19 +280,23 @@ export default function AutomationsPage() {
     }
   };
 
-  const copyToClipboard = async (text: string, type: 'config' | 'automations') => {
+  const copyToClipboard = async (text: string, type: 'secrets' | 'config' | 'automations') => {
     try {
       if (!(await copyText(text))) throw new Error('copy failed');
 
-      if (type === 'config') {
+      if (type === 'secrets') {
+        setCopiedSecrets(true);
+        setTimeout(() => setCopiedSecrets(false), 2000);
+      } else if (type === 'config') {
         setCopiedConfig(true);
         setTimeout(() => setCopiedConfig(false), 2000);
       } else {
         setCopiedAutomations(true);
         setTimeout(() => setCopiedAutomations(false), 2000);
       }
-      toast.success(`${type === 'config' ? 'Configuration' : 'Automations'} copied to clipboard`);
-    } catch (err) {
+      const label = type === 'secrets' ? 'secrets.yaml snippet' : type === 'config' ? 'Configuration' : 'Automations';
+      toast.success(`${label} copied to clipboard`);
+    } catch {
       toast.error('Failed to copy to clipboard');
     }
   };
@@ -367,6 +400,22 @@ export default function AutomationsPage() {
                       <li>Auto-assign Bambu spools by their RFID serial, and clear trays that are emptied</li>
                       <li>Remove the usage-tracking helpers earlier versions added</li>
                     </ul>
+                    <div className="flex items-start space-x-3 mb-4">
+                      <Checkbox
+                        id="use-ha-secrets-auto"
+                        checked={useHaSecrets}
+                        onCheckedChange={(checked) => toggleUseHaSecrets(checked === true)}
+                        disabled={loading}
+                      />
+                      <div className="space-y-1">
+                        <Label htmlFor="use-ha-secrets-auto" className="text-sm font-medium cursor-pointer">
+                          Reference webhook token from secrets.yaml
+                        </Label>
+                        <p className="text-xs text-muted-foreground">
+                          Writes <code>spoolmansync_token</code> to Home Assistant&apos;s <code>secrets.yaml</code> and references it with <code>!secret</code> instead of putting the token in the package file.
+                        </p>
+                      </div>
+                    </div>
                     <Button
                       onClick={autoConfigure}
                       disabled={loading || !haConnected || printerCount === 0}
@@ -378,17 +427,35 @@ export default function AutomationsPage() {
                 )}
 
                 {configured && (
-                  <div className="pt-4 border-t">
-                    <Button
-                      variant="outline"
-                      onClick={autoConfigure}
-                      disabled={loading}
-                    >
-                      {loading ? 'Reconfiguring...' : 'Reconfigure Automations'}
-                    </Button>
-                    <p className="text-xs text-muted-foreground mt-2">
-                      Use this if you&apos;ve added new printers or need to update the configuration.
-                    </p>
+                  <div className="pt-4 border-t space-y-4">
+                    <div className="flex items-start space-x-3">
+                      <Checkbox
+                        id="use-ha-secrets-reconfig"
+                        checked={useHaSecrets}
+                        onCheckedChange={(checked) => toggleUseHaSecrets(checked === true)}
+                        disabled={loading}
+                      />
+                      <div className="space-y-1">
+                        <Label htmlFor="use-ha-secrets-reconfig" className="text-sm font-medium cursor-pointer">
+                          Reference webhook token from secrets.yaml
+                        </Label>
+                        <p className="text-xs text-muted-foreground">
+                          Writes <code>spoolmansync_token</code> to Home Assistant&apos;s <code>secrets.yaml</code> and references it with <code>!secret</code>. Click Reconfigure Automations to apply.
+                        </p>
+                      </div>
+                    </div>
+                    <div>
+                      <Button
+                        variant="outline"
+                        onClick={autoConfigure}
+                        disabled={loading}
+                      >
+                        {loading ? 'Reconfiguring...' : 'Reconfigure Automations'}
+                      </Button>
+                      <p className="text-xs text-muted-foreground mt-2">
+                        Use this if you&apos;ve added new printers or need to update the configuration.
+                      </p>
+                    </div>
                   </div>
                 )}
               </CardContent>
@@ -514,7 +581,24 @@ export default function AutomationsPage() {
                 </p>
               </div>
 
-              <Button onClick={generateConfig} disabled={loading || !haConnected || !webhookUrl.trim()}>
+              <div className="flex items-start space-x-3">
+                <Checkbox
+                  id="use-ha-secrets-external"
+                  checked={useHaSecrets}
+                  onCheckedChange={(checked) => toggleUseHaSecrets(checked === true)}
+                  disabled={loading}
+                />
+                <div className="space-y-1">
+                  <Label htmlFor="use-ha-secrets-external" className="text-sm font-medium cursor-pointer">
+                    Reference webhook token from secrets.yaml
+                  </Label>
+                  <p className="text-xs text-muted-foreground">
+                    Uses <code>!secret spoolmansync_token</code> in <code>configuration.yaml</code> and shows a separate <code>secrets.yaml</code> entry so the token stays out of version-controlled configs.
+                  </p>
+                </div>
+              </div>
+
+              <Button onClick={() => generateConfig()} disabled={loading || !haConnected || !webhookUrl.trim()}>
                 {loading ? 'Generating...' : 'Generate Configuration'}
               </Button>
             </CardContent>
@@ -525,6 +609,36 @@ export default function AutomationsPage() {
           {/* Generated Config */}
           {automationData && (
             <>
+              {/* secrets.yaml Card */}
+              {automationData.secretsYaml && (
+                <Card>
+                  <CardHeader>
+                    <CardTitle className="flex items-center justify-between">
+                      <span>secrets.yaml</span>
+                      <Badge variant="secondary">!secret</Badge>
+                    </CardTitle>
+                    <CardDescription>
+                      Add this to your Home Assistant <code>secrets.yaml</code> file
+                    </CardDescription>
+                  </CardHeader>
+                  <CardContent className="space-y-4">
+                    <div className="relative">
+                      <pre className="p-4 bg-muted rounded-lg overflow-x-auto text-xs max-h-96">
+                        {automationData.secretsYaml}
+                      </pre>
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        className="absolute top-2 right-2"
+                        onClick={() => copyToClipboard(automationData.secretsYaml!, 'secrets')}
+                      >
+                        {copiedSecrets ? 'Copied!' : 'Copy'}
+                      </Button>
+                    </div>
+                  </CardContent>
+                </Card>
+              )}
+
               {/* Configuration.yaml Card */}
               <Card>
                 <CardHeader>
@@ -588,6 +702,11 @@ export default function AutomationsPage() {
                 </CardHeader>
                 <CardContent className="space-y-4">
                   <ol className="list-decimal list-inside space-y-2 text-sm">
+                    {automationData.secretsYaml && (
+                      <li>
+                        Copy the <strong>secrets.yaml</strong> line above and add it to your Home Assistant <code>secrets.yaml</code> file
+                      </li>
+                    )}
                     <li>
                       Copy the <strong>configuration.yaml</strong> content above and add it to your Home Assistant <code>configuration.yaml</code> file.
                       If an earlier version&apos;s SpoolmanSync block is already there, replace it: usage is now tracked by SpoolmanSync itself,

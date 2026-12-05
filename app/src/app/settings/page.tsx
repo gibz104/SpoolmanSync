@@ -106,6 +106,7 @@ function SettingsContent() {
   const [addPrinterOpen, setAddPrinterOpen] = useState(false);
   const [removingPrinter, setRemovingPrinter] = useState<string | null>(null);
   const [readdingPrinter, setReaddingPrinter] = useState<string | null>(null);
+  const [regeneratingToken, setRegeneratingToken] = useState(false);
 
   // Admin credentials state (embedded mode)
   // Password is no longer returned on load; it is fetched on demand via the reveal endpoint.
@@ -436,6 +437,33 @@ function SettingsContent() {
       toast.error(err instanceof Error ? err.message : 'Failed to re-add printer');
     } finally {
       setReaddingPrinter(null);
+    }
+  };
+
+  const regenerateWebhookToken = async () => {
+    const confirmMessage = settings?.embeddedMode
+      ? 'Generate a new webhook token? Tray-change webhooks will stop working until you click Reconfigure Automations.'
+      : settings?.addonMode
+        ? 'Generate a new webhook token? Tray-change webhooks will stop working until you click Reconfigure Automations and restart Home Assistant.'
+        : 'Generate a new webhook token? Tray-change webhooks will stop working until you update the token in Home Assistant and restart Home Assistant.';
+    if (!window.confirm(confirmMessage)) return;
+
+    setRegeneratingToken(true);
+    try {
+      const res = await fetch('/api/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ type: 'regenerate_webhook_secret' }),
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        throw new Error(data.error || 'Failed to regenerate webhook token');
+      }
+      toast.success('Webhook token regenerated. Open Automations to update Home Assistant and restart it.');
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to regenerate webhook token');
+    } finally {
+      setRegeneratingToken(false);
     }
   };
 
@@ -1451,9 +1479,19 @@ function SettingsContent() {
                     </div>
                   )}
                   {settings?.webhookConfigured && (
-                    <p className="text-xs text-muted-foreground pt-2 border-t">
-                      Webhook authentication: enabled
-                    </p>
+                    <div className="flex items-center justify-between gap-3 pt-2 border-t">
+                      <p className="text-xs text-muted-foreground">
+                        Webhook authentication: enabled
+                      </p>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        onClick={regenerateWebhookToken}
+                        disabled={regeneratingToken}
+                      >
+                        {regeneratingToken ? 'Regenerating...' : 'Regenerate token'}
+                      </Button>
+                    </div>
                   )}
                 </div>
               </CardContent>
