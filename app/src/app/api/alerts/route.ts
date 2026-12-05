@@ -75,6 +75,17 @@ export async function POST(request: NextRequest) {
     }
 
     if (body.type === 'moisture') {
+      const rawOverride = body.overrideMaxHumidity;
+      if (
+        rawOverride !== undefined &&
+        rawOverride !== null &&
+        (typeof rawOverride !== 'number' || !Number.isFinite(rawOverride) || rawOverride < 5 || rawOverride > 95)
+      ) {
+        return NextResponse.json(
+          { error: 'overrideMaxHumidity must be a number between 5 and 95 (or null)' },
+          { status: 400 }
+        );
+      }
       const moistureConfig = normalizeMoistureConfig(body);
       await saveMoistureConfig(moistureConfig);
       if (!moistureConfig.enabled) {

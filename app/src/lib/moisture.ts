@@ -147,7 +147,16 @@ async function saveActiveHumidityAlerts(alerts: ActiveHumidityAlert[]): Promise<
 export function maxSafeHumidityForMaterial(material: string | undefined | null, overrideMax?: number | null): number {
   if (typeof overrideMax === 'number' && Number.isFinite(overrideMax)) return overrideMax;
   const token = baseMaterialToken(material);
-  return MATERIAL_MAX_HUMIDITY[token] ?? DEFAULT_MAX_HUMIDITY;
+  if (!token) return DEFAULT_MAX_HUMIDITY;
+  if (MATERIAL_MAX_HUMIDITY[token] !== undefined) return MATERIAL_MAX_HUMIDITY[token];
+  if (/^PA\d*(?:HT)?-(?:CF|GF)$/.test(token)) return MATERIAL_MAX_HUMIDITY['PA-CF'];
+  if (/^PA\d+$/.test(token)) return MATERIAL_MAX_HUMIDITY.PA;
+  if (/^TPU\d+[A-Z]?$/.test(token)) return MATERIAL_MAX_HUMIDITY.TPU;
+  if (token.includes('-')) {
+    const prefix = token.split('-')[0];
+    if (MATERIAL_MAX_HUMIDITY[prefix] !== undefined) return MATERIAL_MAX_HUMIDITY[prefix];
+  }
+  return DEFAULT_MAX_HUMIDITY;
 }
 
 /** Evaluate an AMS / CFS / Virtual Dry-Box unit's moisture status against its assigned spools. */

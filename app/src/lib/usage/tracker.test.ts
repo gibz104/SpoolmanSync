@@ -582,10 +582,19 @@ describe('Bambu', () => {
 
     expect(spoolman.spools.find(s => s.id === 2)!.extra.tag).toBe('a1b2c3d4e5f60718');
     expect(spoolman.spools.find(s => s.id === 1)!.extra.tag).toBeUndefined();
+    const allSessions = await sessions();
+    expect(allSessions[0].attention).toContain('spool #2');
+    expect(allSessions[0].attention).toContain('already has this serial');
     const warnings = await prisma.activityLog.findMany({ where: { type: 'usage_attention' } });
     expect(warnings).toHaveLength(1);
     expect(warnings[0].message).toContain('spool #2');
     expect(warnings[0].message).toContain('already has this serial');
+    expect(JSON.parse(warnings[0].details!)).toMatchObject({
+      printer: 'x1c_serial',
+      sessionId: allSessions[0].id,
+      spoolId: 1,
+      holderSpoolId: 2,
+    });
   });
 
   it('never overwrites a different Bambu serial already on the billed spool (#111)', async () => {
@@ -594,9 +603,65 @@ describe('Bambu', () => {
     await bambuPrint(ha, flush, { name: 'benchy', plate: 10, tray: 1 });
 
     expect(spoolman.spools.find(s => s.id === 1)!.extra.tag).toBe(JSON.stringify('1122334455667788'));
+    const allSessions = await sessions();
+    expect(allSessions[0].attention).toContain('already has a different serial');
     const warnings = await prisma.activityLog.findMany({ where: { type: 'usage_attention' } });
     expect(warnings).toHaveLength(1);
     expect(warnings[0].message).toContain('already has a different serial');
+    expect(JSON.parse(warnings[0].details!)).toMatchObject({
+      printer: 'x1c_serial',
+      sessionId: allSessions[0].id,
+      spoolId: 1,
+    });
+  });
+
+  it('re-checks serial conflicts on subsequent prints so fixes take effect without restarting and overlooked mismatches warn again', async () => {
+    spoolman.spools.find(s => s.id === 2)!.extra.tag = 'a1b2c3d4e5f60718';
+    ha.attr(X1.tray(1), { tray_uuid: 'A1B2C3D4E5F60718' });
+
+    // Print 1: conflict warns and flags session #1
+    await bambuPrint(ha, flush, { name: 'print-1', plate: 10, tray: 1 });
+    // Print 2 (user overlooked misassigned spool): warns again and flags session #2
+    await bambuPrint(ha, flush, { name: 'print-2', plate: 12, tray: 1 });
+
+    const twoSessions = await sessions();
+    expect(twoSessions).toHaveLength(2);
+    expect(twoSessions[0].attention).toContain('already has this serial');
+    expect(twoSessions[1].attention).toContain('already has this serial');
+    const warnings = await prisma.activityLog.findMany({ where: { type: 'usage_attention' }, orderBy: { createdAt: 'asc' } });
+    expect(warnings).toHaveLength(2);
+    expect(JSON.parse(warnings[0].details!).sessionId).toBe(twoSessions[0].id);
+    expect(JSON.parse(warnings[1].details!).sessionId).toBe(twoSessions[1].id);
+
+    // User fixes the conflicting tag on spool #2 in Spoolman -> Print 3 learns serial without restart!
+    spoolman.spools.find(s => s.id === 2)!.extra.tag = JSON.stringify('');
+    await bambuPrint(ha, flush, { name: 'print-3', plate: 14, tray: 1 });
+    expect(spoolman.spools.find(s => s.id === 1)!.extra.tag).toBe(JSON.stringify('A1B2C3D4E5F60718'));
+    const threeSessions = await sessions();
+    expect(threeSessions[2].attention).toBeNull();
+  });
+
+  it('falls back to material or unnamed when logging serial conflicts or tag writes for unnamed filaments', async () => {
+    spoolman.spools.find(s => s.id === 1)!.filament.name = '';
+    spoolman.spools.find(s => s.id === 1)!.filament.material = 'PETG';
+    spoolman.spools.find(s => s.id === 2)!.filament.name = '';
+    spoolman.spools.find(s => s.id === 2)!.filament.material = '';
+    spoolman.spools.find(s => s.id === 2)!.extra.tag = 'a1b2c3d4e5f60718';
+    ha.attr(X1.tray(1), { tray_uuid: 'A1B2C3D4E5F60718' });
+
+    await bambuPrint(ha, flush, { name: 'unnamed-conflict', plate: 10, tray: 1 });
+    const conflictLog = await prisma.activityLog.findFirstOrThrow({ where: { type: 'usage_attention' } });
+    expect(conflictLog.message).toContain('spool #1 (PETG)');
+    expect(conflictLog.message).toContain('spool #2 (unnamed)');
+    expect(conflictLog.message).not.toContain('()');
+
+    // Clear conflict and verify tag_stored also uses the fallback
+    spoolman.spools.find(s => s.id === 2)!.extra.tag = JSON.stringify('');
+    spoolman.spools.find(s => s.id === 1)!.filament.material = '';
+    await bambuPrint(ha, flush, { name: 'unnamed-stored', plate: 12, tray: 1 });
+    const storedLog = await prisma.activityLog.findFirstOrThrow({ where: { type: 'tag_stored' } });
+    expect(storedLog.message).toContain('spool #1 (unnamed)');
+    expect(storedLog.message).not.toContain('()');
   });
 
   it('recognizes a matching hand-entered bare serial without rewriting or warning', async () => {

@@ -58,6 +58,11 @@ const DISALLOWED_HA_NOTIFY_TARGETS = new Set(['persistent_notification', 'send_m
 const DISCORD_MAX_TITLE = 256;
 const DISCORD_MAX_DESCRIPTION = 4096;
 
+/** Redact any http(s) URL in an error message before returning or logging it. */
+export function redactUrlInMessage(message: string): string {
+  return message.replace(/https?:\/\/\S+/gi, '[redacted]');
+}
+
 /** Parse and sanitize an untrusted NotificationConfig payload. */
 export function normalizeNotificationConfig(raw: unknown): { config: NotificationConfig; error?: string } {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
@@ -337,10 +342,11 @@ export async function dispatchNotification(
       }
       return [{ channel: 'webhook', ok: true }];
     } catch (err) {
+      const raw = err instanceof Error ? err.message : 'Webhook request failed';
       return [{
         channel: 'webhook',
         ok: false,
-        error: err instanceof Error ? err.message : 'Webhook request failed',
+        error: redactUrlInMessage(raw),
       }];
     } finally {
       await res?.body?.cancel().catch(() => {});
@@ -354,7 +360,7 @@ export async function dispatchNotification(
 
   for (const r of results) {
     if (!r.ok) {
-      const safeError = (r.error ?? 'Unknown error').replace(/https?:\/\/\S+/gi, '[redacted]');
+      const safeError = redactUrlInMessage(r.error ?? 'Unknown error');
       console.warn(`[notifications] Delivery failed on ${r.channel}: ${safeError}`);
     }
   }

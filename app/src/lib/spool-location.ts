@@ -18,7 +18,7 @@
  *   changed by hand is left alone.
  */
 import prisma from '@/lib/db';
-import { AMS_3H_NAME, HomeAssistantClient } from '@/lib/api/homeassistant';
+import { AMS_3H_NAME, AMS_3P_NAME, HomeAssistantClient } from '@/lib/api/homeassistant';
 import { getVirtualPrinters, virtualSlotKey } from '@/lib/virtual-printers';
 import {
   SPOOLMAN_LOCATION_MAX,
@@ -184,7 +184,11 @@ export function legacyTraySuffixes(
   // An AMS 3H was listed as "AMS 1", with its first four trays only, until
   // SpoolmanSync recognized it: ha-bambulab 2.4 names its device "..._AMS_3H",
   // which read as no unit number. (2.3 and earlier never registered one.)
-  if (amsName === AMS_3H_NAME && trayNumber <= 4) {
+  // Likewise an AMS 3P (seven trays) fell back to "AMS 1" until recognized.
+  if (
+    (amsName === AMS_3H_NAME && trayNumber <= 4) ||
+    (amsName === AMS_3P_NAME && trayNumber <= 7)
+  ) {
     for (const g of [granularity, ...seenGranularities]) add(realTraySuffix('AMS 1', trayNumber, false, undefined, g));
   }
 

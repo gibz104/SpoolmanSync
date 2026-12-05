@@ -22,7 +22,7 @@ const {
   AMS_3P_NUMBER,
   filterNonPrinterBambuEntries,
 } = await import('./api/homeassistant');
-const { watchFor } = await import('./usage/printers');
+const { watchFor, watchedEntities } = await import('./usage/printers');
 const { legacyTraySuffixes } = await import('./spool-location');
 const { GET: printerSetupGet } = await import('@/app/api/printers/setup/route');
 import type { HAPrinter } from './api/homeassistant';
@@ -320,6 +320,14 @@ describe('AMS 3H location labels', () => {
     expect(legacyTraySuffixes(AMS_3H_NAME, 5, false)).toEqual([]);
     expect(legacyTraySuffixes(AMS_3H_NAME, 9, false, undefined, 'tray', ['tray', 'ams'])).toEqual(['AMS 3H']);
     expect(legacyTraySuffixes('AMS 1', 2, false)).toEqual([]);
+  });
+
+  it('recognizes the legacy "AMS 1" labels for AMS 3P trays 1-7 and ignores tray 8+', () => {
+    expect(legacyTraySuffixes(AMS_3P_NAME, 1, false)).toEqual(['AMS 1 Tray 1']);
+    expect(legacyTraySuffixes(AMS_3P_NAME, 7, false)).toEqual(['AMS 1 Tray 7']);
+    expect(legacyTraySuffixes(AMS_3P_NAME, 5, false, undefined, 'ams', ['tray', 'ams']))
+      .toEqual(['AMS 1', 'AMS 1 Tray 5', 'AMS 3P Tray 5']);
+    expect(legacyTraySuffixes(AMS_3P_NAME, 8, false)).toEqual([]);
   });
 });
 
@@ -650,6 +658,20 @@ describe('AMS 3P, zone sensors, drying capabilities, and non-printer entry filte
     expect(pZone.ams_units[0].environment?.drying_active).toBe(true);
     expect(pZone.ams_units[0].environment?.drying_remaining_minutes).toBe(180);
     expect(pZone.ams_units[0].environment?.drying_entity_id).toBe('sensor.h3c_ams_zone_2_remaining_drying_time');
+    expect(pZone.ams_units[0].environment?.drying_entity_ids).toEqual([
+      'sensor.h3c_ams_zone_1_dry_time',
+      'sensor.h3c_ams_zone_2_remaining_drying_time',
+    ]);
+
+    // watchFor and watchedEntities subscribe to ALL multi-zone drying entities
+    const watch = watchFor(pZone)!;
+    expect(watch.amsDrying?.map((d) => d.entityId)).toEqual([
+      'sensor.h3c_ams_zone_1_dry_time',
+      'sensor.h3c_ams_zone_2_remaining_drying_time',
+    ]);
+    const watched = watchedEntities([watch]);
+    expect(watched).toContain('sensor.h3c_ams_zone_1_dry_time');
+    expect(watched).toContain('sensor.h3c_ams_zone_2_remaining_drying_time');
   });
 
   it('never marks AMS 3P, classic AMS, or AMS Lite as can_dry even with drying entities, and detects AMS HT by bus number', async () => {

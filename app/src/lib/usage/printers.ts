@@ -74,12 +74,20 @@ export function watchFor(printer: HAPrinter): PrinterWatch | null {
       if (ams.ams_number >= 128) name(`AMS HT ${ams.ams_number - 127}`, key);
       else if (ams.ams_number <= 4) name(`AMS ${ams.ams_number} Tray ${tray.tray_number}`, key);
     }
-    if (ams.environment?.drying_entity_id && amsTrayKeys.length > 0) {
-      amsDrying.push({
-        amsName: ams.name,
-        entityId: ams.environment.drying_entity_id,
-        trayKeys: amsTrayKeys,
-      });
+    const dryingIds = [
+      ...new Set([
+        ...(ams.environment?.drying_entity_ids ?? []),
+        ...(ams.environment?.drying_entity_id ? [ams.environment.drying_entity_id] : []),
+      ].filter(Boolean)),
+    ];
+    if (dryingIds.length > 0 && amsTrayKeys.length > 0) {
+      for (const entityId of dryingIds) {
+        amsDrying.push({
+          amsName: ams.name,
+          entityId,
+          trayKeys: amsTrayKeys,
+        });
+      }
     }
   }
   for (const ext of printer.external_spools) {

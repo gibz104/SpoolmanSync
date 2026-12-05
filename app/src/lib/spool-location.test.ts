@@ -1,10 +1,12 @@
 import { describe, it, expect } from 'vitest';
 import {
   realTrayLocationLabel,
+  legacyTraySuffixes,
   virtualLocationLabel,
   truncateLocation,
   SPOOLMAN_LOCATION_MAX,
 } from './spool-location';
+import { AMS_3P_NAME } from './api/homeassistant';
 
 describe('realTrayLocationLabel', () => {
   it('formats an AMS tray', () => {
@@ -58,5 +60,16 @@ describe('truncateLocation', () => {
   });
   it('clamps to 64 chars', () => {
     expect(truncateLocation('x'.repeat(80))).toHaveLength(64);
+  });
+});
+
+describe('legacyTraySuffixes (AMS 3P migration)', () => {
+  it('recognizes legacy "AMS 1" suffixes for AMS 3P trays 1 through 7', () => {
+    for (let n = 1; n <= 7; n++) {
+      expect(legacyTraySuffixes(AMS_3P_NAME, n, false)).toEqual([`AMS 1 Tray ${n}`]);
+    }
+    expect(legacyTraySuffixes(AMS_3P_NAME, 7, false, undefined, 'ams', ['tray', 'ams']))
+      .toEqual(['AMS 1', 'AMS 1 Tray 7', 'AMS 3P Tray 7']);
+    expect(legacyTraySuffixes(AMS_3P_NAME, 8, false)).toEqual([]);
   });
 });

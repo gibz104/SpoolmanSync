@@ -15,8 +15,7 @@ import { createActivityLog } from '@/lib/activity-log';
 import { checkAndUpdateAlerts } from '@/lib/alerts';
 import {
   clearRunoutWarnings,
-  evaluateRunoutRisk,
-  getActiveRunoutWarnings,
+  evaluateRunoutRiskWithScope,
   getRunoutConfig,
   reportRunoutWarnings,
 } from '@/lib/runout-guard';
@@ -27,7 +26,7 @@ import { processGlobal } from '@/lib/process-global';
 import { isValidTrayUuid } from '@/lib/webhook-helpers';
 import { EntitySubscription, type EntityMap } from './entities';
 import { watchFor, watchedEntities, type PrinterWatch } from './printers';
-import { ABANDON_AFTER_MS, advance, missedPrint, plateMark, type Ended, type Job, type Outcome, type PreviousPrint, type SessionState } from './session';
+import { ABANDON_AFTER_MS, advance, missedPrint, plateMark, sameJob, type Ended, type Job, type Outcome, type PreviousPrint, type SessionState } from './session';
 import { assignedSpools, markInterruptedWrites, settle, type SettleResult } from './ledger';
 import { removeLegacyEntities } from './legacy-cleanup';
 
@@ -53,6 +52,8 @@ const DRYING_FINISH_MAX_PREV_MINUTES = 15;
 const CFS_REFRESH_MS = 15_000;
 /** How long an ended print keeps trying to reach Spoolman before it is given up on. */
 const GIVE_UP_AFTER_MS = 24 * 60 * 60 * 1000;
+/** Minimum progress (%) at which session.ts decides whether a Bambu print resumed after power loss. */
+const RESUME_MIN_PCT = 5;
 
 /** What the tracker needs from the outside world; replaced in tests. */
 export interface TrackerDeps {
@@ -89,6 +90,8 @@ interface Open {
   savedMilestones: string;
   /** Fingerprints of runout checks already performed for this session. */
   runoutCheckedKeys: Set<string>;
+  /** `(spoolId:normalizedSerial)` keys already attempted/checked during this print session. */
+  serialCheckedKeys: Set<string>;
 }
 
 /**
@@ -117,7 +120,6 @@ export class UsageTracker {
   private runoutChains = new Map<string, Promise<void>>();
   private timers: NodeJS.Timeout[] = [];
   private spoolCache: { at: number; spools: Spool[] } | null = null;
-  private taggedSerials = new Set<string>();
   /** Last observed drying remaining minutes per AMS drying entity_id (for detecting finish near 0). */
   private dryingRemaining = new Map<string, number>();
   private moistureChecking = false;
@@ -157,6 +159,7 @@ export class UsageTracker {
         savedAt: this.deps.now(),
         savedMilestones: milestones(state),
         runoutCheckedKeys: new Set(),
+        serialCheckedKeys: new Set(),
       });
     }
     await this.rediscover();
@@ -231,8 +234,13 @@ export class UsageTracker {
       if (!printers) return;
       this.watches = new Map(printers.map(watchFor).filter((w): w is PrinterWatch => w !== null).map(w => [w.prefix, w]));
       this.byEntity = new Map();
+      const watchedDrying = new Set<string>();
       for (const w of this.watches.values()) {
         for (const id of watchedEntities([w])) this.byEntity.set(id, [...(this.byEntity.get(id) ?? []), w.prefix]);
+        for (const dry of w.amsDrying ?? []) watchedDrying.add(dry.entityId);
+      }
+      for (const entityId of this.dryingRemaining.keys()) {
+        if (!watchedDrying.has(entityId)) this.dryingRemaining.delete(entityId);
       }
       this.source.watch(watchedEntities([...this.watches.values()]));
     } catch (err) {
@@ -311,7 +319,7 @@ export class UsageTracker {
 
     if (step.ended && cur) {
       this.open.delete(prefix);
-      await this.end(watch, cur.id, step.ended);
+      await this.end(watch, cur.id, step.ended, cur.serialCheckedKeys);
     }
     if (!step.session && !cur && this.unchecked.has(prefix)) {
       const missed = missedPrint(watch, this.source.states, await this.previousFor(prefix));
@@ -339,6 +347,7 @@ export class UsageTracker {
         savedAt: this.deps.now(),
         savedMilestones: milestones(step.session),
         runoutCheckedKeys: new Set(),
+        serialCheckedKeys: new Set(),
       };
       this.open.set(prefix, open);
       await createActivityLog({
@@ -350,14 +359,15 @@ export class UsageTracker {
       open.state = step.session;
       await this.save(open);
     }
-    const outcome = await this.settle(watch, open.id, step.session.used, false);
+    const outcome = await this.settle(watch, open.id, step.session.used, false, open.serialCheckedKeys);
     if (outcome?.notes.length) await this.addAttention(open.id, outcome.notes);
-    this.maybeCheckRunout(watch, open);
+    this.maybeCheckRunout(watch, open, await this.previousFor(prefix));
   }
 
   /** Watch AMS 2 Pro / AMS HT / AMS 3H drying-time sensors and stamp `last_dried` when a cycle finishes near 0. */
   private checkAmsDrying(watch: PrinterWatch): void {
     if (!watch.amsDrying || watch.amsDrying.length === 0) return;
+    const firedUnits = new Set<string>();
     for (const dry of watch.amsDrying) {
       const st = this.source.states.get(dry.entityId);
       const val = parseDryingRemainingMinutes(st);
@@ -368,6 +378,9 @@ export class UsageTracker {
       const prev = this.dryingRemaining.get(dry.entityId);
       this.dryingRemaining.set(dry.entityId, val);
       if (prev !== undefined && prev > 0 && prev <= DRYING_FINISH_MAX_PREV_MINUTES && val === 0 && this.deps.onDryingFinished) {
+        const unitKey = `${dry.amsName}:${dry.trayKeys.join(',')}`;
+        if (firedUnits.has(unitKey)) continue;
+        firedUnits.add(unitKey);
         const trayEntityIds = dry.trayKeys.map((k) => watch.trays.find((t) => t.key === k)?.entityId ?? null);
         void this.deps.onDryingFinished(watch.name, dry.amsName, dry.trayKeys, trayEntityIds)
           .catch((err) => console.warn(`[usage] Failed to record drying finish for ${watch.name} ${dry.amsName}:`, err));
@@ -392,7 +405,7 @@ export class UsageTracker {
   }
 
   /** Run the pre-print runout guard when a print's plate or active tray becomes known. */
-  private maybeCheckRunout(watch: PrinterWatch, open: Open): void {
+  private maybeCheckRunout(watch: PrinterWatch, open: Open, previous: PreviousPrint | null): void {
     if (!this.deps.runoutCheck) return;
     let key: string | null = null;
     if (watch.brand === 'bambu_lab') {
@@ -400,13 +413,29 @@ export class UsageTracker {
       // Gate on fresh plate or running print so stale previous-print weights during
       // `prepare` never trigger false urgent alerts.
       if (plate && plate.grams > 0 && (plate.fresh || open.state.runningSince !== null)) {
+        // Defer while an unfinished same-job print could still resolve as a power-loss
+        // resume (resumedFrom stays undefined until progress settles >= 5% after running),
+        // so no false urgent push notification fires before remaining share is known.
+        const mayBeResume = Boolean(
+          watch.progress
+          && open.state.resumedFrom === undefined
+          && previous
+          && previous.outcome !== 'finished'
+          && previous.outcome !== 'missed'
+          && previous.progress >= RESUME_MIN_PCT
+          && sameJob(open.state.job, previous.job)
+        );
+        if (mayBeResume) return;
+
         const mark = plateMark(plate.grams, plate.trays);
-        // When the slicer gave a per-tray split, the check depends only on the plate
-        // (so tray switches mid-print never fire duplicate alerts). Include lastTray
-        // only when there is no per-tray split (e.g. AMS 3H / AMS 3P).
+        const resumed = open.state.resumedFrom ?? 0;
+        // When the slicer gave a per-tray split, the check depends on the plate and
+        // resumedFrom (so tray switches mid-print never fire duplicate alerts, while
+        // resolving resumedFrom re-evaluates and clears any stale warning). Include
+        // lastTray only when there is no per-tray split (e.g. AMS 3H / AMS 3P).
         key = plate.trays && Object.keys(plate.trays).length > 0
-          ? `bambu:${mark}`
-          : `bambu:${mark}:${open.state.lastTray ?? ''}`;
+          ? `bambu:${mark}:${resumed}`
+          : `bambu:${mark}:${resumed}:${open.state.lastTray ?? ''}`;
       }
     } else if (watch.brand === 'creality') {
       if (open.state.lastTray) key = `creality:${open.state.lastTray}`;
@@ -442,7 +471,7 @@ export class UsageTracker {
     open.savedMilestones = marks;
   }
 
-  private async end(watch: PrinterWatch, id: string, ended: Ended): Promise<void> {
+  private async end(watch: PrinterWatch, id: string, ended: Ended, serialCheckedKeys?: Set<string>): Promise<void> {
     const state: SessionState = { ...ended.state, used: ended.used };
     await prisma.printSession.update({
       where: { id },
@@ -459,7 +488,7 @@ export class UsageTracker {
       const clear = this.deps.runoutClear;
       this.enqueueRunout(watch.prefix, 'Runout clear', () => clear(watch.prefix));
     }
-    await this.finish(watch, id, ended.used, this.deps.now());
+    await this.finish(watch, id, ended.used, this.deps.now(), serialCheckedKeys);
   }
 
   /** A print that ran while SpoolmanSync was not watching: what it used is unknown, so it is only recorded. */
@@ -477,8 +506,14 @@ export class UsageTracker {
   }
 
   /** Write an ended print's final amounts; once complete, record it and stop retrying. */
-  private async finish(watch: PrinterWatch | undefined, id: string, used: Record<string, number>, endedAt: number): Promise<void> {
-    const outcome = watch ? await this.settle(watch, id, used, true) : null;
+  private async finish(
+    watch: PrinterWatch | undefined,
+    id: string,
+    used: Record<string, number>,
+    endedAt: number,
+    serialCheckedKeys?: Set<string>,
+  ): Promise<void> {
+    const outcome = watch ? await this.settle(watch, id, used, true, serialCheckedKeys) : null;
     if (outcome?.notes.length) await this.addAttention(id, outcome.notes);
     const gaveUp = this.deps.now() - endedAt > GIVE_UP_AFTER_MS;
     if (!outcome?.complete && !gaveUp) return;
@@ -546,7 +581,13 @@ export class UsageTracker {
     }
   }
 
-  private async settle(watch: PrinterWatch, sessionId: string, used: Record<string, number>, final: boolean): Promise<SettleResult | null> {
+  private async settle(
+    watch: PrinterWatch,
+    sessionId: string,
+    used: Record<string, number>,
+    final: boolean,
+    serialCheckedKeys?: Set<string>,
+  ): Promise<SettleResult | null> {
     if (this.deps.now() < this.spoolmanDownUntil) return null;
     const spoolman = await this.deps.spoolman();
     if (!spoolman) return null;
@@ -565,7 +606,9 @@ export class UsageTracker {
       this.spoolCache = null;
       for (const w of result.written) {
         const tray = watch.trays.find(t => t.key === w.trayKey);
-        if (watch.brand === 'bambu_lab' && w.grams > 0) await this.learnSerial(spoolman, w.spool, tray?.entityId ?? null);
+        if (watch.brand === 'bambu_lab' && w.grams > 0) {
+          await this.learnSerial(spoolman, sessionId, w.spool, tray?.entityId ?? null, serialCheckedKeys);
+        }
       }
       this.checkAlerts(false);
     }
@@ -580,7 +623,13 @@ export class UsageTracker {
    * Never steals a serial another spool already holds, and never overwrites a
    * different serial already on this spool (#111).
    */
-  private async learnSerial(spoolman: SpoolmanClient, spool: Spool, entityId: string | null): Promise<void> {
+  private async learnSerial(
+    spoolman: SpoolmanClient,
+    sessionId: string,
+    spool: Spool,
+    entityId: string | null,
+    serialCheckedKeys?: Set<string>,
+  ): Promise<void> {
     const serial = entityId ? this.source.states.get(entityId)?.attributes.tray_uuid : undefined;
     if (typeof serial !== 'string' || !isValidTrayUuid(serial)) return;
     const target = normalizeTag(serial);
@@ -591,16 +640,19 @@ export class UsageTracker {
     if (disabled?.value === 'true') return;
 
     const key = `${spool.id}:${target}`;
-    if (this.taggedSerials.has(key)) return;
-    this.taggedSerials.add(key);
+    if (serialCheckedKeys?.has(key)) return;
+    serialCheckedKeys?.add(key);
+
+    const labelFor = (s: Spool) => s.filament.name || s.filament.material || 'unnamed';
+    const spoolLabel = labelFor(spool);
 
     try {
       if (existingTag !== '') {
-        await createActivityLog({
-          type: 'usage_attention',
-          message: `Skipped storing Bambu serial on spool #${spool.id} (${spool.filament.name}) because it already has a different serial. Check that the right spool is assigned to this tray.`,
-          details: { spoolId: spool.id, trayUuid: serial, reason: 'spool_already_has_serial' },
-        });
+        await this.addAttention(
+          sessionId,
+          [`Skipped storing Bambu serial on spool #${spool.id} (${spoolLabel}) because it already has a different serial. Check that the right spool is assigned to this tray.`],
+          { spoolId: spool.id, trayUuid: serial, reason: 'spool_already_has_serial' },
+        );
         return;
       }
 
@@ -608,28 +660,26 @@ export class UsageTracker {
       if (!saved) {
         const spools = await this.spools(spoolman, true).catch(() => [] as Spool[]);
         const holder = spools.find(s => s.id !== spool.id && normalizeTag(s.extra?.tag) === target);
-        await createActivityLog({
-          type: 'usage_attention',
-          message: holder
-            ? `Skipped storing Bambu serial on spool #${spool.id} (${spool.filament.name}) because spool #${holder.id} (${holder.filament.name}) already has this serial. Check that the right spool is assigned to this tray.`
-            : `Skipped storing Bambu serial on spool #${spool.id} (${spool.filament.name}) because this serial or spool already has a tag stored. Check that the right spool is assigned to this tray.`,
-          details: {
-            spoolId: spool.id,
-            ...(holder ? { holderSpoolId: holder.id } : {}),
-            trayUuid: serial,
-            reason: holder ? 'serial_already_assigned' : 'tag_conflict',
-          },
+        const note = holder
+          ? `Skipped storing Bambu serial on spool #${spool.id} (${spoolLabel}) because spool #${holder.id} (${labelFor(holder)}) already has this serial. Check that the right spool is assigned to this tray.`
+          : `Skipped storing Bambu serial on spool #${spool.id} (${spoolLabel}) because this serial or spool already has a tag stored. Check that the right spool is assigned to this tray.`;
+        await this.addAttention(sessionId, [note], {
+          spoolId: spool.id,
+          ...(holder ? { holderSpoolId: holder.id } : {}),
+          trayUuid: serial,
+          reason: holder ? 'serial_already_assigned' : 'tag_conflict',
         });
         return;
       }
 
+      this.spoolCache = null;
       await createActivityLog({
         type: 'tag_stored',
-        message: `Stored spool serial on spool #${spool.id} (${spool.filament.name})`,
+        message: `Stored spool serial on spool #${spool.id} (${spoolLabel})`,
         details: { spoolId: spool.id, trayUuid: serial },
       });
     } catch (err) {
-      this.taggedSerials.delete(key);
+      serialCheckedKeys?.delete(key);
       console.warn(`[usage] Could not store the serial on spool #${spool.id}:`, err);
     }
   }
@@ -659,7 +709,7 @@ export class UsageTracker {
   }
 
   /** Record things the user should check about a print, and put them in the activity log once. */
-  private async addAttention(sessionId: string, notes: string[]): Promise<void> {
+  private async addAttention(sessionId: string, notes: string[], extraDetails?: Record<string, unknown>): Promise<void> {
     const row = await prisma.printSession.findUnique({ where: { id: sessionId } });
     if (!row) return;
     const fresh = notes.filter(n => !(row.attention ?? '').includes(n));
@@ -670,7 +720,7 @@ export class UsageTracker {
       await createActivityLog({
         type: 'usage_attention',
         message: `${printer}${row.name ? ` ("${row.name}")` : ''}: ${note}`,
-        details: { printer: row.printer, sessionId },
+        details: { printer: row.printer, sessionId, ...extraDetails },
       });
     }
   }
@@ -706,16 +756,14 @@ export async function runRunoutCheck(
 ): Promise<void> {
   const config = await getRunoutConfig();
   if (isCurrent && !isCurrent()) return;
-  const warnings = evaluateRunoutRisk(watch, session, spools, config);
-  if (warnings.length > 0) {
-    if (isCurrent && !isCurrent()) return;
-    await reportRunoutWarnings(watch.prefix, warnings);
-  } else {
-    const active = await getActiveRunoutWarnings();
-    if (active.some((w) => w.printerPrefix === watch.prefix)) {
-      await clearRunoutWarnings(watch.prefix);
-    }
+  const { scope, warnings } = evaluateRunoutRiskWithScope(watch, session, spools, config);
+  if (scope.kind === 'none') return;
+  if (isCurrent && !isCurrent()) return;
+  if (scope.kind === 'tray') {
+    await reportRunoutWarnings(watch.prefix, warnings, { trayKey: scope.trayKey });
+    return;
   }
+  await reportRunoutWarnings(watch.prefix, warnings);
 }
 
 /** Stamp `extra.last_dried` on all active spools loaded in an AMS that finished drying. */

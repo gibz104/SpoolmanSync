@@ -13,7 +13,7 @@ import {
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import prisma from '@/lib/db';
 import type { SpoolmanClient } from '@/lib/api/spoolman';
-import { getActiveRunoutWarnings, reportRunoutWarnings, saveRunoutConfig } from '@/lib/runout-guard';
+import { clearRunoutWarnings, getActiveRunoutWarnings, reportRunoutWarnings, saveRunoutConfig } from '@/lib/runout-guard';
 import { ABANDON_AFTER_MS } from './session';
 import { UsageTracker, parseDryingRemainingMinutes, recordAmsDryingFinished, runRunoutCheck } from './tracker';
 
@@ -490,5 +490,298 @@ describe('UsageTracker hooks (runout guard, AMS drying finish, & background mois
     tracker.pollMoisture();
     await new Promise((r) => setTimeout(r, 20));
     expect(checkMoisture).toHaveBeenCalledTimes(1);
+  });
+
+  it('preserves active Creality and unsplit Bambu runout warnings across mid-print multi-color tray switches', async () => {
+    await saveRunoutConfig({ enabled: true, safetyMarginPercent: 5, crealityMinGrams: 50 });
+
+    // Creality CFS: Slot 1 short (20g), Slot 2 healthy (800g), Slot 3 short (15g), distinct colors so no auto-refill backup
+    const s1 = spoolman.add(11, K2.key(1), { color_hex: '111111' });
+    s1.initial_weight = 20;
+    s1.remaining_weight = 20;
+    const s2 = spoolman.add(12, K2.key(2), { color_hex: '222222' });
+    s2.initial_weight = 800;
+    s2.remaining_weight = 800;
+    const s3 = spoolman.add(13, K2.key(3), { color_hex: '333333' });
+    s3.initial_weight = 15;
+    s3.remaining_weight = 15;
+    crealityIdle(ha);
+
+    tracker = new UsageTracker({
+      discover: async () => [crealityPrinter()],
+      spoolman: async () => spoolman as unknown as SpoolmanClient,
+      runoutCheck: runRunoutCheck,
+      runoutClear: clearRunoutWarnings,
+      source: (onChange, onStatus) => ha.source(onChange, onStatus),
+      now: () => ha.now,
+    });
+    await tracker.start();
+
+    // Start on short Slot 1 -> warning raised for Slot 1
+    crealityFrame(ha, 'printing', 0, 'multi.gcode');
+    await tracker.flush();
+    await tracker.drainRunout();
+    expect((await getActiveRunoutWarnings()).map((w) => w.trayKey)).toEqual([K2.key(1)]);
+
+    // Switch to healthy Slot 2 -> Slot 1 warning MUST stay active!
+    for (const n of [1, 2, 3, 4]) ha.attr(K2.slot(n), { selected: n === 2 ? 1 : 0 });
+    ha.tick(30_000);
+    crealityFrame(ha, 'printing', 100, 'multi.gcode');
+    await tracker.flush();
+    await tracker.drainRunout();
+    expect((await getActiveRunoutWarnings()).map((w) => w.trayKey)).toEqual([K2.key(1)]);
+
+    // Switch to also-short Slot 3 -> BOTH Slot 1 and Slot 3 warnings must be active!
+    for (const n of [1, 2, 3, 4]) ha.attr(K2.slot(n), { selected: n === 3 ? 1 : 0 });
+    ha.tick(30_000);
+    crealityFrame(ha, 'printing', 200, 'multi.gcode');
+    await tracker.flush();
+    await tracker.drainRunout();
+    expect((await getActiveRunoutWarnings()).map((w) => w.trayKey).sort()).toEqual([K2.key(1), K2.key(3)]);
+
+    // Print ends -> clears all warnings for K2
+    crealityFrame(ha, 'completed', 250, 'multi.gcode');
+    ha.tick(1_000);
+    await tracker.flush();
+    await tracker.drainRunout();
+    expect(await getActiveRunoutWarnings()).toEqual([]);
+
+    // Now verify unsplit Bambu (plate.trays === null, as on AMS 3H / AMS 3P)
+    tracker.stop();
+    const b1 = spoolman.spools.find((s) => s.id === 1)!;
+    b1.initial_weight = 30;
+    b1.remaining_weight = 30;
+    b1.filament.color_hex = 'aa0000';
+    const b2 = spoolman.spools.find((s) => s.id === 2)!;
+    b2.initial_weight = 900;
+    b2.remaining_weight = 900;
+    b2.filament.color_hex = '00aa00';
+    const b3 = spoolman.spools.find((s) => s.id === 3)!;
+    b3.initial_weight = 40;
+    b3.remaining_weight = 40;
+    b3.filament.color_hex = '0000aa';
+    bambuIdle(ha);
+
+    tracker = new UsageTracker({
+      discover: async () => [bambuPrinter()],
+      spoolman: async () => spoolman as unknown as SpoolmanClient,
+      runoutCheck: runRunoutCheck,
+      runoutClear: clearRunoutWarnings,
+      source: (onChange, onStatus) => ha.source(onChange, onStatus),
+      now: () => ha.now,
+    });
+    await tracker.start();
+
+    ha.set(X1.status, 'prepare');
+    ha.set(X1.stage, 'heatbed_preheating');
+    ha.set(X1.name, 'ams3h-multi');
+    ha.set(X1.file, 'ams3h-multi.gcode.3mf');
+    ha.attr(X1.tray(1), { active: true });
+    ha.tick(1_000);
+    ha.set(X1.weight, 100, {}); // unsplit plate
+    await tracker.flush();
+    await tracker.drainRunout();
+    expect((await getActiveRunoutWarnings()).map((w) => w.trayKey)).toEqual([X1.key(1)]);
+
+    // Switch to healthy Tray 2 -> Tray 1 warning stays!
+    ha.set(X1.progress, 0);
+    ha.set(X1.status, 'running');
+    ha.set(X1.stage, 'printing');
+    for (const m of [1, 2, 3, 4]) ha.attr(X1.tray(m), { active: m === 2 });
+    ha.tick(5_000);
+    ha.set(X1.progress, 20);
+    await tracker.flush();
+    await tracker.drainRunout();
+    expect((await getActiveRunoutWarnings()).map((w) => w.trayKey)).toEqual([X1.key(1)]);
+
+    // Switch to short Tray 3 -> BOTH Tray 1 and Tray 3 warnings stay!
+    for (const m of [1, 2, 3, 4]) ha.attr(X1.tray(m), { active: m === 3 });
+    ha.tick(5_000);
+    ha.set(X1.progress, 40);
+    await tracker.flush();
+    await tracker.drainRunout();
+    expect((await getActiveRunoutWarnings()).map((w) => w.trayKey).sort()).toEqual([X1.key(1), X1.key(3)]);
+
+    // Print ends -> clears all warnings
+    ha.set(X1.status, 'finish');
+    ha.tick(1_000);
+    await tracker.flush();
+    await tracker.drainRunout();
+    expect(await getActiveRunoutWarnings()).toEqual([]);
+  });
+
+  it('defers runout check for power-loss resumed Bambu prints until resumedFrom resolves and re-evaluates when it changes', async () => {
+    await saveRunoutConfig({ enabled: true, safetyMarginPercent: 5, crealityMinGrams: 50 });
+    const runoutCheck = vi.fn(runRunoutCheck);
+    bambuIdle(ha);
+
+    // Spool #1 starts with 230g: Print 1 uses 140g (70% of 200g) leaving 90g (enough for remaining 60g + 5% = 63g, NOT full 200g!)
+    spoolman.spools.find((s) => s.id === 1)!.initial_weight = 230;
+    spoolman.spools.find((s) => s.id === 1)!.remaining_weight = 230;
+
+    tracker = new UsageTracker({
+      discover: async () => [bambuPrinter()],
+      spoolman: async () => spoolman as unknown as SpoolmanClient,
+      runoutCheck,
+      runoutClear: clearRunoutWarnings,
+      source: (onChange, onStatus) => ha.source(onChange, onStatus),
+      now: () => ha.now,
+    });
+    await tracker.start();
+
+    await bambuPrint(ha, () => tracker!.flush(), { name: 'tall-part', plate: 200, tray: 1, endAt: 70, outcome: 'failed' });
+    await tracker.drainRunout();
+    expect(spoolman.spools.find((s) => s.id === 1)!.remaining_weight).toBeCloseTo(90, 1);
+    runoutCheck.mockClear();
+
+    // Power-cycle and resume the same job with fresh 200g plate
+    ha.set(X1.status, 'offline');
+    ha.set(X1.progress, 'unavailable');
+    ha.tick(10 * 60_000);
+    await tracker.flush();
+    ha.set(X1.status, 'idle');
+    ha.set(X1.progress, 70);
+    ha.tick(60_000);
+    await tracker.flush();
+
+    ha.set(X1.status, 'prepare');
+    ha.tick(1_000);
+    ha.set(X1.weight, 200, { 'AMS 1 Tray 1': 200 });
+    await tracker.flush();
+    await tracker.drainRunout();
+    // Must defer while resumedFrom is still undefined -> zero false urgent warnings!
+    expect(runoutCheck).not.toHaveBeenCalled();
+    expect(await getActiveRunoutWarnings()).toEqual([]);
+
+    // Enters running before progress updates -> still deferred
+    ha.set(X1.status, 'running');
+    ha.attr(X1.tray(1), { active: true });
+    ha.tick(5_000);
+    await tracker.flush();
+    await tracker.drainRunout();
+    expect(runoutCheck).not.toHaveBeenCalled();
+
+    // First running progress reading (71%) resolves resumedFrom = 70 -> evaluates remaining 30% (60g + 5% = 63g <= 90g) -> NO warning!
+    ha.set(X1.progress, 71);
+    ha.tick(30_000);
+    await tracker.flush();
+    await tracker.drainRunout();
+    expect(runoutCheck).toHaveBeenCalledTimes(1);
+    expect(runoutCheck.mock.calls[0][1].resumedFrom).toBe(70);
+    expect(await getActiveRunoutWarnings()).toEqual([]);
+
+    // Finish resumed print and verify re-evaluation also clears a stale warning if job name arrived late
+    ha.set(X1.status, 'failed');
+    ha.tick(1_000);
+    await tracker.flush();
+    await tracker.drainRunout();
+    runoutCheck.mockClear();
+
+    // Suppose a third attempt starts with unknown job name first (so mayBeResume is false), firing a stale warning
+    ha.set(X1.name, 'unknown');
+    ha.set(X1.file, 'unknown');
+    ha.tick(5_000);
+    ha.set(X1.status, 'prepare');
+    ha.set(X1.weight, 0, {});
+    ha.tick(1_000);
+    ha.set(X1.weight, 200, { 'AMS 1 Tray 1': 200 });
+    await tracker.flush();
+    await tracker.drainRunout();
+    expect(await getActiveRunoutWarnings()).toHaveLength(1);
+
+    // Then job name matches previous unfinished print and progress = 72% resolves resumedFrom = 71 -> key changes, clears stale warning!
+    ha.set(X1.name, 'tall-part');
+    ha.set(X1.file, 'tall-part.gcode.3mf');
+    ha.set(X1.status, 'running');
+    ha.tick(5_000);
+    ha.set(X1.progress, 72);
+    await tracker.flush();
+    await tracker.drainRunout();
+    expect(runoutCheck).toHaveBeenCalledTimes(2);
+    expect(runoutCheck.mock.calls[1][1].resumedFrom).toBe(71);
+    expect(await getActiveRunoutWarnings()).toEqual([]);
+
+    // Finish third attempt failed at 72%, then restart the same job FROM SCRATCH (progress = 5%) ->
+    // resumedFrom resolves to 0 and warns on the full 200g plate!
+    ha.set(X1.status, 'failed');
+    ha.tick(1_000);
+    await tracker.flush();
+    await tracker.drainRunout();
+    runoutCheck.mockClear();
+
+    ha.tick(5_000);
+    ha.set(X1.status, 'prepare');
+    ha.set(X1.weight, 0, {});
+    ha.tick(1_000);
+    ha.set(X1.weight, 200, { 'AMS 1 Tray 1': 200 });
+    await tracker.flush();
+    await tracker.drainRunout();
+    expect(runoutCheck).not.toHaveBeenCalled();
+
+    ha.set(X1.progress, 0);
+    ha.set(X1.status, 'running');
+    ha.tick(5_000);
+    ha.set(X1.progress, 5);
+    await tracker.flush();
+    await tracker.drainRunout();
+    expect(runoutCheck).toHaveBeenCalledTimes(1);
+    expect(runoutCheck.mock.calls[0][1].resumedFrom).toBe(0);
+    expect(await getActiveRunoutWarnings()).toHaveLength(1);
+  });
+
+  it('watches all AMS 3H multi-zone drying entities and prunes dryingRemaining on rediscover()', async () => {
+    const onDryingFinished = vi.fn().mockResolvedValue(undefined);
+    const printer = bambuPrinter();
+    printer.ams_units[0].name = 'AMS 3H';
+    printer.ams_units[0].environment = {
+      drying_entity_id: 'sensor.h3c_ams_3h_zone_1_remaining_drying_time',
+      drying_entity_ids: [
+        'sensor.h3c_ams_3h_zone_1_remaining_drying_time',
+        'sensor.h3c_ams_3h_zone_2_remaining_drying_time',
+      ],
+    };
+
+    bambuIdle(ha);
+    let discovered = [printer];
+    tracker = new UsageTracker({
+      discover: async () => discovered,
+      spoolman: async () => spoolman as unknown as SpoolmanClient,
+      onDryingFinished,
+      source: (onChange, onStatus) => ha.source(onChange, onStatus),
+      now: () => ha.now,
+    });
+    await tracker.start();
+
+    ha.set('sensor.h3c_ams_3h_zone_1_remaining_drying_time', '120', { unit_of_measurement: 'min' });
+    ha.set('sensor.h3c_ams_3h_zone_2_remaining_drying_time', '10', { unit_of_measurement: 'min' });
+    await tracker.flush();
+    expect(onDryingFinished).not.toHaveBeenCalled();
+
+    // Zone 2 finishes (10m -> 0) while Zone 1 is still active (120m): MUST trigger onDryingFinished!
+    ha.set('sensor.h3c_ams_3h_zone_2_remaining_drying_time', '0', { unit_of_measurement: 'min' });
+    await tracker.flush();
+    expect(onDryingFinished).toHaveBeenCalledTimes(1);
+
+    // Zone 1 counts down to 8m, then printer is hidden/removed via rediscover(), then returns at 0:
+    // rediscover() must have pruned zone 1 from dryingRemaining so no false stamp occurs!
+    ha.set('sensor.h3c_ams_3h_zone_1_remaining_drying_time', '8', { unit_of_measurement: 'min' });
+    await tracker.flush();
+    discovered = [];
+    await tracker.rediscover();
+
+    ha.set('sensor.h3c_ams_3h_zone_1_remaining_drying_time', '0', { unit_of_measurement: 'min' });
+    discovered = [printer];
+    await tracker.rediscover();
+    await tracker.heartbeat();
+    expect(onDryingFinished).toHaveBeenCalledTimes(1);
+
+    // Simultaneous finish on both zones in one pass only fires once for the AMS unit
+    ha.set('sensor.h3c_ams_3h_zone_1_remaining_drying_time', '5', { unit_of_measurement: 'min' });
+    ha.set('sensor.h3c_ams_3h_zone_2_remaining_drying_time', '5', { unit_of_measurement: 'min' });
+    await tracker.flush();
+    ha.set('sensor.h3c_ams_3h_zone_1_remaining_drying_time', '0', { unit_of_measurement: 'min' });
+    ha.set('sensor.h3c_ams_3h_zone_2_remaining_drying_time', '0', { unit_of_measurement: 'min' });
+    await tracker.flush();
+    expect(onDryingFinished).toHaveBeenCalledTimes(2);
   });
 });

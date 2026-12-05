@@ -9,6 +9,7 @@ import {
   dispatchNotification,
   getNotificationConfig,
   saveNotificationConfig,
+  redactUrlInMessage,
   type NotificationConfig,
   type NotificationPayload,
 } from './notifications';
@@ -331,6 +332,32 @@ describe('dispatchNotification', () => {
       warnSpy.mockRestore();
     }
   });
+
+  it('redacts secret webhook URLs from thrown fetch errors in returned DeliveryChannelResult', async () => {
+    const secretUrl = 'https://discord.com/api/webhooks/12345/super-secret-token?thread_id=99';
+    const fetchFn = vi.fn().mockRejectedValue(new Error(`POST ${secretUrl} failed: ECONNRESET`));
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const results = await dispatchNotification(samplePayload, {
+        getConfig: async () => ({
+          haPersistent: false,
+          haNotifyTargets: [],
+          webhookUrl: secretUrl,
+          webhookFormat: 'auto',
+        }),
+        fetchFn: fetchFn as unknown as typeof fetch,
+      });
+      expect(results).toHaveLength(1);
+      expect(results[0].ok).toBe(false);
+      expect(results[0].error).toBe('POST [redacted] failed: ECONNRESET');
+      expect(results[0].error).not.toContain('super-secret-token');
+      expect(redactUrlInMessage('request to http://ntfy.example/secret-topic timed out')).toBe(
+        'request to [redacted] timed out'
+      );
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
 });
 
 describe('/api/notifications route masking & validation', () => {
@@ -459,6 +486,41 @@ describe('/api/notifications route masking & validation', () => {
       expect(JSON.stringify(body)).not.toContain('secret-topic-999');
     } finally {
       globalThis.fetch = origFetch;
+    }
+  });
+
+  it('never leaks the saved webhook URL in action=test error results when fetch throws', async () => {
+    const secretUrl = 'https://ntfy.sh/secret-topic-999?auth=tk_private';
+    await saveNotificationConfig({
+      haPersistent: false,
+      haNotifyTargets: [],
+      webhookUrl: secretUrl,
+      webhookFormat: 'ntfy',
+    });
+
+    const origFetch = globalThis.fetch;
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    globalThis.fetch = vi.fn().mockRejectedValue(
+      new Error(`request to ${secretUrl} failed: getaddrinfo ENOTFOUND`)
+    ) as unknown as typeof fetch;
+    try {
+      const res = await postNotificationsRoute(
+        new NextRequest('http://localhost/api/notifications', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'test' }),
+        })
+      );
+      expect(res.status).toBe(200);
+      const body = await res.json();
+      expect(body.results).toEqual([
+        { channel: 'webhook', ok: false, error: 'request to [redacted] failed: getaddrinfo ENOTFOUND' },
+      ]);
+      expect(JSON.stringify(body)).not.toContain('secret-topic-999');
+      expect(JSON.stringify(body)).not.toContain('tk_private');
+    } finally {
+      globalThis.fetch = origFetch;
+      warnSpy.mockRestore();
     }
   });
 });

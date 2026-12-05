@@ -4,6 +4,7 @@ import { NextRequest } from 'next/server';
 import prisma from '@/lib/db';
 import {
   evaluateRunoutRisk,
+  evaluateRunoutRiskWithScope,
   spoolsMatchForBackup,
   formatRunoutMessage,
   normalizeRunoutConfig,
@@ -18,6 +19,7 @@ import {
 import {
   ACTIVE_HUMIDITY_ALERTS_KEY,
   getActiveHumidityAlerts,
+  getMoistureConfig,
   saveMoistureConfig,
 } from './moisture';
 import { POST as postAlertsRoute } from '@/app/api/alerts/route';
@@ -449,5 +451,89 @@ describe('reportRunoutWarnings persistence, dedup, serialization & /api/alerts',
       );
       expect(res.status, String(badThreshold)).toBe(400);
     }
+  });
+
+  it('rejects out-of-range or non-number overrideMaxHumidity in POST /api/alerts (moisture) with 400', async () => {
+    await saveMoistureConfig({ enabled: true, overrideMaxHumidity: 30 });
+
+    for (const badOverride of [4, 96, 0, -10, '30', '', true, []]) {
+      const res = await postAlertsRoute(
+        new NextRequest('http://localhost/api/alerts', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ type: 'moisture', enabled: true, overrideMaxHumidity: badOverride }),
+        })
+      );
+      expect(res.status, String(badOverride)).toBe(400);
+    }
+    // Existing saved override must remain untouched after rejected requests
+    expect(await getMoistureConfig()).toEqual({ enabled: true, overrideMaxHumidity: 30 });
+
+    // Valid boundaries (5, 95) and explicit null reset succeed
+    for (const valid of [5, 95, null]) {
+      const res = await postAlertsRoute(
+        new NextRequest('http://localhost/api/alerts', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ type: 'moisture', enabled: true, overrideMaxHumidity: valid }),
+        })
+      );
+      expect(res.status, String(valid)).toBe(200);
+      expect(await getMoistureConfig()).toEqual({ enabled: true, overrideMaxHumidity: valid });
+    }
+  });
+
+  it('preserves other trays on incremental single-tray checks and clears only on tray resolve or full clear', async () => {
+    const w1 = makeWarning({ printerPrefix: 'k2', printerName: 'K2 Plus', trayKey: 'k2_cfs1_slot_1', trayLabel: 'CFS Box 1 Slot 1', spoolId: 1, reason: 'below_creality_floor' });
+    const w2 = makeWarning({ printerPrefix: 'k2', printerName: 'K2 Plus', trayKey: 'k2_cfs1_slot_2', trayLabel: 'CFS Box 1 Slot 2', spoolId: 2, reason: 'below_creality_floor' });
+
+    // Slot 1 is short -> adds Slot 1 warning
+    await reportRunoutWarnings('k2', [w1], { trayKey: 'k2_cfs1_slot_1' });
+    expect((await getActiveRunoutWarnings()).map((w) => w.trayKey)).toEqual(['k2_cfs1_slot_1']);
+
+    // Switch to healthy Slot 2 -> Slot 1 warning must NOT be wiped
+    await reportRunoutWarnings('k2', [], { trayKey: 'k2_cfs1_slot_2' });
+    expect((await getActiveRunoutWarnings()).map((w) => w.trayKey)).toEqual(['k2_cfs1_slot_1']);
+
+    // Switch to also-short Slot 2 -> BOTH Slot 1 and Slot 2 warnings are active, and only Slot 2 is newly logged
+    await reportRunoutWarnings('k2', [w2], { trayKey: 'k2_cfs1_slot_2' });
+    expect((await getActiveRunoutWarnings()).map((w) => w.trayKey).sort()).toEqual(['k2_cfs1_slot_1', 'k2_cfs1_slot_2']);
+    const logs = await prisma.activityLog.findMany({ where: { type: 'runout_warning' }, orderBy: { createdAt: 'asc' } });
+    expect(logs).toHaveLength(2);
+    expect(logs[1].message).toContain('CFS Box 1 Slot 2');
+    expect(logs[1].message).not.toContain('CFS Box 1 Slot 1');
+
+    // Resolving Slot 1 removes ONLY Slot 1, preserving Slot 2
+    await reportRunoutWarnings('k2', [], { trayKey: 'k2_cfs1_slot_1' });
+    expect((await getActiveRunoutWarnings()).map((w) => w.trayKey)).toEqual(['k2_cfs1_slot_2']);
+
+    // Resolving the last remaining tray clears the printer completely
+    await reportRunoutWarnings('k2', [], { trayKey: 'k2_cfs1_slot_2' });
+    expect(await getActiveRunoutWarnings()).toEqual([]);
+
+    // evaluateRunoutRiskWithScope distinguishes full-plate vs single-tray vs none
+    const splitRes = evaluateRunoutRiskWithScope(
+      makeBambuWatch(),
+      makeSession({ plate: { grams: 100, trays: { x1c_ams1_tray_1: 100 }, fresh: true } }),
+      [makeSpool(1, { tray: 'x1c_ams1_tray_1', remaining: 500 })],
+      DEFAULT_RUNOUT_CONFIG
+    );
+    expect(splitRes.scope).toEqual({ kind: 'full' });
+
+    const unsplitRes = evaluateRunoutRiskWithScope(
+      makeBambuWatch(),
+      makeSession({ plate: { grams: 100, trays: null, fresh: true }, lastTray: 'x1c_ams1_tray_2' }),
+      [makeSpool(1, { tray: 'x1c_ams1_tray_1', remaining: 500 }), makeSpool(2, { tray: 'x1c_ams1_tray_2', remaining: 500 })],
+      DEFAULT_RUNOUT_CONFIG
+    );
+    expect(unsplitRes.scope).toEqual({ kind: 'tray', trayKey: 'x1c_ams1_tray_2' });
+
+    const crealityUnknownRes = evaluateRunoutRiskWithScope(
+      makeCrealityWatch(),
+      makeSession({ lastTray: null }),
+      [makeSpool(1, { tray: 'k2_cfs1_slot_1', remaining: 20 }), makeSpool(2, { tray: 'k2_cfs1_slot_2', remaining: 500 })],
+      DEFAULT_RUNOUT_CONFIG
+    );
+    expect(crealityUnknownRes.scope).toEqual({ kind: 'none' });
   });
 });

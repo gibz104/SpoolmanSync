@@ -140,19 +140,40 @@ function spoolLabel(spool: Spool): string {
   return parts.join(' ') || `Spool #${spool.id}`;
 }
 
+export type RunoutEvaluationScope =
+  | { kind: 'full' }
+  | { kind: 'tray'; trayKey: string }
+  | { kind: 'none' };
+
+export interface RunoutEvaluationResult {
+  scope: RunoutEvaluationScope;
+  warnings: RunoutWarning[];
+}
+
+export interface ReportRunoutOptions {
+  /**
+   * When set, treat `warnings` as an incremental evaluation of only this tray
+   * (Creality CFS or unsplit Bambu AMS 3H/3P) rather than a full-plate
+   * replacement: active warnings on other trays of the same printer are
+   * preserved, and only `trayKey` is upserted or cleared.
+   */
+  trayKey?: string;
+}
+
 /**
  * Pure evaluation: given a printer watch, its active print session, and current
- * Spoolman spools, return any trays predicted to run out with no sufficient
- * matching backup spool loaded on the same printer.
+ * Spoolman spools, return both the evaluation scope (full-plate vs single-tray
+ * incremental vs unevaluated) and any trays predicted to run out with no
+ * sufficient matching backup spool loaded on the same printer.
  */
-export function evaluateRunoutRisk(
+export function evaluateRunoutRiskWithScope(
   watch: PrinterWatch,
   session: SessionState,
   spools: Spool[],
   config: RunoutGuardConfig,
   now = Date.now()
-): RunoutWarning[] {
-  if (!config.enabled) return [];
+): RunoutEvaluationResult {
+  if (!config.enabled) return { scope: { kind: 'full' }, warnings: [] };
 
   // Resolve each watched tray by unique_id (`tray.key`), falling back to pre-migration
   // `tray.entityId` when no spool is assigned under the unique_id (matching ledger.ts).
@@ -175,7 +196,7 @@ export function evaluateRunoutRisk(
 
   if (watch.brand === 'bambu_lab') {
     const plate = session.plate;
-    if (!plate || plate.grams <= 0) return [];
+    if (!plate || plate.grams <= 0) return { scope: { kind: 'none' }, warnings: [] };
 
     // Power-loss resumed Bambu prints only owe the remaining share of the plate.
     const resumedPct = session.resumedFrom ?? 0;
@@ -189,25 +210,31 @@ export function evaluateRunoutRisk(
           : Math.max(0, resumedPct - from) / (100 - from);
       remainingShare = Math.max(0, 1 - resumedShare);
     }
-    if (remainingShare <= 0) return [];
 
-    // Build per-tray slicer requirements (scaled for resumed prints)
+    const hasPerTraySplit = Boolean(plate.trays && Object.keys(plate.trays).length > 0);
+    let scope: RunoutEvaluationScope;
     const neededByTray = new Map<string, number>();
-    if (plate.trays && Object.keys(plate.trays).length > 0) {
-      for (const [key, grams] of Object.entries(plate.trays)) {
+
+    if (hasPerTraySplit) {
+      scope = { kind: 'full' };
+      if (remainingShare <= 0) return { scope, warnings: [] };
+      for (const [key, grams] of Object.entries(plate.trays!)) {
         if (grams > 0) neededByTray.set(key, grams * remainingShare);
       }
-    } else if (session.lastTray) {
-      neededByTray.set(session.lastTray, plate.grams * remainingShare);
     } else {
-      // Single assigned tray fallback when feeding tray isn't reported yet
-      const assignedTrays = watch.trays.filter((t) => traySpool.has(t.key));
-      if (assignedTrays.length === 1) {
-        neededByTray.set(assignedTrays[0].key, plate.grams * remainingShare);
-      }
+      const singleTrayKey = session.lastTray
+        ?? (() => {
+          // Single assigned tray fallback when feeding tray isn't reported yet
+          const assignedTrays = watch.trays.filter((t) => traySpool.has(t.key));
+          return assignedTrays.length === 1 ? assignedTrays[0].key : null;
+        })();
+      if (!singleTrayKey) return { scope: { kind: 'none' }, warnings: [] };
+      scope = { kind: 'tray', trayKey: singleTrayKey };
+      if (remainingShare <= 0) return { scope, warnings: [] };
+      neededByTray.set(singleTrayKey, plate.grams * remainingShare);
     }
 
-    if (neededByTray.size === 0) return [];
+    if (neededByTray.size === 0) return { scope, warnings: [] };
 
     const factor = 1 + config.safetyMarginPercent / 100;
 
@@ -274,22 +301,23 @@ export function evaluateRunoutRisk(
       });
     }
 
-    return warnings;
+    return { scope, warnings };
   }
 
   // Creality: plate weight is not published upfront, so check a configurable low-gram floor
   // on the feeding tray (or single assigned slot) when a print starts.
-  if (watch.brand === 'creality' && config.crealityMinGrams > 0) {
+  if (watch.brand === 'creality') {
+    if (config.crealityMinGrams <= 0) return { scope: { kind: 'full' }, warnings: [] };
+    const assignedTrays = watch.trays.filter((t) => traySpool.has(t.key));
     const activeKey = session.lastTray
-      ?? (watch.trays.filter((t) => traySpool.has(t.key)).length === 1
-        ? watch.trays.find((t) => traySpool.has(t.key))!.key
-        : null);
-    if (!activeKey) return [];
+      ?? (assignedTrays.length === 1 ? assignedTrays[0].key : null);
+    if (!activeKey) return { scope: { kind: 'none' }, warnings: [] };
 
+    const scope: RunoutEvaluationScope = { kind: 'tray', trayKey: activeKey };
     const spool = traySpool.get(activeKey);
-    if (!spool) return [];
+    if (!spool) return { scope, warnings: [] };
     const remaining = Math.max(0, spool.remaining_weight);
-    if (remaining >= config.crealityMinGrams) return [];
+    if (remaining >= config.crealityMinGrams) return { scope, warnings: [] };
 
     const meta = trayMeta.get(activeKey);
     let backupGrams = 0;
@@ -302,7 +330,7 @@ export function evaluateRunoutRisk(
       }
     }
 
-    if (remaining + backupGrams >= config.crealityMinGrams) return [];
+    if (remaining + backupGrams >= config.crealityMinGrams) return { scope, warnings: [] };
 
     warnings.push({
       printerPrefix: watch.prefix,
@@ -321,9 +349,25 @@ export function evaluateRunoutRisk(
       reason: 'below_creality_floor',
       timestamp: now,
     });
+    return { scope, warnings };
   }
 
-  return warnings;
+  return { scope: { kind: 'none' }, warnings: [] };
+}
+
+/**
+ * Pure evaluation: given a printer watch, its active print session, and current
+ * Spoolman spools, return any trays predicted to run out with no sufficient
+ * matching backup spool loaded on the same printer.
+ */
+export function evaluateRunoutRisk(
+  watch: PrinterWatch,
+  session: SessionState,
+  spools: Spool[],
+  config: RunoutGuardConfig,
+  now = Date.now()
+): RunoutWarning[] {
+  return evaluateRunoutRiskWithScope(watch, session, spools, config, now).warnings;
 }
 
 function notificationIdForPrinter(prefix: string): string {
@@ -364,23 +408,55 @@ function warningIdentity(w: Pick<RunoutWarning, 'printerPrefix' | 'trayKey' | 's
 
 /**
  * Record active runout warnings for a printer and dispatch notifications.
- * Replaces any prior warnings for that printer prefix. Deduplicates notifications
- * against already-active warnings for the same `(printerPrefix, trayKey, spoolId)`.
+ *
+ * Without `options.trayKey` (full-plate evaluation), replaces all prior warnings
+ * for `printerPrefix`. With `options.trayKey` (single-tray incremental check for
+ * Creality or unsplit Bambu plates), upserts or clears only that tray while
+ * preserving active warnings for other trays on the same printer.
+ *
+ * Deduplicates notifications against already-active warnings for the same
+ * `(printerPrefix, trayKey, spoolId)`.
  */
-export function reportRunoutWarnings(printerPrefix: string, warnings: RunoutWarning[]): Promise<void> {
+export function reportRunoutWarnings(
+  printerPrefix: string,
+  warnings: RunoutWarning[],
+  options?: ReportRunoutOptions
+): Promise<void> {
   return withRunoutLock(async () => {
     const existing = await getActiveRunoutWarnings();
     const priorForPrinter = existing.filter((w) => w.printerPrefix === printerPrefix);
     const others = existing.filter((w) => w.printerPrefix !== printerPrefix);
-    const next = [...others, ...warnings];
+    const scopedTrayKey = options?.trayKey;
 
+    let nextForPrinter: RunoutWarning[];
+    let candidateWarnings: RunoutWarning[];
+    if (scopedTrayKey !== undefined) {
+      const scopedWarnings = warnings.filter((w) => w.trayKey === scopedTrayKey);
+      const hadScopedPrior = priorForPrinter.some((w) => w.trayKey === scopedTrayKey);
+      if (scopedWarnings.length === 0 && !hadScopedPrior) {
+        return;
+      }
+      nextForPrinter = [
+        ...priorForPrinter.filter((w) => w.trayKey !== scopedTrayKey),
+        ...scopedWarnings,
+      ];
+      candidateWarnings = scopedWarnings;
+    } else {
+      if (warnings.length === 0 && priorForPrinter.length === 0) {
+        return;
+      }
+      nextForPrinter = warnings;
+      candidateWarnings = warnings;
+    }
+
+    const next = [...others, ...nextForPrinter];
     const priorIds = new Set(priorForPrinter.map(warningIdentity));
-    const newlyWarned = warnings.filter((w) => !priorIds.has(warningIdentity(w)));
+    const newlyWarned = candidateWarnings.filter((w) => !priorIds.has(warningIdentity(w)));
 
     await saveActiveRunoutWarnings(next);
     spoolEvents.emit(RUNOUT_WARNING_UPDATED, next);
 
-    if (warnings.length === 0) {
+    if (nextForPrinter.length === 0) {
       if (priorForPrinter.length > 0) {
         await dismissPersistentNotification(notificationIdForPrinter(printerPrefix));
       }
@@ -391,14 +467,14 @@ export function reportRunoutWarnings(printerPrefix: string, warnings: RunoutWarn
       return;
     }
 
-    const { title, message } = formatRunoutMessage(warnings);
+    const { title, message } = formatRunoutMessage(nextForPrinter);
     await dispatchNotification({
       id: notificationIdForPrinter(printerPrefix),
       title,
       message,
       severity: 'urgent',
       category: 'runout_warning',
-      details: { printerPrefix, warnings },
+      details: { printerPrefix, warnings: nextForPrinter },
     });
 
     await createActivityLog({

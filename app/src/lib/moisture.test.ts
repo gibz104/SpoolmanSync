@@ -51,6 +51,27 @@ describe('maxSafeHumidityForMaterial', () => {
   it('respects an explicit global override', () => {
     expect(maxSafeHumidityForMaterial('PLA', 28)).toBe(28);
   });
+
+  it('normalizes numbered PA/TPU variants and hyphenated material prefixes like bambu-writeback and ams-drying', () => {
+    expect(maxSafeHumidityForMaterial('PA12')).toBe(20);
+    expect(maxSafeHumidityForMaterial('PA6')).toBe(20);
+    expect(maxSafeHumidityForMaterial('PA12-CF')).toBe(20);
+    expect(maxSafeHumidityForMaterial('PA6-GF')).toBe(20);
+    expect(maxSafeHumidityForMaterial('PAHT-GF')).toBe(20);
+    expect(maxSafeHumidityForMaterial('TPU95A')).toBe(25);
+    expect(maxSafeHumidityForMaterial('TPU-95A')).toBe(25);
+    expect(maxSafeHumidityForMaterial('TPU90')).toBe(25);
+    expect(maxSafeHumidityForMaterial('PLA-Matte')).toBe(50);
+    expect(maxSafeHumidityForMaterial('PLA-Silk')).toBe(50);
+    expect(maxSafeHumidityForMaterial('PLA-Wood')).toBe(50);
+    expect(maxSafeHumidityForMaterial('PETG-Pro')).toBe(35);
+    expect(maxSafeHumidityForMaterial('ABS-Plus')).toBe(35);
+    // Exact composite entries still win over hyphen-prefix fallback
+    expect(maxSafeHumidityForMaterial('PLA-CF')).toBe(45);
+    expect(maxSafeHumidityForMaterial('PLA-AERO')).toBe(45);
+    // Unknown materials still use the 40% default
+    expect(maxSafeHumidityForMaterial('CustomBlend-X')).toBe(40);
+  });
 });
 
 describe('evaluateUnitMoisture', () => {

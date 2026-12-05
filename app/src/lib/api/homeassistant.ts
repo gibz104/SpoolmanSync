@@ -68,6 +68,8 @@ export interface HAAMSEnvironment {
   humidity_entity_id?: string;
   temperature_entity_id?: string;
   drying_entity_id?: string;
+  /** All discovered drying remaining-time entity IDs for this unit (e.g. multi-zone AMS 3H). */
+  drying_entity_ids?: string[];
 }
 
 export interface HASensorOption {
@@ -969,7 +971,7 @@ export class HomeAssistantClient {
 
           const dryingEntities = childEntities.filter(e => {
             const key = getEffectiveTranslationKey(e);
-            return key !== null && DRYING_TRANSLATION_KEYS.has(key);
+            return key !== null && isDryingTranslationKey(key);
           });
           const dryingEntity = pickBestEntity(dryingEntities, stateMap);
 
@@ -1038,6 +1040,7 @@ export class HomeAssistantClient {
             }
           }
           if (dryingEntities.length > 0) {
+            environment.drying_entity_ids = [...new Set(dryingEntities.map((de) => de.entity_id))];
             let maxActiveMinutes = 0;
             let maxActiveEntityId: string | undefined;
             let inactiveEntityId: string | undefined;
@@ -1848,6 +1851,10 @@ const DRYING_TRANSLATION_KEYS = new Set([
   'zone_dry_time',
   'zone_drying_time',
 ]);
+
+function isDryingTranslationKey(key: string): boolean {
+  return DRYING_TRANSLATION_KEYS.has(key) || /^zone_\d+_(?:remaining_drying_time|drying_time|dry_time)$/.test(key);
+}
 
 /**
  * Convert an AMS remaining drying time sensor state into minutes, honoring
