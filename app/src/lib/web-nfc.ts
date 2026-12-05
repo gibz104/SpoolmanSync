@@ -131,7 +131,11 @@ function openPrintTagPayload(event: NDEFReadingEvent): string | undefined {
     const mime = (record.mediaType ?? '').split(';')[0].trim().toLowerCase();
     if (mime !== OPENPRINTTAG_MIME) continue;
     const bytes = new Uint8Array(record.data.buffer, record.data.byteOffset, record.data.byteLength);
-    return wrapOpenPrintTagMimePayload(bytes);
+    try {
+      return wrapOpenPrintTagMimePayload(bytes);
+    } catch {
+      return undefined;
+    }
   }
   return undefined;
 }

@@ -31,19 +31,27 @@ describe('parseScanLink', () => {
     expect(parseScanLink('https://sync.example.com/scan/tray/%E0%A4%A')).toBeNull();
   });
 
-  it('rejects zero, leading-zero, unsafe, or trailing-garbage IDs', () => {
+  it('rejects zero, unsafe, or trailing-garbage IDs while accepting leading zeros in URL-anchored links', () => {
     expect(parseScanLink('http://192.168.1.5:7912/?sel=spool:0')).toBeNull();
+    expect(parseScanLink('http://192.168.1.5:7912/?sel=spool:00')).toBeNull();
     expect(parseScanLink('http://192.168.1.5:7912/?sel=spool:12abc')).toBeNull();
+    expect(parseScanLink('http://192.168.1.5:7912/spool/show/0')).toBeNull();
+    expect(parseScanLink('http://192.168.1.5:7912/spool/show/00')).toBeNull();
     expect(parseScanLink('http://192.168.1.5:7912/spool/show/12-pack')).toBeNull();
     expect(parseScanLink('https://sync.example.com/scan/spool/0')).toBeNull();
-    expect(parseScanLink('https://sync.example.com/scan/spool/012')).toBeNull();
     expect(parseScanLink('https://sync.example.com/scan/spool/12abc')).toBeNull();
     expect(parseScanLink('web+spoolman:s-0')).toBeNull();
     expect(parseScanLink('web+spoolman:s-12abc')).toBeNull();
     expect(parseScanLink('web+spoolman:s-99999999999999999999999')).toBeNull();
     expect(parseScanLink('web+spoolman:f-0')).toBeNull();
     expect(parseScanLink('http://192.168.1.5:7912/?sel=filament:10xyz')).toBeNull();
-    expect(parseScanLink('http://192.168.1.5:7912/?sel=spool:45&other=1')).toEqual({ kind: 'spool', id: 45 });
+    expect(parseScanLink('https://sync.example.com/scan/spool/012')).toEqual({ kind: 'spool', id: 12 });
+    expect(parseScanLink('http://192.168.1.5:7912/spool/show/007')).toEqual({ kind: 'spool', id: 7 });
+    expect(parseScanLink('web+spoolman:s-007')).toEqual({ kind: 'spool', id: 7 });
+    expect(parseScanLink('http://192.168.1.5:7912/?sel=spool:045&other=1')).toEqual({ kind: 'spool', id: 45 });
+    expect(parseScanLink('http://192.168.1.5:7912/filament/show/008')).toEqual({ kind: 'filament', id: 8 });
+    expect(parseScanLink('web+spoolman:f-009')).toEqual({ kind: 'filament', id: 9 });
+    expect(parseScanLink('http://192.168.1.5:7912/?sel=filament:010')).toEqual({ kind: 'filament', id: 10 });
     expect(parseScanLink('https://sync.example.com/scan/spool/12?tab=1')).toEqual({ kind: 'spool', id: 12 });
     expect(parseScanLink('http://192.168.1.5:7912/spool/show/31#details')).toEqual({ kind: 'spool', id: 31 });
   });

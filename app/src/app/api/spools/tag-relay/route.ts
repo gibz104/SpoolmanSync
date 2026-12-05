@@ -192,15 +192,28 @@ class TagRelayHub {
       this.attempts = 0;
       heard();
       this.notifyStatus(true);
+      if (gen !== this.generation || this.socket !== ws || this.subscribers.size === 0) {
+        if (this.socket === ws) {
+          this.socket = null;
+          this.closeSocket(ws);
+        }
+        return;
+      }
       this.clearPingTimer();
-      this.pingTimer = setInterval(() => {
-        if (gen !== this.generation || this.socket !== ws) return;
+      const timer = setInterval(() => {
+        if (gen !== this.generation || this.socket !== ws) {
+          clearInterval(timer);
+          if (this.pingTimer === timer) this.pingTimer = null;
+          return;
+        }
         if (Date.now() - lastHeard > SILENCE_TIMEOUT_MS) {
           this.socket = null;
           this.clearPingTimer();
           this.closeSocket(ws);
           this.notifyStatus(false);
-          this.scheduleReconnect();
+          if (gen === this.generation && this.subscribers.size > 0) {
+            this.scheduleReconnect();
+          }
           return;
         }
         if (ws.readyState === WebSocket.OPEN) {
@@ -211,6 +224,7 @@ class TagRelayHub {
           }
         }
       }, PING_INTERVAL_MS);
+      this.pingTimer = timer;
     });
 
     ws.on('message', (data, isBinary) => {
@@ -304,13 +318,21 @@ export async function GET(request: NextRequest): Promise<Response> {
     return NextResponse.json({ error: 'Invalid Spoolman URL or readerId' }, { status: 400 });
   }
 
-  const client = new SpoolmanClient(normalizedUrl);
-  const supported = await client.supportsTagUids();
-  if (!supported) {
-    return NextResponse.json(
-      { error: 'Spoolman 0.27 or later is required for tag readers' },
-      { status: 501 },
-    );
+  if (!relayHubs.get(normalizedUrl)?.connected) {
+    const client = new SpoolmanClient(normalizedUrl);
+    const support = await client.checkVersionAtLeast(27);
+    if (support === 'unreachable') {
+      return NextResponse.json(
+        { error: 'Spoolman could not be reached' },
+        { status: 503 },
+      );
+    }
+    if (support === 'unsupported') {
+      return NextResponse.json(
+        { error: 'Spoolman 0.27 or later is required for tag readers' },
+        { status: 501 },
+      );
+    }
   }
 
   const encoder = new TextEncoder();

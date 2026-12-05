@@ -55,13 +55,17 @@ export async function POST(request: NextRequest) {
     const name = spool.filament.name || spool.filament.material;
     const remaining = typeof spool.remaining_weight === 'number' ? Math.round(spool.remaining_weight) : null;
 
-    await createActivityLog({
-      type: 'spool_measured',
-      message: remaining !== null
-        ? `Weighed spool #${spoolId} (${name}): ${weight}g gross (${remaining}g remaining)`
-        : `Weighed spool #${spoolId} (${name}): ${weight}g gross`,
-      details: { spoolId, grossWeight: weight, remainingWeight: spool.remaining_weight },
-    });
+    try {
+      await createActivityLog({
+        type: 'spool_measured',
+        message: remaining !== null
+          ? `Weighed spool #${spoolId} (${name}): ${weight}g gross (${remaining}g remaining)`
+          : `Weighed spool #${spoolId} (${name}): ${weight}g gross`,
+        details: { spoolId, grossWeight: weight, remainingWeight: spool.remaining_weight },
+      });
+    } catch (err) {
+      console.warn('Could not log spool measurement:', err);
+    }
 
     spoolEvents.emit(SPOOL_UPDATED, {
       type: 'measured',

@@ -26,16 +26,16 @@ export function parseScanLink(input: string): ScanTarget | null {
     const key = slotKeyFromSegment(slot[1]);
     return key ? { kind: 'slot', key } : null;
   }
-  const spoolRaw = text.match(/\/scan\/spool\/([1-9]\d*)(?=$|[/?&#\s])/i)?.[1]
-    ?? text.match(/web\+spoolman:s-([1-9]\d*)(?=$|[/?&#\s])/i)?.[1]
-    ?? text.match(/\/spool\/show\/([1-9]\d*)(?=$|[/?&#\s])/i)?.[1]
-    ?? text.match(/[?&]sel=spool(?:%3A|:)([1-9]\d*)(?=$|[/?&#\s])/i)?.[1];
+  const spoolRaw = text.match(/\/scan\/spool\/(0*[1-9]\d*)(?=$|[/?&#\s])/i)?.[1]
+    ?? text.match(/web\+spoolman:s-(0*[1-9]\d*)(?=$|[/?&#\s])/i)?.[1]
+    ?? text.match(/\/spool\/show\/(0*[1-9]\d*)(?=$|[/?&#\s])/i)?.[1]
+    ?? text.match(/[?&]sel=spool(?:%3A|:)(0*[1-9]\d*)(?=$|[/?&#\s])/i)?.[1];
   const spoolId = parsePositiveSafeId(spoolRaw);
   if (spoolId !== null) return { kind: 'spool', id: spoolId };
 
-  const filamentRaw = text.match(/web\+spoolman:f-([1-9]\d*)(?=$|[/?&#\s])/i)?.[1]
-    ?? text.match(/\/filament\/show\/([1-9]\d*)(?=$|[/?&#\s])/i)?.[1]
-    ?? text.match(/[?&]sel=filament(?:%3A|:)([1-9]\d*)(?=$|[/?&#\s])/i)?.[1];
+  const filamentRaw = text.match(/web\+spoolman:f-(0*[1-9]\d*)(?=$|[/?&#\s])/i)?.[1]
+    ?? text.match(/\/filament\/show\/(0*[1-9]\d*)(?=$|[/?&#\s])/i)?.[1]
+    ?? text.match(/[?&]sel=filament(?:%3A|:)(0*[1-9]\d*)(?=$|[/?&#\s])/i)?.[1];
   const filamentId = parsePositiveSafeId(filamentRaw);
   return filamentId !== null ? { kind: 'filament', id: filamentId } : null;
 }
@@ -56,12 +56,12 @@ export function slotKeyFromSegment(segment: string): string | null {
 
 /**
  * A spool's id from the last segment of a link's path, such as the 12 of
- * Spoolman's /spool/show/12, or null if the segment is not a whole number.
+ * Spoolman's /spool/show/12, or null if the segment is not a positive whole number.
  */
 export function spoolIdFromSegment(segment: string): number | null {
   if (!/^\d+$/.test(segment)) return null;
   const id = Number(segment);
-  return Number.isSafeInteger(id) ? id : null;
+  return Number.isSafeInteger(id) && id > 0 ? id : null;
 }
 
 /** The page a scanned spool or slot opens. */

@@ -233,7 +233,7 @@ export async function POST(request: NextRequest) {
     if (serial) {
       try {
         serialSaved = await client.addSpoolTag(spoolId, serial);
-        if (!serialSaved) serialError = 'a spool already has this serial';
+        if (!serialSaved) serialError = 'this serial or spool already has a tag stored';
       } catch (err) {
         console.error('Error storing the spool serial:', err);
         serialError = 'Spoolman did not accept it';

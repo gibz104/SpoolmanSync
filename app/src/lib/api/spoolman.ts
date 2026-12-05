@@ -241,13 +241,18 @@ export type LocationMatcher = (trayKey: string, location: string) => Promise<boo
  */
 export const SPOOLMAN_LOCATION_MAX = 64;
 
+export type VersionCheckResult = 'supported' | 'unsupported' | 'unreachable';
+
+type ParsedVersion = { major: number; minor: number; patch: number };
+type VersionProbe = { reachable: true; version: ParsedVersion | null } | { reachable: false };
+
 export class SpoolmanClient {
   private baseUrl: string;
   private entityIdResolver: EntityIdResolver | null = null;
   private locationResolver: LocationResolver | null = null;
   private locationMatcher: LocationMatcher | null = null;
   private unassignedLocation = '';
-  private versionPromise: Promise<{ major: number; minor: number; patch: number } | null> | null = null;
+  private versionPromise: Promise<VersionProbe> | null = null;
 
   constructor(baseUrl: string) {
     this.baseUrl = baseUrl.replace(/\/$/, '');
@@ -558,22 +563,23 @@ export class SpoolmanClient {
 
   /**
    * Store a Bambu spool serial on a spool unless another spool already holds
-   * it or this spool already holds a different serial. In either conflict case
-   * nothing is written and false is returned (#104, #111).
+   * it, this spool already holds a different serial, or the spool is archived
+   * or missing. In any conflict case nothing is written and false is returned (#104, #111).
    */
   async addSpoolTag(spoolId: number, trayUuid: string): Promise<boolean> {
     const target = normalizeTag(trayUuid);
     if (!target) return false;
+    const id = positiveId(spoolId, 'spool ID');
     const spools = await this.getSpools();
     const holder = spools.find(s => normalizeTag(s.extra?.['tag']) === target);
-    if (holder) return holder.id === spoolId;
-    const current = spools.find(s => s.id === spoolId);
-    if (current && normalizeTag(current.extra?.['tag']) !== '') return false;
+    if (holder) return holder.id === id;
+    const current = spools.find(s => s.id === id);
+    if (!current || normalizeTag(current.extra?.['tag']) !== '') return false;
 
-    await this.fetch<Spool>(`/spool/${positiveId(spoolId, 'spool ID')}`, {
+    await this.fetch<Spool>(`/spool/${id}`, {
       method: 'PATCH',
       body: JSON.stringify({
-        extra: await this.extraPatch(spoolId, { tag: JSON.stringify(trayUuid) }),
+        extra: await this.extraPatch(current, { tag: JSON.stringify(trayUuid) }),
       }),
     });
     return true;
@@ -630,8 +636,18 @@ export class SpoolmanClient {
     return this.isAtLeast(27, 1);
   }
 
+  /**
+   * Check whether Spoolman is at least version 0.<minor>.<patch> (1.0+ counts),
+   * distinguishing an unreachable `/info` request from an older Spoolman version.
+   */
+  async checkVersionAtLeast(minor: number, patch = 0): Promise<VersionCheckResult> {
+    const probe = await this.probeVersion();
+    if (!probe.reachable) return 'unreachable';
+    return SpoolmanClient.versionAtLeast(probe.version, minor, patch) ? 'supported' : 'unsupported';
+  }
+
   private static versionAtLeast(
-    parsed: { major: number; minor: number; patch: number } | null,
+    parsed: ParsedVersion | null,
     minor: number,
     patch = 0
   ): boolean {
@@ -647,25 +663,36 @@ export class SpoolmanClient {
    * any leading `v`). Transient `/info` failures are not cached permanently so
    * later calls on the same client instance can retry.
    */
-  private getParsedVersion(): Promise<{ major: number; minor: number; patch: number } | null> {
+  private probeVersion(): Promise<VersionProbe> {
     if (!this.versionPromise) {
-      this.versionPromise = this.fetch<{ version?: string }>('/info')
-        .then(({ version }) => {
+      const pending: Promise<VersionProbe> = this.fetch<{ version?: string }>('/info')
+        .then(({ version }): VersionProbe => {
           const cleaned = (version ?? '').trim().replace(/^v/i, '');
           const match = cleaned.match(/^(\d+)\.(\d+)(?:\.(\d+))?/);
-          if (!match) return null;
+          if (!match) return { reachable: true, version: null };
           return {
-            major: Number(match[1]),
-            minor: Number(match[2]),
-            patch: match[3] !== undefined ? Number(match[3]) : 0,
+            reachable: true,
+            version: {
+              major: Number(match[1]),
+              minor: Number(match[2]),
+              patch: match[3] !== undefined ? Number(match[3]) : 0,
+            },
           };
         })
-        .catch(() => {
-          this.versionPromise = null;
-          return null;
+        .catch((): VersionProbe => {
+          if (this.versionPromise === pending) {
+            this.versionPromise = null;
+          }
+          return { reachable: false };
         });
+      this.versionPromise = pending;
     }
     return this.versionPromise;
+  }
+
+  private async getParsedVersion(): Promise<ParsedVersion | null> {
+    const probe = await this.probeVersion();
+    return probe.reachable ? probe.version : null;
   }
 
   /** Whether Spoolman is at least version 0.<minor>.<patch>; 1.0 and later count too. */
@@ -764,7 +791,10 @@ export class SpoolmanClient {
 
   /** Unlink a tag from a spool in Spoolman (0.27+). */
   async unlinkTagUid(spoolId: number, uid: string): Promise<void> {
-    const response = await this.request(`/spool/${positiveId(spoolId, 'spool ID')}/tag/${normalizeTagUid(uid)}`, { method: 'DELETE' });
+    const id = positiveId(spoolId, 'spool ID');
+    const target = normalizeTagUid(uid);
+    if (!target) throw new Error(`"${uid}" is not a tag UID`);
+    const response = await this.request(`/spool/${id}/tag/${target}`, { method: 'DELETE' });
     if (!response.ok) throw await apiError(response);
   }
 
@@ -858,9 +888,16 @@ export class SpoolmanClient {
    * to avoid wiping unrelated custom filament fields.
    */
   async setFilamentBambuProfile(filamentId: number, profileId: string): Promise<Filament> {
-    await this.ensureBambuProfileFieldExist();
     const id = positiveId(filamentId, 'filament ID');
     const cleaned = profileId.trim();
+    if (cleaned) {
+      await this.ensureBambuProfileFieldExist();
+    } else {
+      const existingFields = await this.getFilamentExtraFields();
+      if (!existingFields.some((f) => f.key === 'bambu_profile_id')) {
+        return this.getFilament(id);
+      }
+    }
     const version = await this.getParsedVersion();
     const mergesFilamentExtra = SpoolmanClient.versionAtLeast(version, 26);
     let extra: Record<string, string | null>;
@@ -920,11 +957,12 @@ export class SpoolmanClient {
    * Record when a spool was last dried in Spoolman's `extra.last_dried` field.
    */
   async markSpoolDried(spoolId: number, driedAt: string = new Date().toISOString()): Promise<Spool> {
+    const id = positiveId(spoolId, 'spool ID');
     await this.ensureLastDriedFieldExist();
-    return this.fetch<Spool>(`/spool/${positiveId(spoolId, 'spool ID')}`, {
+    return this.fetch<Spool>(`/spool/${id}`, {
       method: 'PATCH',
       body: JSON.stringify({
-        extra: await this.extraPatch(spoolId, { last_dried: JSON.stringify(driedAt) }),
+        extra: await this.extraPatch(id, { last_dried: JSON.stringify(driedAt) }),
       }),
     });
   }

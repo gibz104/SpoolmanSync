@@ -28,11 +28,15 @@ export async function POST(request: NextRequest) {
     const client = new SpoolmanClient(conn.url);
     const spool = await client.markSpoolDried(spoolId, driedAt);
 
-    await createActivityLog({
-      type: 'spool_dried',
-      message: `Marked spool #${spoolId} (${spool.filament.name || spool.filament.material}) as dried`,
-      details: { spoolId, driedAt, source: 'manual' },
-    });
+    try {
+      await createActivityLog({
+        type: 'spool_dried',
+        message: `Marked spool #${spoolId} (${spool.filament.name || spool.filament.material}) as dried`,
+        details: { spoolId, driedAt, source: 'manual' },
+      });
+    } catch (err) {
+      console.warn('Could not log spool dried event:', err);
+    }
 
     return NextResponse.json({ success: true, spool, driedAt });
   } catch (error) {

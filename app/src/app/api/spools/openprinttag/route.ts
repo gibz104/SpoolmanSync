@@ -10,6 +10,26 @@ import { parseJsonObject } from '@/lib/url-safety';
 const MAX_PAYLOAD_B64_LENGTH = 8192;
 const BASE64_PATTERN = /^[A-Za-z0-9+/]+={0,2}$/;
 
+/** Extract a concise human message from a Spoolman API error (which embeds the JSON body). */
+function extractSpoolmanMessage(error: unknown): string | null {
+  if (!(error instanceof Error)) return null;
+  const idx = error.message.indexOf(' - ');
+  if (idx === -1) return null;
+  const body = error.message.slice(idx + 3).trim();
+  try {
+    const parsed = JSON.parse(body) as { message?: unknown; detail?: unknown };
+    if (typeof parsed.message === 'string' && parsed.message.trim()) return parsed.message.trim();
+    if (typeof parsed.detail === 'string' && parsed.detail.trim()) return parsed.detail.trim();
+    if (Array.isArray(parsed.detail)) {
+      const first = parsed.detail[0] as { msg?: unknown } | undefined;
+      if (typeof first?.msg === 'string' && first.msg.trim()) return first.msg.trim();
+    }
+  } catch {
+    if (body) return body;
+  }
+  return null;
+}
+
 /**
  * Decode an OpenPrintTag payload via Spoolman 0.27.1+'s POST /api/v1/tag/scan,
  * optionally creating the manufacturer, filament, and spool in Spoolman when
@@ -45,7 +65,11 @@ export async function POST(request: NextRequest) {
     }
 
     const client = new SpoolmanClient(conn.url);
-    if (!(await client.supportsOpenPrintTag())) {
+    const support = await client.checkVersionAtLeast(27, 1);
+    if (support === 'unreachable') {
+      return NextResponse.json({ error: 'Spoolman could not be reached' }, { status: 503 });
+    }
+    if (support === 'unsupported') {
       return NextResponse.json({ supported: false });
     }
 
@@ -60,11 +84,15 @@ export async function POST(request: NextRequest) {
 
     if (scan.created && scan.matched_spool_id) {
       const name = scan.spool?.filament?.name || scan.decoded?.name || scan.decoded?.material || 'spool';
-      await createActivityLog({
-        type: 'spool_created',
-        message: `Created spool #${scan.matched_spool_id} (${name}) from OpenPrintTag ${uid}`,
-        details: { spoolId: scan.matched_spool_id, uid, format: 'openprinttag' },
-      });
+      try {
+        await createActivityLog({
+          type: 'spool_created',
+          message: `Created spool #${scan.matched_spool_id} (${name}) from OpenPrintTag ${uid}`,
+          details: { spoolId: scan.matched_spool_id, uid, format: 'openprinttag' },
+        });
+      } catch (err) {
+        console.warn('Could not log OpenPrintTag spool creation:', err);
+      }
       spoolEvents.emit(SPOOL_UPDATED, {
         type: 'created',
         spoolId: scan.matched_spool_id,
@@ -75,6 +103,14 @@ export async function POST(request: NextRequest) {
 
     return NextResponse.json({ supported: true, scan });
   } catch (error) {
+    const status = (error as { status?: number } | null)?.status;
+    if (status === 400 || status === 422) {
+      const extracted = extractSpoolmanMessage(error);
+      return NextResponse.json(
+        { error: extracted || 'Spoolman rejected this OpenPrintTag payload' },
+        { status },
+      );
+    }
     console.error('Error scanning OpenPrintTag:', error);
     return NextResponse.json({ error: 'Failed to decode OpenPrintTag in Spoolman' }, { status: 500 });
   }

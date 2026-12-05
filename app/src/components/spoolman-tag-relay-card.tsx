@@ -55,6 +55,7 @@ export function SpoolmanTagRelayCard({ spools, spoolsLoading = false }: Spoolman
 
     setCreateError(null);
     if (scan.matchedSpoolId) {
+      busyRef.current = true;
       setPendingScan(null);
       router.push(`/scan/spool/${scan.matchedSpoolId}`);
       return;
@@ -71,17 +72,21 @@ export function SpoolmanTagRelayCard({ spools, spoolsLoading = false }: Spoolman
     busyRef.current = true;
     setLinking(true);
     setCreateError(null);
+    let navigated = false;
     try {
       const result = await linkTag(spool.id, uid);
       if (result.linked) {
+        navigated = true;
         toast.success(`Tag linked to spool #${spool.id}`);
         router.push(`/scan/spool/${spool.id}`);
         return;
       }
       toast.error(result.error || 'Could not link tag in Spoolman');
     } finally {
-      busyRef.current = false;
-      setLinking(false);
+      if (!navigated) {
+        busyRef.current = false;
+        setLinking(false);
+      }
     }
   };
 
@@ -90,9 +95,11 @@ export function SpoolmanTagRelayCard({ spools, spoolsLoading = false }: Spoolman
     busyRef.current = true;
     setCreating(true);
     setCreateError(null);
+    let navigated = false;
     try {
       const result = await scanOpenPrintTag(scan.uid, scan.payloadB64, true);
       if (result.scan?.matched_spool_id) {
+        navigated = true;
         toast.success(
           result.scan.created === false
             ? `Matched spool #${result.scan.matched_spool_id}`
@@ -105,8 +112,10 @@ export function SpoolmanTagRelayCard({ spools, spoolsLoading = false }: Spoolman
       setCreateError(message);
       toast.error(message);
     } finally {
-      busyRef.current = false;
-      setCreating(false);
+      if (!navigated) {
+        busyRef.current = false;
+        setCreating(false);
+      }
     }
   };
 
@@ -210,7 +219,11 @@ export function SpoolmanTagRelayCard({ spools, spoolsLoading = false }: Spoolman
               ) : matchingSpools.length > 0 && (
                 <SpoolPickList
                   spools={matchingSpools}
-                  onPick={spool => router.push(`/scan/spool/${spool.id}`)}
+                  onPick={spool => {
+                    if (busyRef.current) return;
+                    busyRef.current = true;
+                    router.push(`/scan/spool/${spool.id}`);
+                  }}
                 />
               )}
               <Button variant="outline" onClick={() => setPendingScan(null)} className="w-full">

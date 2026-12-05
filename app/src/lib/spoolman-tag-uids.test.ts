@@ -1,10 +1,12 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { NextRequest } from 'next/server';
 import { SpoolmanClient, TagHeldError } from './api/spoolman';
+import { spoolEvents, SPOOL_UPDATED, type SpoolUpdateEvent } from './events';
 
 const dbMocks = vi.hoisted(() => ({
   findFirstSpoolman: vi.fn(),
   createActivityLog: vi.fn(),
+  checkAndUpdateAlerts: vi.fn(async () => []),
 }));
 
 vi.mock('@/lib/db', () => ({
@@ -17,7 +19,14 @@ vi.mock('@/lib/activity-log', () => ({
   createActivityLog: dbMocks.createActivityLog,
 }));
 
+vi.mock('@/lib/alerts', () => ({
+  checkAndUpdateAlerts: dbMocks.checkAndUpdateAlerts,
+}));
+
 import { POST as linkTagPost } from '@/app/api/spools/tag/route';
+import { POST as openPrintTagPost } from '@/app/api/spools/openprinttag/route';
+import { POST as measurePost } from '@/app/api/spools/measure/route';
+import { POST as driedPost } from '@/app/api/spools/dried/route';
 
 /**
  * Spoolman 0.27's native tags (#89): a tag's hardware UID identifies one spool
@@ -144,9 +153,26 @@ describe('supportsTagUids and supportsOpenPrintTag', () => {
     expect(await c.supportsTagUids()).toBe(true);
     expect(calls).toBe(2);
   });
+
+  it('checkVersionAtLeast distinguishes unreachable from unsupported and supported', async () => {
+    let attempt = 0;
+    vi.stubGlobal('fetch', vi.fn(async () => {
+      attempt += 1;
+      if (attempt === 1) throw new Error('ECONNREFUSED');
+      if (attempt === 2) return new Response('unavailable', { status: 503 });
+      return Response.json({ version: '0.27.0' });
+    }));
+
+    const c = client();
+    expect(await c.checkVersionAtLeast(27)).toBe('unreachable');
+    expect(await c.checkVersionAtLeast(27)).toBe('unreachable');
+    expect(await c.checkVersionAtLeast(27)).toBe('supported');
+    expect(await c.checkVersionAtLeast(27, 1)).toBe('unsupported');
+    expect(attempt).toBe(3);
+  });
 });
 
-describe('POST /api/spools/tag validation', () => {
+describe('POST /api/spools/tag validation, version checks, and log isolation', () => {
   it('returns 400 for malformed JSON or non-positive/fractional/unsafe spoolId', async () => {
     const badJson = await linkTagPost(new NextRequest('http://localhost/api/spools/tag', {
       method: 'POST',
@@ -161,6 +187,144 @@ describe('POST /api/spools/tag validation', () => {
         body: JSON.stringify({ spoolId: badId, uid: '04A2B3C4' }),
       }));
       expect(res.status).toBe(400);
+    }
+  });
+
+  it('returns 503 when Spoolman /info is unreachable and 200 supported:false on pre-0.27', async () => {
+    dbMocks.findFirstSpoolman.mockResolvedValue({ url: 'http://spoolman.test' });
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('down', { status: 503 })));
+    const req = () => new NextRequest('http://localhost/api/spools/tag', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ spoolId: 3, uid: '04A2B3C4' }),
+    });
+
+    const downRes = await linkTagPost(req());
+    expect(downRes.status).toBe(503);
+    expect(await downRes.json()).toEqual({ error: 'Spoolman could not be reached' });
+
+    install(fake('0.26.1'));
+    const oldRes = await linkTagPost(req());
+    expect(oldRes.status).toBe(200);
+    expect(await oldRes.json()).toEqual({ supported: false });
+  });
+
+  it('still returns 200 when createActivityLog fails after linking a tag', async () => {
+    dbMocks.findFirstSpoolman.mockResolvedValue({ url: 'http://spoolman.test' });
+    dbMocks.createActivityLog.mockRejectedValueOnce(new Error('SQLITE_BUSY'));
+    install(fake('0.27.1'));
+
+    const res = await linkTagPost(new NextRequest('http://localhost/api/spools/tag', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ spoolId: 3, uid: '04A2B3C4' }),
+    }));
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ supported: true, linked: true, movedFrom: null });
+  });
+});
+
+describe('POST /api/spools/openprinttag, measure, and dried hardening', () => {
+  it('distinguishes unreachable Spoolman (503) from <0.27.1 (200 supported:false) and surfaces 400/422 errors', async () => {
+    dbMocks.findFirstSpoolman.mockResolvedValue({ url: 'http://spoolman.test' });
+    const req = (create = false) => new NextRequest('http://localhost/api/spools/openprinttag', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ uid: 'E004010203040506', payloadB64: '4UBAAA==', create }),
+    });
+
+    vi.stubGlobal('fetch', vi.fn(async () => Promise.reject(new Error('ECONNREFUSED'))));
+    const downRes = await openPrintTagPost(req());
+    expect(downRes.status).toBe(503);
+    expect(await downRes.json()).toEqual({ error: 'Spoolman could not be reached' });
+
+    install(fake('0.27.0'));
+    const oldRes = await openPrintTagPost(req());
+    expect(oldRes.status).toBe(200);
+    expect(await oldRes.json()).toEqual({ supported: false });
+
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url.endsWith('/info')) return Response.json({ version: '0.27.1' });
+      return new Response(JSON.stringify({ detail: [{ msg: 'Invalid CBOR payload' }] }), { status: 422 });
+    }));
+    const res422 = await openPrintTagPost(req(true));
+    expect(res422.status).toBe(422);
+    expect(await res422.json()).toEqual({ error: 'Invalid CBOR payload' });
+
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url.endsWith('/info')) return Response.json({ version: '0.27.1' });
+      return new Response(JSON.stringify({ message: 'Unsupported OpenPrintTag data' }), { status: 400 });
+    }));
+    const res400 = await openPrintTagPost(req(true));
+    expect(res400.status).toBe(400);
+    expect(await res400.json()).toEqual({ error: 'Unsupported OpenPrintTag data' });
+  });
+
+  it('isolates createActivityLog errors and still emits SPOOL_UPDATED in openprinttag, measure, and dried', async () => {
+    dbMocks.findFirstSpoolman.mockResolvedValue({ url: 'http://spoolman.test' });
+    dbMocks.createActivityLog.mockRejectedValue(new Error('SQLITE_BUSY'));
+
+    const events: SpoolUpdateEvent[] = [];
+    const unsub = spoolEvents.on(SPOOL_UPDATED, (e) => events.push(e as SpoolUpdateEvent));
+    try {
+      vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+        if (url.endsWith('/info')) return Response.json({ version: '0.27.1' });
+        if (url.endsWith('/tag/scan')) {
+          return Response.json({
+            uid: 'E004010203040506',
+            reader_id: 'spoolmansync-web',
+            matched_spool_id: 9,
+            matched_filament_id: null,
+            created: true,
+            spool: { id: 9, filament: { id: 2, name: 'Prusament PETG', material: 'PETG' } },
+          });
+        }
+        if (url.endsWith('/spool/4/measure')) {
+          return Response.json({
+            id: 4,
+            remaining_weight: 500,
+            filament: { id: 1, name: 'Galaxy Black', material: 'PLA' },
+            extra: {},
+          });
+        }
+        if (url.endsWith('/field/spool')) {
+          return Response.json([{ key: 'last_dried', name: 'Last Dried', field_type: 'datetime' }]);
+        }
+        if (url.endsWith('/spool/4')) {
+          return Response.json({
+            id: 4,
+            filament: { id: 1, name: 'Galaxy Black', material: 'PLA' },
+            extra: {},
+          });
+        }
+        return new Response('Not Found', { status: 404 });
+      }));
+
+      const optRes = await openPrintTagPost(new NextRequest('http://localhost/api/spools/openprinttag', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ uid: 'E004010203040506', payloadB64: '4UBAAA==', create: true }),
+      }));
+      expect(optRes.status).toBe(200);
+      expect(events.some(e => e.type === 'created' && e.spoolId === 9)).toBe(true);
+
+      const measureRes = await measurePost(new NextRequest('http://localhost/api/spools/measure', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ spoolId: 4, weight: 700 }),
+      }));
+      expect(measureRes.status).toBe(200);
+      expect(events.some(e => e.type === 'measured' && e.spoolId === 4)).toBe(true);
+      expect(dbMocks.checkAndUpdateAlerts).toHaveBeenCalledTimes(1);
+
+      const driedRes = await driedPost(new NextRequest('http://localhost/api/spools/dried', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ spoolId: 4 }),
+      }));
+      expect(driedRes.status).toBe(200);
+    } finally {
+      unsub();
     }
   });
 });
@@ -238,6 +402,14 @@ describe('linkTagUid', () => {
   it('refuses text that is no UID', async () => {
     install(fake('0.27.1'));
     await expect(client().linkTagUid(3, 'zz')).rejects.toThrow('not a tag UID');
+  });
+
+  it('unlinkTagUid refuses invalid UIDs before sending a request', async () => {
+    const f = fake('0.27.1');
+    install(f);
+    await expect(client().unlinkTagUid(3, 'zz')).rejects.toThrow('not a tag UID');
+    await expect(client().unlinkTagUid(3, '')).rejects.toThrow('not a tag UID');
+    expect(f.calls).toEqual([]);
   });
 });
 

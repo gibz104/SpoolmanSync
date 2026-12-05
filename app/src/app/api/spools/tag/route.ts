@@ -31,7 +31,13 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: 'Spoolman not configured' }, { status: 400 });
     }
     const client = new SpoolmanClient(spoolmanConnection.url);
-    if (!(await client.supportsTagUids())) return NextResponse.json({ supported: false });
+    const support = await client.checkVersionAtLeast(27);
+    if (support === 'unreachable') {
+      return NextResponse.json({ error: 'Spoolman could not be reached' }, { status: 503 });
+    }
+    if (support === 'unsupported') {
+      return NextResponse.json({ supported: false });
+    }
 
     // A tag that is only being read is linked if Spoolman doesn't know it yet,
     // and left alone (no write) if it does, whichever spool that is.
@@ -41,13 +47,17 @@ export async function POST(request: NextRequest) {
     }
 
     const { movedFrom } = await client.linkTagUid(spoolId, tagUid, { move: move !== false });
-    await createActivityLog({
-      type: 'tag_linked',
-      message: movedFrom !== null
-        ? `Linked NFC tag ${tagUid} to spool #${spoolId} in Spoolman (moved from spool #${movedFrom})`
-        : `Linked NFC tag ${tagUid} to spool #${spoolId} in Spoolman`,
-      details: { spoolId, uid: tagUid, movedFrom },
-    });
+    try {
+      await createActivityLog({
+        type: 'tag_linked',
+        message: movedFrom !== null
+          ? `Linked NFC tag ${tagUid} to spool #${spoolId} in Spoolman (moved from spool #${movedFrom})`
+          : `Linked NFC tag ${tagUid} to spool #${spoolId} in Spoolman`,
+        details: { spoolId, uid: tagUid, movedFrom },
+      });
+    } catch (err) {
+      console.warn('Could not log linked NFC tag:', err);
+    }
     return NextResponse.json({ supported: true, linked: true, movedFrom });
   } catch (error) {
     if (error instanceof TagHeldError) {

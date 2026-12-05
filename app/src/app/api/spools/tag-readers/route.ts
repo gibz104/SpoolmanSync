@@ -15,8 +15,11 @@ export async function GET() {
     }
 
     const client = new SpoolmanClient(conn.url);
-    const supported = await client.supportsTagUids().catch(() => false);
-    if (!supported) {
+    const support = await client.checkVersionAtLeast(27);
+    if (support === 'unreachable') {
+      return NextResponse.json({ error: 'Spoolman could not be reached' }, { status: 503 });
+    }
+    if (support === 'unsupported') {
       return NextResponse.json({ supported: false, readers: [] });
     }
 

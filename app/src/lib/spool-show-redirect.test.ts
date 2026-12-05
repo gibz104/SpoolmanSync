@@ -25,6 +25,7 @@ describe('/spool/show/<id>', () => {
 
   it('reads an id with leading zeros as the same spool', async () => {
     expect((await show('007')).headers.get('location')).toBe('/scan/spool/7');
+    expect(parseScanLink('http://homeassistant.local:3000/spool/show/007')).toEqual({ kind: 'spool', id: 7 });
   });
 
   it("keeps Home Assistant's ingress base path", async () => {
@@ -41,8 +42,8 @@ describe('/spool/show/<id>', () => {
     }
   });
 
-  it('answers 404 for anything that is not a spool id', async () => {
-    for (const id of ['abc', '12abc', '-1', '1.5', '1e3', ' 12', '', '99999999999999999999']) {
+  it('answers 404 for anything that is not a positive spool id', async () => {
+    for (const id of ['0', '00', 'abc', '12abc', '-1', '1.5', '1e3', ' 12', '', '99999999999999999999']) {
       const res = await show(id);
       expect(res.status, id).toBe(404);
       expect(res.headers.get('location'), id).toBeNull();
@@ -51,9 +52,11 @@ describe('/spool/show/<id>', () => {
 });
 
 describe('spoolIdFromSegment', () => {
-  it('reads whole numbers only', () => {
+  it('reads positive whole numbers only', () => {
     expect(spoolIdFromSegment('31')).toBe(31);
-    expect(spoolIdFromSegment('0')).toBe(0);
+    expect(spoolIdFromSegment('007')).toBe(7);
+    expect(spoolIdFromSegment('0')).toBeNull();
+    expect(spoolIdFromSegment('00')).toBeNull();
     expect(spoolIdFromSegment('31?x')).toBeNull();
     expect(spoolIdFromSegment('0x1F')).toBeNull();
     expect(spoolIdFromSegment(String(Number.MAX_SAFE_INTEGER + 1))).toBeNull();

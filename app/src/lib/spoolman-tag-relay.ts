@@ -6,7 +6,7 @@
  * `/api/v1/tag/scan` (all readers) or `/api/v1/tag/scan/{reader_id}`.
  */
 import type { SpoolmanDecodedTag } from '@/lib/api/spoolman';
-import { trimTrailingSlashes } from '@/lib/url-safety';
+import { isPositiveSafeInt, trimTrailingSlashes } from '@/lib/url-safety';
 
 /** Matches Spoolman's READER_ID_PATTERN (`[A-Za-z0-9._:-]`). */
 export const TAG_READER_ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
@@ -75,19 +75,17 @@ export function parseSpoolmanTagScanMessage(raw: string): RelayTagScan | null {
   const spool = payload.spool as Record<string, unknown> | undefined;
   const filament = payload.filament as Record<string, unknown> | undefined;
 
-  const matchedSpoolId =
-    typeof payload.matched_spool_id === 'number'
-      ? payload.matched_spool_id
-      : typeof spool?.id === 'number'
-        ? spool.id
-        : null;
+  const matchedSpoolId = isPositiveSafeInt(payload.matched_spool_id)
+    ? payload.matched_spool_id
+    : isPositiveSafeInt(spool?.id)
+      ? spool.id
+      : null;
 
-  const matchedFilamentId =
-    typeof payload.matched_filament_id === 'number'
-      ? payload.matched_filament_id
-      : typeof filament?.id === 'number'
-        ? filament.id
-        : null;
+  const matchedFilamentId = isPositiveSafeInt(payload.matched_filament_id)
+    ? payload.matched_filament_id
+    : isPositiveSafeInt(filament?.id)
+      ? filament.id
+      : null;
 
   const filamentName =
     (typeof filament?.name === 'string' && filament.name.trim()) ||

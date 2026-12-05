@@ -212,6 +212,25 @@ describe('parseSpoolmanTagScanMessage', () => {
     expect(parseSpoolmanTagScanMessage('not json')).toBeNull();
     expect(parseSpoolmanTagScanMessage('{}')).toBeNull();
   });
+
+  it('requires positive safe integers for matchedSpoolId and matchedFilamentId', () => {
+    for (const badId of [0, -1, 1.5, 1e20]) {
+      const raw = JSON.stringify({
+        payload: {
+          uid: '04A2B3C4',
+          reader_id: 'desk',
+          matched_spool_id: badId,
+          spool: { id: badId },
+          matched_filament_id: badId,
+          filament: { id: badId },
+        },
+      });
+      const parsed = parseSpoolmanTagScanMessage(raw);
+      expect(parsed).not.toBeNull();
+      expect(parsed!.matchedSpoolId).toBeNull();
+      expect(parsed!.matchedFilamentId).toBeNull();
+    }
+  });
 });
 
 describe('GET /api/spools/tag-readers', () => {
@@ -229,18 +248,101 @@ describe('GET /api/spools/tag-readers', () => {
       readers: [{ reader_id: 'esphome-desk', name: 'Desk Reader', last_seen: '2026-12-04T00:00:01Z' }],
     });
   });
+
+  it('distinguishes unreachable Spoolman (503) from pre-0.27 Spoolman (200 supported:false)', async () => {
+    relayMocks.findFirstSpoolman.mockResolvedValue({ url: 'http://spoolman.test' });
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('unavailable', { status: 503 })));
+    const unreachableRes = await tagReadersGet();
+    expect(unreachableRes.status).toBe(503);
+    expect(await unreachableRes.json()).toEqual({ error: 'Spoolman could not be reached' });
+
+    stubSpoolmanVersion('0.26.1');
+    const oldRes = await tagReadersGet();
+    expect(oldRes.status).toBe(200);
+    expect(await oldRes.json()).toEqual({ supported: false, readers: [] });
+  });
 });
 
 describe('GET /api/spools/tag-relay', () => {
-  it('rejects dot-segment readerIds with 400 and pre-0.27 Spoolman with 501', async () => {
+  it('rejects dot-segment readerIds with 400, unreachable Spoolman with 503, and pre-0.27 Spoolman with 501', async () => {
     const dotRes = await tagRelayGet(new NextRequest('http://localhost/api/spools/tag-relay?readerId=..'));
     expect(dotRes.status).toBe(400);
 
     relayMocks.findFirstSpoolman.mockResolvedValue({ url: 'http://spoolman.test' });
+    vi.stubGlobal('fetch', vi.fn(async () => Promise.reject(new Error('ECONNREFUSED'))));
+    const downRes = await tagRelayGet(new NextRequest('http://localhost/api/spools/tag-relay'));
+    expect(downRes.status).toBe(503);
+    expect(await downRes.json()).toEqual({ error: 'Spoolman could not be reached' });
+    expect(relayMocks.instances).toHaveLength(0);
+
     stubSpoolmanVersion('0.26.1');
     const oldRes = await tagRelayGet(new NextRequest('http://localhost/api/spools/tag-relay'));
     expect(oldRes.status).toBe(501);
     expect(relayMocks.instances).toHaveLength(0);
+  });
+
+  it('skips /info probe when an active hub is already connected for the Spoolman URL', async () => {
+    relayMocks.findFirstSpoolman.mockResolvedValue({ url: 'http://spoolman.test' });
+    let infoCalls = 0;
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url.endsWith('/info')) {
+        infoCalls += 1;
+        if (infoCalls === 1) return Response.json({ version: '0.27.1' });
+        return new Response('unavailable', { status: 503 });
+      }
+      return new Response('Not Found', { status: 404 });
+    }));
+
+    const ac1 = new AbortController();
+    const res1 = await tagRelayGet(new NextRequest('http://localhost/api/spools/tag-relay', { signal: ac1.signal }));
+    expect(res1.status).toBe(200);
+    expect(infoCalls).toBe(1);
+    relayMocks.instances[0].open();
+
+    // Even though /info would now 503, the already-connected hub lets the 2nd SSE client attach without probing /info.
+    const ac2 = new AbortController();
+    const res2 = await tagRelayGet(new NextRequest('http://localhost/api/spools/tag-relay', { signal: ac2.signal }));
+    expect(res2.status).toBe(200);
+    expect(infoCalls).toBe(1);
+
+    ac1.abort();
+    ac2.abort();
+    await res1.body?.cancel();
+    await res2.body?.cancel();
+  });
+
+  it('does not leak ping setInterval or hub on re-entrant teardown during ws open', async () => {
+    vi.useFakeTimers();
+    relayMocks.findFirstSpoolman.mockResolvedValue({ url: 'http://spoolman.test' });
+    stubSpoolmanVersion('0.27.1');
+
+    const res = await tagRelayGet(new NextRequest('http://localhost/api/spools/tag-relay'));
+    expect(res.status).toBe(200);
+    const ws = relayMocks.instances[0];
+
+    // Simulate the last subscriber's SSE stream throwing during notifyStatus(true) inside ws.on('open'),
+    // triggering re-entrant cleanup() -> unsubscribe() -> hub.teardown().
+    const encodeSpy = vi.spyOn(TextEncoder.prototype, 'encode').mockImplementationOnce(() => {
+      throw new TypeError('Controller is already closed');
+    });
+
+    try {
+      ws.open();
+    } finally {
+      encodeSpy.mockRestore();
+    }
+
+    expect(ws.terminated).toBe(true);
+    const store = (globalThis as { __spoolmansync?: Map<string, unknown> }).__spoolmansync;
+    const hubs = store?.get('tag-relay-hubs') as Map<string, unknown> | undefined;
+    expect(hubs?.size ?? 0).toBe(0);
+    expect(vi.getTimerCount()).toBe(0);
+
+    // Advancing well past PING_INTERVAL_MS must not send any pings or reopen a socket.
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(ws.sent).toEqual([]);
+    expect(relayMocks.instances).toHaveLength(1);
+    await res.body?.cancel();
   });
 
   it('safely terminates a CONNECTING upstream WebSocket on client abort without crashing Node', async () => {

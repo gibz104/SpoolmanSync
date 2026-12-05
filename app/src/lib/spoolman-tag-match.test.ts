@@ -200,6 +200,69 @@ describe('addSpoolTag', () => {
       expect(calls.filter(c => c.method === 'PATCH')).toHaveLength(0);
     }
   });
+
+  it('writes nothing when the spool is missing or archived (not in active spools)', async () => {
+    const calls = installFetch([spoolWithTag(8, undefined)]);
+    const client = new SpoolmanClient('http://spoolman');
+
+    expect(await client.addSpoolTag(7, 'A1B2C3D4')).toBe(false);
+    expect(calls.filter(c => c.method === 'PATCH')).toHaveLength(0);
+  });
+
+  it('reuses the fetched spool object on Spoolman 0.21 without an extra GET /spool/{id}', async () => {
+    const spool7 = {
+      ...spoolWithTag(7, undefined),
+      extra: { custom: JSON.stringify('keep') },
+    } as unknown as Spool;
+    const calls: { url: string; method: string; body: Record<string, unknown> | null }[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (url: string, opts: RequestInit = {}) => {
+      const method = (opts.method || 'GET').toUpperCase();
+      calls.push({ url, method, body: opts.body ? JSON.parse(opts.body as string) : null });
+      if (url.endsWith('/info')) return Response.json({ version: '0.21.0' });
+      if (method === 'GET' && url.endsWith('/spool')) return Response.json([spool7]);
+      if (method === 'PATCH' && url.endsWith('/spool/7')) return Response.json(spool7);
+      return new Response('unexpected', { status: 500 });
+    }));
+
+    const client = new SpoolmanClient('http://spoolman');
+    expect(await client.addSpoolTag(7, 'A1B2C3D4')).toBe(true);
+    expect(calls.some(c => c.method === 'GET' && /\/spool\/7$/.test(c.url))).toBe(false);
+    const patch = calls.find(c => c.method === 'PATCH');
+    expect(patch?.body?.extra).toEqual({
+      custom: JSON.stringify('keep'),
+      tag: JSON.stringify('A1B2C3D4'),
+    });
+  });
+});
+
+describe('setFilamentBambuProfile and markSpoolDried validation', () => {
+  it('validates IDs before calling ensure*FieldExist()', async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    const client = new SpoolmanClient('http://spoolman');
+
+    await expect(client.setFilamentBambuProfile(0, 'GFA00')).rejects.toThrow('Invalid filament ID');
+    await expect(client.setFilamentBambuProfile(-3, '')).rejects.toThrow('Invalid filament ID');
+    await expect(client.markSpoolDried(0)).rejects.toThrow('Invalid spool ID');
+    await expect(client.markSpoolDried(1.5)).rejects.toThrow('Invalid spool ID');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('does not create bambu_profile_id when clearing an empty profile if the field is absent', async () => {
+    const calls: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (url: string, opts: RequestInit = {}) => {
+      const method = (opts.method || 'GET').toUpperCase();
+      calls.push(`${method} ${url.replace('http://spoolman/api/v1', '')}`);
+      if (url.endsWith('/field/filament')) return Response.json([]);
+      if (url.endsWith('/filament/10')) return Response.json({ id: 10, name: 'PLA', material: 'PLA', extra: {} });
+      return new Response('unexpected', { status: 500 });
+    }));
+
+    const client = new SpoolmanClient('http://spoolman');
+    const filament = await client.setFilamentBambuProfile(10, '   ');
+    expect(filament.id).toBe(10);
+    expect(calls).toEqual(['GET /field/filament', 'GET /filament/10']);
+  });
 });
 
 describe('countTaggedSpools (diagnostic)', () => {

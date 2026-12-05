@@ -133,6 +133,22 @@ describe('readNfcTag', () => {
     expect(decoded[0]).toBe(0xe1);
   });
 
+  it('ignores oversized OpenPrintTag MIME records instead of hanging readNfcTag', async () => {
+    withReader();
+    const read = readNfcTag(new AbortController().signal);
+    const oversized = new Uint8Array(70_000);
+    FakeReader.last.tap('e0:04:01:02:03:04:05:06', [
+      { recordType: 'mime', mediaType: 'application/vnd.openprinttag', data: new DataView(oversized.buffer) },
+      record('url', 'https://sync.example.com/scan/spool/9'),
+    ]);
+    const tag = await read;
+    expect(tag).toEqual({
+      uid: 'E004010203040506',
+      texts: ['https://sync.example.com/scan/spool/9'],
+    });
+    expect(tag.openPrintTagPayloadB64).toBeUndefined();
+  });
+
   it('keeps reading past a tag it could not read, and says so', async () => {
     withReader();
     const unreadable = vi.fn();

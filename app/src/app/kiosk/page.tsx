@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect, useRef, useCallback } from 'react';
+import { useState, useEffect, useRef, useCallback, useSyncExternalStore } from 'react';
 import { useRouter } from 'next/navigation';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
@@ -17,11 +17,13 @@ import type { RelayTagScan } from '@/lib/spoolman-tag-relay';
 import { useSpoolmanTagRelay } from '@/lib/use-spoolman-tag-relay';
 
 const RELAY_DEDUPE_WINDOW_MS = 1500;
+const noopSubscribe = () => () => {};
 
 export default function KioskPage() {
   const router = useRouter();
-  const [enabled, setEnabled] = useState(false);
-  const [checking, setChecking] = useState(true);
+  const hydrated = useSyncExternalStore(noopSubscribe, () => true, () => false);
+  const [overrideEnabled, setOverrideEnabled] = useState<boolean | null>(null);
+  const enabled = overrideEnabled ?? (hydrated ? isKioskMode() : false);
   const [scanInput, setScanInput] = useState('');
   const [notFound, setNotFound] = useState<string | null>(null);
   const [filamentPick, setFilamentPick] = useState<{ id: number; name?: string; spools: Spool[] } | null>(null);
@@ -33,13 +35,12 @@ export default function KioskPage() {
   const lastRelayScanRef = useRef<{ uid: string; at: number } | null>(null);
   const filamentFetchAbortRef = useRef<AbortController | null>(null);
   const filamentFetchSeqRef = useRef(0);
+  const scanSeqRef = useRef(0);
 
-  useEffect(() => {
-    setEnabled(isKioskMode());
-    setChecking(false);
+  useEffect(() => () => {
+    filamentFetchAbortRef.current?.abort();
+    scanSeqRef.current += 1;
   }, []);
-
-  useEffect(() => () => filamentFetchAbortRef.current?.abort(), []);
 
   const cancelFilamentLoad = useCallback(() => {
     filamentFetchAbortRef.current?.abort();
@@ -88,6 +89,7 @@ export default function KioskPage() {
       lastRelayScanRef.current = { uid, at: now };
     }
 
+    scanSeqRef.current += 1;
     cancelFilamentLoad();
     setNotFound(null);
     setFilamentPick(null);
@@ -95,6 +97,7 @@ export default function KioskPage() {
     setCreateTagError(null);
 
     if (scan.matchedSpoolId) {
+      creatingFromTagRef.current = true;
       router.push(`/scan/spool/${scan.matchedSpoolId}`);
       return;
     }
@@ -141,12 +144,14 @@ export default function KioskPage() {
 
   const handleEnable = () => {
     enableKioskMode();
-    setEnabled(true);
+    setOverrideEnabled(true);
   };
 
   const handleExit = () => {
+    scanSeqRef.current += 1;
     cancelFilamentLoad();
     disableKioskMode();
+    setOverrideEnabled(false);
     router.push('/');
   };
 
@@ -155,16 +160,21 @@ export default function KioskPage() {
     creatingFromTagRef.current = true;
     setCreatingFromTag(true);
     setCreateTagError(null);
+    let navigated = false;
     try {
       const result = await scanOpenPrintTag(pendingOpenPrintTag.uid, pendingOpenPrintTag.payloadB64, true);
       if (result.scan?.matched_spool_id) {
+        navigated = true;
+        scanSeqRef.current += 1;
         router.push(`/scan/spool/${result.scan.matched_spool_id}`);
         return;
       }
       setCreateTagError(result.error || 'Could not create spool from OpenPrintTag');
     } finally {
-      creatingFromTagRef.current = false;
-      setCreatingFromTag(false);
+      if (!navigated) {
+        creatingFromTagRef.current = false;
+        setCreatingFromTag(false);
+      }
     }
   };
 
@@ -173,6 +183,7 @@ export default function KioskPage() {
   const handleScanSubmit = useCallback(
     async (e: React.FormEvent) => {
       e.preventDefault();
+      if (creatingFromTagRef.current) return;
       const code = scanInput.trim();
       setScanInput('');
       setNotFound(null);
@@ -180,21 +191,25 @@ export default function KioskPage() {
       setPendingOpenPrintTag(null);
       setCreateTagError(null);
       cancelFilamentLoad();
+      const scanSeq = ++scanSeqRef.current;
       if (!code) {
         if (!relay.selection) inputRef.current?.focus();
         return;
       }
       try {
         const target = await lookUpScanCode(code);
+        if (scanSeq !== scanSeqRef.current) return;
         if (!target) {
           setNotFound(`No spool found for ${code}`);
           if (!relay.selection) inputRef.current?.focus();
         } else if (target.kind === 'filament') {
           await loadSpoolsForFilament(target.id, target.name);
         } else {
+          creatingFromTagRef.current = true;
           router.push(scanTargetPath(target));
         }
       } catch {
+        if (scanSeq !== scanSeqRef.current) return;
         setNotFound('Could not look that up');
         if (!relay.selection) inputRef.current?.focus();
       }
@@ -202,7 +217,7 @@ export default function KioskPage() {
     [scanInput, router, loadSpoolsForFilament, cancelFilamentLoad, relay.selection]
   );
 
-  if (checking) return null;
+  if (!hydrated) return null;
 
   const selectionInList = !relay.selection
     || relay.selection === 'any'

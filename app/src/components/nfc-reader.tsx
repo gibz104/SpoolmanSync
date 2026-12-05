@@ -1,6 +1,6 @@
 'use client';
 
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { toast } from 'sonner';
 import { Nfc, Loader2, Link2, PlusCircle, Tag } from 'lucide-react';
@@ -26,6 +26,7 @@ export function NFCReader({ spools, spoolsLoading = false }: { spools: Spool[]; 
   const [linking, setLinking] = useState(false);
   const [creating, setCreating] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
+  const busyRef = useRef(false);
 
   const handleStart = () => {
     setCreateError(null);
@@ -38,26 +39,40 @@ export function NFCReader({ spools, spoolsLoading = false }: { spools: Spool[]; 
   };
 
   const handleLink = async (spool: Spool, uid: string) => {
+    if (busyRef.current) return;
+    busyRef.current = true;
     setLinking(true);
     setCreateError(null);
-    const result = await linkTag(spool.id, uid);
-    if (result.linked) {
-      toast.success(`Tag linked to spool #${spool.id}`);
-      router.push(`/scan/spool/${spool.id}`);
-      return;
+    let navigated = false;
+    try {
+      const result = await linkTag(spool.id, uid);
+      if (result.linked) {
+        navigated = true;
+        toast.success(`Tag linked to spool #${spool.id}`);
+        router.push(`/scan/spool/${spool.id}`);
+        return;
+      }
+      tap.fail(result.supported
+        ? result.error || 'Could not link the tag in Spoolman.'
+        : 'Linking tags to spools needs Spoolman 0.27 or later.');
+    } finally {
+      if (!navigated) {
+        busyRef.current = false;
+        setLinking(false);
+      }
     }
-    setLinking(false);
-    tap.fail(result.supported
-      ? result.error || 'Could not link the tag in Spoolman.'
-      : 'Linking tags to spools needs Spoolman 0.27 or later.');
   };
 
   const handleCreateOpenPrintTag = async (uid: string, payloadB64: string) => {
+    if (busyRef.current) return;
+    busyRef.current = true;
     setCreating(true);
     setCreateError(null);
+    let navigated = false;
     try {
       const result = await scanOpenPrintTag(uid, payloadB64, true);
       if (result.scan?.matched_spool_id) {
+        navigated = true;
         toast.success(
           result.scan.created === false
             ? `Matched spool #${result.scan.matched_spool_id}`
@@ -68,7 +83,10 @@ export function NFCReader({ spools, spoolsLoading = false }: { spools: Spool[]; 
       }
       setCreateError(result.error || 'Spoolman could not create a spool from this OpenPrintTag.');
     } finally {
-      setCreating(false);
+      if (!navigated) {
+        busyRef.current = false;
+        setCreating(false);
+      }
     }
   };
 
