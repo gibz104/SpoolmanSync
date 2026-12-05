@@ -30,9 +30,12 @@ export async function resolveScanCode(code: string, deps: ResolveDeps): Promise<
   if (link) return link;
 
   const spools = await deps.spools();
-  if (/^\d+$/.test(text)) {
-    const byId = spools.find(s => s.id === Number(text));
-    if (byId) return { kind: 'spool', id: byId.id };
+  if (/^[1-9]\d*$/.test(text)) {
+    const id = Number(text);
+    if (Number.isSafeInteger(id)) {
+      const byId = spools.find(s => s.id === id);
+      if (byId) return { kind: 'spool', id: byId.id };
+    }
   }
 
   const byBarcode = spools.find(s => barcodeMatches(s.extra?.barcode, text));

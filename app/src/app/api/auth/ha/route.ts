@@ -64,7 +64,8 @@ export async function GET(request: NextRequest) {
   // so a silent-drop firewall surfaces as UND_ERR_CONNECT_TIMEOUT (a blockable
   // network error) rather than being masked by our outer TimeoutError.
   try {
-    await fetch(`${haUrl}/api/`, { redirect: 'manual', signal: AbortSignal.timeout(12000) });
+    const probeRes = await fetch(`${haUrl}/api/`, { redirect: 'manual', signal: AbortSignal.timeout(12000) });
+    await probeRes.body?.cancel().catch(() => {});
   } catch (err) {
     if (isNetworkError(err) && !isTimeoutError(err)) {
       console.error('[OAuth] Pre-flight to %s failed (network):', haUrl, err);

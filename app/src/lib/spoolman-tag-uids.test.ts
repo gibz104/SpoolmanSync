@@ -1,5 +1,23 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
+import { NextRequest } from 'next/server';
 import { SpoolmanClient, TagHeldError } from './api/spoolman';
+
+const dbMocks = vi.hoisted(() => ({
+  findFirstSpoolman: vi.fn(),
+  createActivityLog: vi.fn(),
+}));
+
+vi.mock('@/lib/db', () => ({
+  default: {
+    spoolmanConnection: { findFirst: dbMocks.findFirstSpoolman },
+  },
+}));
+
+vi.mock('@/lib/activity-log', () => ({
+  createActivityLog: dbMocks.createActivityLog,
+}));
+
+import { POST as linkTagPost } from '@/app/api/spools/tag/route';
 
 /**
  * Spoolman 0.27's native tags (#89): a tag's hardware UID identifies one spool
@@ -73,13 +91,76 @@ const fake = (version: string, tags: [string, { spool?: number; filament?: numbe
 
 const client = () => new SpoolmanClient('http://spoolman.test');
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.clearAllMocks();
+});
 
-describe('supportsTagUids', () => {
-  it('is true from Spoolman 0.27', async () => {
-    for (const [version, expected] of [['0.26.1', false], ['0.27.0', true], ['0.27.1', true], ['0.28.0-dev', true], ['1.0.0', true]] as const) {
+describe('supportsTagUids and supportsOpenPrintTag', () => {
+  it('supportsTagUids is true from Spoolman 0.27 (including v-prefixed and short versions)', async () => {
+    for (const [version, expected] of [
+      ['0.26.1', false],
+      ['v0.26.9', false],
+      ['0.27', true],
+      ['0.27.0', true],
+      ['v0.27.1', true],
+      ['0.28.0-dev', true],
+      ['1.0.0', true],
+    ] as const) {
       install(fake(version));
       expect(await client().supportsTagUids()).toBe(expected);
+    }
+  });
+
+  it('supportsOpenPrintTag requires Spoolman 0.27.1 or later', async () => {
+    for (const [version, expected] of [
+      ['0.26.1', false],
+      ['0.27', false],
+      ['0.27.0', false],
+      ['v0.27.0', false],
+      ['0.27.1', true],
+      ['v0.27.1', true],
+      ['0.27.2', true],
+      ['0.28.0-dev', true],
+      ['1.0.0', true],
+    ] as const) {
+      install(fake(version));
+      expect(await client().supportsOpenPrintTag()).toBe(expected);
+    }
+  });
+
+  it('retries /info after a transient failure instead of caching null forever', async () => {
+    let calls = 0;
+    vi.stubGlobal('fetch', vi.fn(async () => {
+      calls += 1;
+      if (calls === 1) return new Response('unavailable', { status: 503 });
+      return Response.json({ version: 'v0.27.1' });
+    }));
+
+    const c = client();
+    expect(await c.supportsOpenPrintTag()).toBe(false);
+    expect(await c.supportsOpenPrintTag()).toBe(true);
+    // Cached once parsed successfully.
+    expect(await c.supportsTagUids()).toBe(true);
+    expect(calls).toBe(2);
+  });
+});
+
+describe('POST /api/spools/tag validation', () => {
+  it('returns 400 for malformed JSON or non-positive/fractional/unsafe spoolId', async () => {
+    const badJson = await linkTagPost(new NextRequest('http://localhost/api/spools/tag', {
+      method: 'POST',
+      body: 'not json',
+    }));
+    expect(badJson.status).toBe(400);
+
+    for (const badId of [0, -1, 1.5, 1e20, '1', null]) {
+      const res = await linkTagPost(new NextRequest('http://localhost/api/spools/tag', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ spoolId: badId, uid: '04A2B3C4' }),
+      }));
+      expect(res.status).toBe(400);
     }
   });
 });

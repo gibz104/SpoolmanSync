@@ -11,6 +11,9 @@ import { trimTrailingSlashes } from '@/lib/url-safety';
 /** Matches Spoolman's READER_ID_PATTERN (`[A-Za-z0-9._:-]`). */
 export const TAG_READER_ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
 
+/** Reader ID used internally when SpoolmanSync submits web OpenPrintTag scans. */
+export const INTERNAL_WEB_READER_ID = 'spoolmansync-web';
+
 export interface RelayTagScan {
   uid: string;
   readerId: string;
@@ -26,7 +29,7 @@ export interface RelayTagScan {
 
 /** Validate a Spoolman tag reader ID before embedding it in a URL path. */
 export function isValidTagReaderId(readerId: string): boolean {
-  return TAG_READER_ID_PATTERN.test(readerId);
+  return readerId !== '.' && readerId !== '..' && TAG_READER_ID_PATTERN.test(readerId);
 }
 
 /**

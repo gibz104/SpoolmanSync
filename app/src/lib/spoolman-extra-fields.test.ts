@@ -1,7 +1,74 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { NextRequest } from 'next/server';
 import { SpoolmanClient } from './api/spoolman';
+import { spoolEvents, SPOOL_UPDATED, type SpoolUpdateEvent } from './events';
 
-afterEach(() => vi.unstubAllGlobals());
+const routeMocks = vi.hoisted(() => ({
+  findFirstSpoolman: vi.fn(),
+  settingsFindUnique: vi.fn(),
+  settingsUpsert: vi.fn(),
+  createActivityLog: vi.fn(),
+  checkAndUpdateAlerts: vi.fn(async () => []),
+  fromConnection: vi.fn(async () => null),
+  applyLocationSync: vi.fn(async () => {}),
+  isLocationSyncEnabled: vi.fn(async () => false),
+}));
+
+vi.mock('@/lib/db', () => ({
+  default: {
+    spoolmanConnection: { findFirst: routeMocks.findFirstSpoolman, deleteMany: vi.fn(), create: vi.fn() },
+    hAConnection: { findFirst: vi.fn(async () => null), deleteMany: vi.fn(), updateMany: vi.fn() },
+    settings: {
+      findUnique: routeMocks.settingsFindUnique,
+      upsert: routeMocks.settingsUpsert,
+      deleteMany: vi.fn(),
+    },
+    automation: { findMany: vi.fn(async () => []), upsert: vi.fn(), deleteMany: vi.fn() },
+  },
+}));
+
+vi.mock('@/lib/activity-log', () => ({
+  createActivityLog: routeMocks.createActivityLog,
+}));
+
+vi.mock('@/lib/alerts', () => ({
+  checkAndUpdateAlerts: routeMocks.checkAndUpdateAlerts,
+}));
+
+vi.mock('@/lib/api/homeassistant', () => ({
+  HomeAssistantClient: {
+    fromConnection: routeMocks.fromConnection,
+  },
+  isEmbeddedMode: () => false,
+  isAddonMode: () => false,
+  getEmbeddedHAUrl: () => 'http://ha.local:8123',
+  checkHAOnboardingStatus: vi.fn(),
+  completeHAOnboarding: vi.fn(),
+}));
+
+vi.mock('@/lib/spool-location', () => ({
+  applyLocationSync: routeMocks.applyLocationSync,
+  isLocationSyncEnabled: routeMocks.isLocationSyncEnabled,
+  virtualLocationLabel: (name: string) => name,
+  UNASSIGNED_LOCATION_KEY: 'unassigned_spool_location',
+  SPOOLMAN_LOCATION_MAX: 64,
+  LOCATION_GRANULARITY_KEY: 'location_granularity',
+  parseLocationGranularity: () => 'tray',
+  rememberGranularity: vi.fn(),
+}));
+
+import { POST as measurePost } from '@/app/api/spools/measure/route';
+import { POST as spoolsPost, DELETE as spoolsDelete } from '@/app/api/spools/route';
+import { POST as driedPost } from '@/app/api/spools/dried/route';
+import { POST as virtualPost, PATCH as virtualPatch, DELETE as virtualDelete } from '@/app/api/virtual-printers/route';
+import { POST as settingsPost, PATCH as settingsPatch, DELETE as settingsDelete } from '@/app/api/settings/route';
+import { GET as authHaGet } from '@/app/api/auth/ha/route';
+import { POST as automationsPost } from '@/app/api/automations/route';
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.clearAllMocks();
+});
 
 /**
  * A Spoolman with one spool (id 1) and one filament (id 10).
@@ -195,6 +262,47 @@ describe('filament extra field writes respect Spoolman 0.26 merge boundary', () 
       custom_filament_note: JSON.stringify('keep me'),
     });
   });
+
+  it('merges empty JSON string into full map when version is unknown so clearing works on both <0.26 and >=0.26', async () => {
+    // Simulate a Spoolman 0.26+ server (which merges filament extra by key) whose /info transiently failed.
+    const filamentExtra: Record<string, string> = {
+      bambu_profile_id: JSON.stringify('GFA00'),
+      custom_filament_note: JSON.stringify('keep me'),
+    };
+    const patches: Record<string, string | null>[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (url: string, opts: RequestInit = {}) => {
+      if (url.endsWith('/info')) return new Response('', { status: 503 });
+      if (url.endsWith('/field/filament')) {
+        return Response.json([{ key: 'bambu_profile_id', name: 'Bambu Profile ID', field_type: 'text' }]);
+      }
+      if (url.endsWith('/filament/10') && opts.method === 'PATCH') {
+        const extra = JSON.parse(opts.body as string).extra as Record<string, string | null>;
+        patches.push(extra);
+        // Merge semantics (0.26+): omitting a key leaves the old value intact!
+        for (const [k, v] of Object.entries(extra)) {
+          if (v === null) delete filamentExtra[k];
+          else filamentExtra[k] = v;
+        }
+        return Response.json({ id: 10, extra: filamentExtra });
+      }
+      if (url.endsWith('/filament/10')) {
+        return Response.json({ id: 10, extra: { ...filamentExtra } });
+      }
+      return new Response('', { status: 404 });
+    }));
+
+    const client = new SpoolmanClient('http://spoolman');
+    await client.setFilamentBambuProfile(10, '');
+
+    expect(patches).toEqual([
+      {
+        bambu_profile_id: JSON.stringify(''),
+        custom_filament_note: JSON.stringify('keep me'),
+      },
+    ]);
+    expect(filamentExtra.bambu_profile_id).toBe(JSON.stringify(''));
+    expect(filamentExtra.custom_filament_note).toBe(JSON.stringify('keep me'));
+  });
 });
 
 describe('measureSpool and checkConnectionDetailed', () => {
@@ -213,5 +321,224 @@ describe('measureSpool and checkConnectionDetailed', () => {
     const result = await new SpoolmanClient('https://spoolman.example.com').checkConnectionDetailed();
     expect(result.ok).toBe(false);
     expect(result.error).toContain('SPOOLMAN_ALLOWED_HOSTS');
+  });
+});
+
+describe('POST /api/spools/measure', () => {
+  const jsonReq = (body: string) =>
+    new NextRequest('http://localhost/api/spools/measure', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body,
+    });
+
+  it('emits SPOOL_UPDATED type "measured" and triggers checkAndUpdateAlerts()', async () => {
+    routeMocks.findFirstSpoolman.mockResolvedValue({ url: 'http://spoolman.test' });
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({
+      id: 4,
+      remaining_weight: 520,
+      filament: { id: 1, name: 'Galaxy Black', material: 'PLA' },
+      extra: {},
+    })));
+
+    const events: SpoolUpdateEvent[] = [];
+    const unsub = spoolEvents.on(SPOOL_UPDATED, (e) => events.push(e as SpoolUpdateEvent));
+    try {
+      const res = await measurePost(jsonReq(JSON.stringify({ spoolId: 4, weight: 720 })));
+      expect(res.status).toBe(200);
+      expect(events).toHaveLength(1);
+      expect(events[0]).toMatchObject({
+        type: 'measured',
+        spoolId: 4,
+        spoolName: 'Galaxy Black',
+        newWeight: 520,
+      });
+      expect(routeMocks.checkAndUpdateAlerts).toHaveBeenCalledTimes(1);
+    } finally {
+      unsub();
+    }
+  });
+
+  it('passes through 422 FastAPI detail arrays and uses a distinct 404 fallback message', async () => {
+    routeMocks.findFirstSpoolman.mockResolvedValue({ url: 'http://spoolman.test' });
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(
+      JSON.stringify({ detail: [{ msg: 'Input should be greater than or equal to 0' }] }),
+      { status: 422 }
+    )));
+
+    const res422 = await measurePost(jsonReq(JSON.stringify({ spoolId: 4, weight: 100 })));
+    expect(res422.status).toBe(422);
+    expect(await res422.json()).toEqual({ error: 'Input should be greater than or equal to 0' });
+
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ detail: 'Not Found' }), { status: 404 })));
+    const res404 = await measurePost(jsonReq(JSON.stringify({ spoolId: 4, weight: 100 })));
+    expect(res404.status).toBe(404);
+    expect(await res404.json()).toEqual({
+      error: 'Spool not found or this Spoolman version does not support scale measurements',
+    });
+  });
+
+  it('rejects malformed JSON and invalid spoolIds with 400', async () => {
+    expect((await measurePost(jsonReq('{bad'))).status).toBe(400);
+    expect((await measurePost(jsonReq('[]'))).status).toBe(400);
+    expect((await measurePost(jsonReq(JSON.stringify({ spoolId: 1e20, weight: 500 })))).status).toBe(400);
+    expect((await measurePost(jsonReq(JSON.stringify({ spoolId: 0, weight: 500 })))).status).toBe(400);
+  });
+});
+
+describe('POST/DELETE /api/spools and POST /api/spools/dried hardening', () => {
+  it('rejects malformed JSON and invalid spoolIds with 400', async () => {
+    const req = (url: string, method: string, body: string) =>
+      new NextRequest(url, { method, headers: { 'Content-Type': 'application/json' }, body });
+
+    expect((await spoolsPost(req('http://localhost/api/spools', 'POST', 'null'))).status).toBe(400);
+    expect((await spoolsPost(req('http://localhost/api/spools', 'POST', JSON.stringify({ spoolId: 0, trayId: 't1' })))).status).toBe(400);
+    expect((await spoolsPost(req('http://localhost/api/spools', 'POST', JSON.stringify({ spoolId: 1.5, trayId: 't1' })))).status).toBe(400);
+    expect((await spoolsDelete(req('http://localhost/api/spools', 'DELETE', JSON.stringify({ spoolId: -2 })))).status).toBe(400);
+    expect((await driedPost(req('http://localhost/api/spools/dried', 'POST', JSON.stringify({ spoolId: 1e20 })))).status).toBe(400);
+    expect((await driedPost(req('http://localhost/api/spools/dried', 'POST', '{bad'))).status).toBe(400);
+  });
+
+  it('stamps last_dried on a spool displaced from a virtual dryer, skips findTray for virtual slots, and isolates post-assign errors', async () => {
+    routeMocks.findFirstSpoolman.mockResolvedValue({ url: 'http://spoolman.test' });
+    const virtualPrintersJson = JSON.stringify([
+      { id: 'vp1', name: 'Sunlu S4', slots: [{ id: 's1', number: 1 }], isDryer: true },
+    ]);
+    routeMocks.settingsFindUnique.mockImplementation(async ({ where }: { where: { key: string } }) => {
+      if (where.key === 'virtual_printers') return { key: 'virtual_printers', value: virtualPrintersJson };
+      if (where.key === 'bambu_filament_writeback') return { key: 'bambu_filament_writeback', value: 'true' };
+      return null;
+    });
+    // Force post-assignment activity logging to fail on spool_change to prove it cannot return 500.
+    routeMocks.createActivityLog.mockImplementation(async ({ type }: { type: string }) => {
+      if (type === 'spool_change') throw new Error('DB busy');
+    });
+
+    const spoolPatches: Array<{ id: number; extra: Record<string, string | null> }> = [];
+    const spool1 = {
+      id: 1,
+      extra: { active_tray: JSON.stringify('virtual_Sunlu S4_tray_1') },
+      filament: { id: 1, name: 'Dried PETG', material: 'PETG' },
+    };
+    const spool2 = {
+      id: 2,
+      extra: {},
+      filament: { id: 2, name: 'Wet PA', material: 'PA' },
+    };
+
+    vi.stubGlobal('fetch', vi.fn(async (url: string, opts: RequestInit = {}) => {
+      if (url.endsWith('/info')) return Response.json({ version: '0.27.1' });
+      if (url.endsWith('/field/spool')) return Response.json([{ key: 'last_dried', name: 'Last Dried', field_type: 'datetime' }]);
+      if (url.endsWith('/spool')) return Response.json([spool1, spool2]);
+      if (url.endsWith('/spool/1') && opts.method === 'PATCH') {
+        const extra = JSON.parse(opts.body as string).extra as Record<string, string | null>;
+        spoolPatches.push({ id: 1, extra });
+        return Response.json(spool1);
+      }
+      if (url.endsWith('/spool/2') && opts.method === 'PATCH') {
+        const extra = JSON.parse(opts.body as string).extra as Record<string, string | null>;
+        spoolPatches.push({ id: 2, extra });
+        return Response.json(spool2);
+      }
+      if (url.endsWith('/spool/1')) return Response.json(spool1);
+      if (url.endsWith('/spool/2')) return Response.json(spool2);
+      return new Response('', { status: 404 });
+    }));
+
+    const res = await spoolsPost(new NextRequest('http://localhost/api/spools', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ spoolId: 2, trayId: 'virtual_Sunlu S4_tray_1' }),
+    }));
+    expect(res.status).toBe(200);
+    const json = await res.json();
+    expect(json.markedDried).toBe(true);
+    // Spool #1 (displaced from virtual dryer) got last_dried stamped!
+    expect(spoolPatches.some((p) => p.id === 1 && typeof p.extra.last_dried === 'string')).toBe(true);
+    // Virtual tray assignment must NOT call HA discovery for write-back!
+    expect(routeMocks.fromConnection).not.toHaveBeenCalled();
+  });
+});
+
+describe('virtual-printers, settings, auth/ha, and automations hardening', () => {
+  it('validates POST name type and PATCH name/action/MAX_SLOTS/slotNumber BEFORE mutating Spoolman', async () => {
+    // POST rejects non-string name (e.g. {})
+    const postObjName = await virtualPost(new NextRequest('http://localhost/api/virtual-printers', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: {} }),
+    }));
+    expect(postObjName.status).toBe(400);
+
+    // PATCH setup: existing printer with 16 slots and Spoolman connected.
+    routeMocks.findFirstSpoolman.mockResolvedValue({ url: 'http://spoolman.test' });
+    const fullSlots = Array.from({ length: 16 }, (_, i) => ({ id: `s${i + 1}`, number: i + 1 }));
+    routeMocks.settingsFindUnique.mockImplementation(async ({ where }: { where: { key: string } }) => {
+      if (where.key === 'virtual_keys_migrated_v162') return { key: where.key, value: 'true' };
+      if (where.key === 'virtual_printers') {
+        return { key: where.key, value: JSON.stringify([{ id: 'vp1', name: 'Dry Box', slots: fullSlots }]) };
+      }
+      return null;
+    });
+
+    const spoolmanFetch = vi.fn(async () => Response.json([]));
+    vi.stubGlobal('fetch', spoolmanFetch);
+
+    // Combining rename with invalid slotNumber must return 400 without touching Spoolman!
+    const badSlot = await virtualPatch(new NextRequest('http://localhost/api/virtual-printers', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: 'vp1', name: 'Renamed Box', action: 'removeSlot', slotNumber: 'not-a-number' }),
+    }));
+    expect(badSlot.status).toBe(400);
+    expect(spoolmanFetch).not.toHaveBeenCalled();
+
+    // Combining rename with addSlot when already at MAX_SLOTS must return 400 without touching Spoolman!
+    const maxSlots = await virtualPatch(new NextRequest('http://localhost/api/virtual-printers', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: 'vp1', name: 'Renamed Box', action: 'addSlot' }),
+    }));
+    expect(maxSlots.status).toBe(400);
+    expect(spoolmanFetch).not.toHaveBeenCalled();
+
+    // Non-string name in PATCH returns 400 without touching Spoolman!
+    const badName = await virtualPatch(new NextRequest('http://localhost/api/virtual-printers', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: 'vp1', name: { bad: true } }),
+    }));
+    expect(badName.status).toBe(400);
+    expect(spoolmanFetch).not.toHaveBeenCalled();
+
+    // DELETE rejects malformed JSON.
+    const badDel = await virtualDelete(new NextRequest('http://localhost/api/virtual-printers', {
+      method: 'DELETE',
+      body: '{bad',
+    }));
+    expect(badDel.status).toBe(400);
+  });
+
+  it('rejects malformed or non-object JSON in settings and automations routes', async () => {
+    const req = (url: string, method: string, body: string) =>
+      new NextRequest(url, { method, headers: { 'Content-Type': 'application/json' }, body });
+
+    expect((await settingsPost(req('http://localhost/api/settings', 'POST', '[]'))).status).toBe(400);
+    expect((await settingsPatch(req('http://localhost/api/settings', 'PATCH', 'null'))).status).toBe(400);
+    expect((await settingsDelete(req('http://localhost/api/settings', 'DELETE', '{bad'))).status).toBe(400);
+    expect((await automationsPost(req('http://localhost/api/automations', 'POST', '[]'))).status).toBe(400);
+  });
+
+  it('cancels the pre-flight probe response body in GET /api/auth/ha', async () => {
+    const cancel = vi.fn(async () => {});
+    vi.stubGlobal('fetch', vi.fn(async () => ({
+      status: 401,
+      ok: false,
+      body: { cancel },
+    } as unknown as Response)));
+
+    const res = await authHaGet(new NextRequest('http://localhost/api/auth/ha?ha_url=http://ha.local:8123'));
+    expect(res.status).toBe(200);
+    expect(cancel).toHaveBeenCalledTimes(1);
   });
 });

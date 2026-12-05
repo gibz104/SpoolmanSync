@@ -247,7 +247,7 @@ export class SpoolmanClient {
   private locationResolver: LocationResolver | null = null;
   private locationMatcher: LocationMatcher | null = null;
   private unassignedLocation = '';
-  private versionPromise: Promise<{ major: number; minor: number } | null> | null = null;
+  private versionPromise: Promise<{ major: number; minor: number; patch: number } | null> | null = null;
 
   constructor(baseUrl: string) {
     this.baseUrl = baseUrl.replace(/\/$/, '');
@@ -336,8 +336,9 @@ export class SpoolmanClient {
    * version.
    */
   private async extraPatch(spool: Spool | number, changes: Record<string, string | null>): Promise<Record<string, string | null>> {
-    const merges = await this.isAtLeast(22).catch(() => false);
-    const supportsNullClear = await this.isAtLeast(26).catch(() => false);
+    const version = await this.getParsedVersion();
+    const merges = SpoolmanClient.versionAtLeast(version, 22);
+    const supportsNullClear = SpoolmanClient.versionAtLeast(version, 26);
     const normalized: Record<string, string | null> = {};
     for (const [key, value] of Object.entries(changes)) {
       normalized[key] = value === null && !supportsNullClear ? JSON.stringify('') : value;
@@ -619,20 +620,55 @@ export class SpoolmanClient {
     return this.isAtLeast(27);
   }
 
-  /** Whether Spoolman is at least version 0.<minor>; 1.0 and later count too. */
-  private async isAtLeast(minor: number): Promise<boolean> {
+  /**
+   * Whether Spoolman supports OpenPrintTag decoding and automatic spool
+   * creation via POST /api/v1/tag/scan, added in 0.27.1.
+   */
+  async supportsOpenPrintTag(): Promise<boolean> {
+    return this.isAtLeast(27, 1);
+  }
+
+  private static versionAtLeast(
+    parsed: { major: number; minor: number; patch: number } | null,
+    minor: number,
+    patch = 0
+  ): boolean {
+    if (!parsed) return false;
+    if (parsed.major > 0) return true;
+    if (parsed.major < 0) return false;
+    if (parsed.minor !== minor) return parsed.minor > minor;
+    return parsed.patch >= patch;
+  }
+
+  /**
+   * Fetch and parse Spoolman's `/info` version (`major.minor.patch`, stripping
+   * any leading `v`). Transient `/info` failures are not cached permanently so
+   * later calls on the same client instance can retry.
+   */
+  private getParsedVersion(): Promise<{ major: number; minor: number; patch: number } | null> {
     if (!this.versionPromise) {
       this.versionPromise = this.fetch<{ version?: string }>('/info')
         .then(({ version }) => {
-          const [major, min] = (version ?? '').split('.').map(Number);
-          if (!Number.isFinite(major) || !Number.isFinite(min)) return null;
-          return { major, minor: min };
+          const cleaned = (version ?? '').trim().replace(/^v/i, '');
+          const match = cleaned.match(/^(\d+)\.(\d+)(?:\.(\d+))?/);
+          if (!match) return null;
+          return {
+            major: Number(match[1]),
+            minor: Number(match[2]),
+            patch: match[3] !== undefined ? Number(match[3]) : 0,
+          };
         })
-        .catch(() => null);
+        .catch(() => {
+          this.versionPromise = null;
+          return null;
+        });
     }
-    const parsed = await this.versionPromise;
-    if (!parsed) return false;
-    return parsed.major > 0 || (parsed.major === 0 && parsed.minor >= minor);
+    return this.versionPromise;
+  }
+
+  /** Whether Spoolman is at least version 0.<minor>.<patch>; 1.0 and later count too. */
+  private async isAtLeast(minor: number, patch = 0): Promise<boolean> {
+    return SpoolmanClient.versionAtLeast(await this.getParsedVersion(), minor, patch);
   }
 
   /**
@@ -823,7 +859,8 @@ export class SpoolmanClient {
     await this.ensureBambuProfileFieldExist();
     const id = positiveId(filamentId, 'filament ID');
     const cleaned = profileId.trim();
-    const mergesFilamentExtra = await this.isAtLeast(26).catch(() => false);
+    const version = await this.getParsedVersion();
+    const mergesFilamentExtra = SpoolmanClient.versionAtLeast(version, 26);
     let extra: Record<string, string | null>;
     if (mergesFilamentExtra) {
       extra = { bambu_profile_id: cleaned ? JSON.stringify(cleaned) : null };
@@ -831,8 +868,12 @@ export class SpoolmanClient {
       const current = { ...(await this.getFilament(id)).extra };
       if (cleaned) {
         current.bambu_profile_id = JSON.stringify(cleaned);
-      } else {
+      } else if (version !== null) {
         delete current.bambu_profile_id;
+      } else {
+        // Version is unknown: merge "" into the full map so clearing works safely
+        // on both <0.26 (full-map replace) and >=0.26 (per-key merge).
+        current.bambu_profile_id = JSON.stringify('');
       }
       extra = current;
     }

@@ -17,6 +17,7 @@ import { HomeAssistantClient, type HASensorOption } from '@/lib/api/homeassistan
 import { SpoolmanClient } from '@/lib/api/spoolman';
 import { createActivityLog } from '@/lib/activity-log';
 import { isLocationSyncEnabled, applyLocationSync, virtualLocationLabel } from '@/lib/spool-location';
+import { isPositiveSafeInt, parseJsonObject } from '@/lib/url-safety';
 
 const MAX_SLOTS = 16;
 const MAX_NAME_LENGTH = 100;
@@ -85,15 +86,29 @@ export async function GET(request: NextRequest) {
 
 export async function POST(request: NextRequest) {
   try {
-    const body = await request.json();
-    const name = (body.name ?? '').toString().trim();
+    const parsed = await parseJsonObject(request);
+    if (!parsed.ok) {
+      return NextResponse.json({ error: parsed.error }, { status: 400 });
+    }
+    const body = parsed.data;
+    if (typeof body.name !== 'string') {
+      return NextResponse.json({ error: 'A name is required' }, { status: 400 });
+    }
+    const name = body.name.trim();
     if (!name) {
       return NextResponse.json({ error: 'A name is required' }, { status: 400 });
     }
     if (name.length > MAX_NAME_LENGTH) {
       return NextResponse.json({ error: `Name must be ${MAX_NAME_LENGTH} characters or fewer` }, { status: 400 });
     }
-    const slotCount = Math.min(Math.max(parseInt(body.slotCount, 10) || 1, 1), MAX_SLOTS);
+    const rawSlotCount = typeof body.slotCount === 'number'
+      ? body.slotCount
+      : typeof body.slotCount === 'string'
+        ? parseInt(body.slotCount, 10)
+        : 1;
+    const slotCount = Number.isFinite(rawSlotCount)
+      ? Math.min(Math.max(Math.trunc(rawSlotCount) || 1, 1), MAX_SLOTS)
+      : 1;
 
     return await withVirtualLock(async () => {
       const client = await getSpoolmanClient();
@@ -135,10 +150,52 @@ export async function POST(request: NextRequest) {
 
 export async function PATCH(request: NextRequest) {
   try {
-    const body = await request.json();
-    const id = (body.id ?? '').toString();
-    if (!id) {
+    const parsed = await parseJsonObject(request);
+    if (!parsed.ok) {
+      return NextResponse.json({ error: parsed.error }, { status: 400 });
+    }
+    const body = parsed.data;
+    if (typeof body.id !== 'string' || !body.id.trim()) {
       return NextResponse.json({ error: 'A printer id is required' }, { status: 400 });
+    }
+    const id = body.id;
+
+    // Validate all request inputs BEFORE mutating Spoolman or local state.
+    let newName: string | undefined;
+    if ('name' in body && body.name !== undefined) {
+      if (typeof body.name !== 'string') {
+        return NextResponse.json({ error: 'Name must be a string' }, { status: 400 });
+      }
+      const trimmed = body.name.trim();
+      if (!trimmed) {
+        return NextResponse.json({ error: 'Name cannot be empty' }, { status: 400 });
+      }
+      if (trimmed.length > MAX_NAME_LENGTH) {
+        return NextResponse.json({ error: `Name must be ${MAX_NAME_LENGTH} characters or fewer` }, { status: 400 });
+      }
+      newName = trimmed;
+    }
+
+    let action: '' | 'addSlot' | 'removeSlot' = '';
+    if ('action' in body && body.action !== undefined && body.action !== '') {
+      if (body.action !== 'addSlot' && body.action !== 'removeSlot') {
+        return NextResponse.json({ error: 'Invalid action' }, { status: 400 });
+      }
+      action = body.action;
+    }
+
+    let slotNumber: number | undefined;
+    if (action === 'removeSlot') {
+      const rawSlot = body.slotNumber;
+      const parsedSlot = typeof rawSlot === 'number'
+        ? rawSlot
+        : typeof rawSlot === 'string' && /^\d+$/.test(rawSlot.trim())
+          ? Number(rawSlot.trim())
+          : NaN;
+      if (!isPositiveSafeInt(parsedSlot)) {
+        return NextResponse.json({ error: 'A valid slotNumber is required' }, { status: 400 });
+      }
+      slotNumber = parsedSlot;
     }
 
     return await withVirtualLock(async () => {
@@ -151,57 +208,62 @@ export async function PATCH(request: NextRequest) {
         return NextResponse.json({ error: 'Virtual printer not found' }, { status: 404 });
       }
 
+      const isRenaming = newName !== undefined && newName !== printer.name;
+      if (newName !== undefined && newName.toLowerCase() !== printer.name.toLowerCase() && nameTaken(printers, newName, id)) {
+        return NextResponse.json({ error: `A virtual printer named "${newName}" already exists` }, { status: 409 });
+      }
+      if (action === 'addSlot' && printer.slots.length >= MAX_SLOTS) {
+        return NextResponse.json({ error: `Maximum of ${MAX_SLOTS} slots` }, { status: 400 });
+      }
+
+      const removingExistingSlot = action === 'removeSlot' && slotNumber !== undefined && printer.slots.some((s) => s.number === slotNumber);
+      if ((isRenaming || removingExistingSlot) && !client) {
+        return spoolmanRequired();
+      }
+
       // Rename — re-key the affected Spoolman assignments so nothing orphans.
-      if (typeof body.name === 'string') {
-        const newName = body.name.trim();
-        if (!newName) {
-          return NextResponse.json({ error: 'Name cannot be empty' }, { status: 400 });
-        }
-        if (newName.length > MAX_NAME_LENGTH) {
-          return NextResponse.json({ error: `Name must be ${MAX_NAME_LENGTH} characters or fewer` }, { status: 400 });
-        }
-        if (newName.toLowerCase() !== printer.name.toLowerCase() && nameTaken(printers, newName, id)) {
-          return NextResponse.json({ error: `A virtual printer named "${newName}" already exists` }, { status: 409 });
-        }
-        if (newName !== printer.name) {
-          // A rename changes the key; without Spoolman we cannot re-key, so do
-          // NOT diverge the model from the stored assignments.
-          if (!client) return spoolmanRequired();
-          const oldName = printer.name;
-          // When location sync is on, a rename also moves the location string
-          // (old name → new name) for spools whose location still matches.
-          const syncLocation = await isLocationSyncEnabled();
-          const locationRemap = syncLocation
-            ? { oldLocation: virtualLocationLabel(oldName), newLocation: virtualLocationLabel(newName) }
-            : {};
-          const remap = printer.slots.map((s) => ({
-            oldKey: virtualSlotKey(oldName, s.number),
-            newKey: virtualSlotKey(newName, s.number),
-            ...locationRemap,
-          }));
-          await rekeyVirtualAssignments(client, remap); // atomic: rolls back + throws on failure
-          printer.name = newName;
-        }
+      const oldName = printer.name;
+      let renameRollback: Array<{ oldKey: string; newKey: string; oldLocation?: string; newLocation?: string }> | null = null;
+      if (isRenaming && newName !== undefined) {
+        // When location sync is on, a rename also moves the location string
+        // (old name -> new name) for spools whose location still matches.
+        const syncLocation = await isLocationSyncEnabled();
+        const locationRemap = syncLocation
+          ? { oldLocation: virtualLocationLabel(oldName), newLocation: virtualLocationLabel(newName) }
+          : {};
+        const remap = printer.slots.map((s) => ({
+          oldKey: virtualSlotKey(oldName, s.number),
+          newKey: virtualSlotKey(newName, s.number),
+          ...locationRemap,
+        }));
+        await rekeyVirtualAssignments(client!, remap); // atomic: rolls back + throws on failure
+        renameRollback = printer.slots.map((s) => ({
+          oldKey: virtualSlotKey(newName, s.number),
+          newKey: virtualSlotKey(oldName, s.number),
+          ...(syncLocation
+            ? { oldLocation: virtualLocationLabel(newName), newLocation: virtualLocationLabel(oldName) }
+            : {}),
+        }));
+        printer.name = newName;
       }
 
       // Explicit slot actions (avoids fragile full-array reconciliation).
-      const action = (body.action ?? '').toString();
       if (action === 'addSlot') {
-        if (printer.slots.length >= MAX_SLOTS) {
-          return NextResponse.json({ error: `Maximum of ${MAX_SLOTS} slots` }, { status: 400 });
-        }
         printer.slots.push({ id: randomUUID(), number: nextSlotNumber(printer.slots) });
-      } else if (action === 'removeSlot') {
-        const slotNumber = parseInt(body.slotNumber, 10);
-        if (!Number.isInteger(slotNumber)) {
-          return NextResponse.json({ error: 'A valid slotNumber is required' }, { status: 400 });
-        }
-        if (printer.slots.some((s) => s.number === slotNumber)) {
+      } else if (removingExistingSlot && slotNumber !== undefined) {
+        try {
           // Clear the assignment first; only drop the slot if that succeeded.
-          if (!client) return spoolmanRequired();
-          await unassignKeys(client, [virtualSlotKey(printer.name, slotNumber)]);
-          printer.slots = printer.slots.filter((s) => s.number !== slotNumber);
+          await unassignKeys(client!, [virtualSlotKey(printer.name, slotNumber)]);
+        } catch (err) {
+          if (renameRollback) {
+            try {
+              await rekeyVirtualAssignments(client!, renameRollback);
+            } catch { /* best-effort rollback */ }
+            printer.name = oldName;
+          }
+          throw err;
         }
+        printer.slots = printer.slots.filter((s) => s.number !== slotNumber);
       }
 
       // Optional linked HA sensors and active-dryer flag
@@ -231,11 +293,15 @@ export async function PATCH(request: NextRequest) {
 
 export async function DELETE(request: NextRequest) {
   try {
-    const body = await request.json();
-    const id = (body.id ?? '').toString();
-    if (!id) {
+    const parsed = await parseJsonObject(request);
+    if (!parsed.ok) {
+      return NextResponse.json({ error: parsed.error }, { status: 400 });
+    }
+    const body = parsed.data;
+    if (typeof body.id !== 'string' || !body.id.trim()) {
       return NextResponse.json({ error: 'A printer id is required' }, { status: 400 });
     }
+    const id = body.id;
 
     return await withVirtualLock(async () => {
       const client = await getSpoolmanClient();

@@ -3,6 +3,7 @@ import prisma from '@/lib/db';
 import { SpoolmanClient, TagHeldError } from '@/lib/api/spoolman';
 import { createActivityLog } from '@/lib/activity-log';
 import { normalizeTagUid } from '@/lib/scan-codes';
+import { isPositiveSafeInt, parseJsonObject } from '@/lib/url-safety';
 
 /**
  * Link an NFC tag to a spool in Spoolman (0.27+, #89), so the tag's UID
@@ -12,9 +13,13 @@ import { normalizeTagUid } from '@/lib/scan-codes';
  */
 export async function POST(request: NextRequest) {
   try {
-    const { spoolId, uid, move } = await request.json();
-    if (typeof spoolId !== 'number' || !Number.isFinite(spoolId)) {
-      return NextResponse.json({ error: 'spoolId is required and must be a number' }, { status: 400 });
+    const parsed = await parseJsonObject(request);
+    if (!parsed.ok) {
+      return NextResponse.json({ error: parsed.error }, { status: 400 });
+    }
+    const { spoolId, uid, move } = parsed.data;
+    if (!isPositiveSafeInt(spoolId)) {
+      return NextResponse.json({ error: 'spoolId is required and must be a positive integer' }, { status: 400 });
     }
     const tagUid = typeof uid === 'string' ? normalizeTagUid(uid) : '';
     if (!tagUid) {

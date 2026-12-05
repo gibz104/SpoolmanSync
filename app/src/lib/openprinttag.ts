@@ -36,6 +36,9 @@ export function wrapOpenPrintTagMimePayload(payload: Uint8Array): string {
   const header = shortRecord ? 0xd2 : 0xc2;
   const ndefHeaderLen = 2 + (shortRecord ? 1 : 4) + MIME_BYTES.length;
   const ndefLen = ndefHeaderLen + payload.length;
+  if (ndefLen > 0xfffe) {
+    throw new RangeError('OpenPrintTag payload exceeds maximum TLV length');
+  }
 
   const tlvHeaderLen = ndefLen < 0xff ? 2 : 4;
   // 4-byte capability container + TLV header + NDEF record + 1-byte terminator (0xFE)

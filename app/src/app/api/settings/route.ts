@@ -12,7 +12,7 @@ import {
 import { createActivityLog } from '@/lib/activity-log';
 import { reconnectUsageTracker } from '@/lib/usage/tracker';
 import { isWebhookAuthEnabled } from '@/lib/webhook-secret';
-import { parseServiceUrl, trimTrailingSlashes } from '@/lib/url-safety';
+import { parseJsonObject, parseServiceUrl, trimTrailingSlashes } from '@/lib/url-safety';
 import { PRINTER_ORDER_KEY, isPrinterOrder, mergePrinterOrder, parsePrinterOrder } from '@/lib/printer-order';
 import {
   UNASSIGNED_LOCATION_KEY,
@@ -106,7 +106,7 @@ export async function GET() {
       haUrl = getEmbeddedHAUrl();
 
       // First check if we have a stored connection (from previous onboarding)
-      let storedConnection = await prisma.hAConnection.findFirst();
+      const storedConnection = await prisma.hAConnection.findFirst();
 
       if (storedConnection) {
         // We have stored credentials, try to use them
@@ -317,7 +317,11 @@ export async function GET() {
 
 export async function POST(request: NextRequest) {
   try {
-    const body = await request.json();
+    const parsed = await parseJsonObject(request);
+    if (!parsed.ok) {
+      return NextResponse.json({ error: parsed.error }, { status: 400 });
+    }
+    const body = parsed.data;
     const { type, url, config } = body;
 
     if (type === 'filter_config') {
@@ -339,7 +343,7 @@ export async function POST(request: NextRequest) {
     if (type === 'reconnect_ha') {
       // Re-authenticate with HA using provided credentials (embedded mode only)
       const { username, password } = body;
-      if (!username || !password) {
+      if (typeof username !== 'string' || !username || typeof password !== 'string' || !password) {
         return NextResponse.json({ error: 'Username and password are required' }, { status: 400 });
       }
 
@@ -616,8 +620,11 @@ export async function POST(request: NextRequest) {
 
 export async function PATCH(request: NextRequest) {
   try {
-    const body = await request.json();
-    const { action } = body;
+    const parsed = await parseJsonObject(request);
+    if (!parsed.ok) {
+      return NextResponse.json({ error: parsed.error }, { status: 400 });
+    }
+    const { action } = parsed.data;
 
     if (action === 'regenerate-ha-password') {
       // Password regeneration is not supported - HA's user management API
@@ -641,8 +648,11 @@ export async function PATCH(request: NextRequest) {
 
 export async function DELETE(request: NextRequest) {
   try {
-    const body = await request.json();
-    const { type } = body;
+    const parsed = await parseJsonObject(request);
+    if (!parsed.ok) {
+      return NextResponse.json({ error: parsed.error }, { status: 400 });
+    }
+    const { type } = parsed.data;
 
     if (type === 'homeassistant') {
       await prisma.hAConnection.deleteMany();

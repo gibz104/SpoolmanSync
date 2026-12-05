@@ -12,6 +12,7 @@ import { createActivityLog } from '@/lib/activity-log';
 import { getHiddenPrinters } from '@/app/api/printers/setup/route';
 import { filterHiddenPrinters } from '@/lib/hidden-printers';
 import { getOrCreateWebhookSecret, enableWebhookAuth } from '@/lib/webhook-secret';
+import { parseJsonObject } from '@/lib/url-safety';
 import * as fs from 'fs/promises';
 
 
@@ -66,8 +67,13 @@ export async function GET() {
 
 export async function POST(request: NextRequest) {
   try {
-    const body = await request.json();
-    const { action, webhookUrl } = body;
+    const parsed = await parseJsonObject(request);
+    if (!parsed.ok) {
+      return NextResponse.json({ error: parsed.error }, { status: 400 });
+    }
+    const body = parsed.data;
+    const action = body.action;
+    const webhookUrl = typeof body.webhookUrl === 'string' ? body.webhookUrl : '';
 
     const haClient = await HomeAssistantClient.fromConnection();
     if (!haClient) {
@@ -119,7 +125,23 @@ export async function POST(request: NextRequest) {
     if (action === 'register') {
       // Register automations in our database (after user applies to HA)
       // Uses same per-printer format as auto-configure for consistent stale detection
-      const { printerRegistrations } = body;
+      const rawRegistrations = body.printerRegistrations;
+      if (
+        !Array.isArray(rawRegistrations) ||
+        !rawRegistrations.every(
+          (r): r is { prefix: string; name: string; trayIds: string[] } =>
+            !!r &&
+            typeof r === 'object' &&
+            !Array.isArray(r) &&
+            typeof (r as Record<string, unknown>).prefix === 'string' &&
+            typeof (r as Record<string, unknown>).name === 'string' &&
+            Array.isArray((r as Record<string, unknown>).trayIds) &&
+            ((r as Record<string, unknown>).trayIds as unknown[]).every((id) => typeof id === 'string'),
+        )
+      ) {
+        return NextResponse.json({ error: 'printerRegistrations must be an array of printer entries' }, { status: 400 });
+      }
+      const printerRegistrations = rawRegistrations;
 
       const currentAutomationIds: string[] = [];
       for (const reg of printerRegistrations) {

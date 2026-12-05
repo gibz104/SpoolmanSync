@@ -30,6 +30,23 @@ describe('parseScanLink', () => {
     expect(parseScanLink('https://example.com/other/12')).toBeNull();
     expect(parseScanLink('https://sync.example.com/scan/tray/%E0%A4%A')).toBeNull();
   });
+
+  it('rejects zero, leading-zero, unsafe, or trailing-garbage IDs', () => {
+    expect(parseScanLink('http://192.168.1.5:7912/?sel=spool:0')).toBeNull();
+    expect(parseScanLink('http://192.168.1.5:7912/?sel=spool:12abc')).toBeNull();
+    expect(parseScanLink('http://192.168.1.5:7912/spool/show/12-pack')).toBeNull();
+    expect(parseScanLink('https://sync.example.com/scan/spool/0')).toBeNull();
+    expect(parseScanLink('https://sync.example.com/scan/spool/012')).toBeNull();
+    expect(parseScanLink('https://sync.example.com/scan/spool/12abc')).toBeNull();
+    expect(parseScanLink('web+spoolman:s-0')).toBeNull();
+    expect(parseScanLink('web+spoolman:s-12abc')).toBeNull();
+    expect(parseScanLink('web+spoolman:s-99999999999999999999999')).toBeNull();
+    expect(parseScanLink('web+spoolman:f-0')).toBeNull();
+    expect(parseScanLink('http://192.168.1.5:7912/?sel=filament:10xyz')).toBeNull();
+    expect(parseScanLink('http://192.168.1.5:7912/?sel=spool:45&other=1')).toEqual({ kind: 'spool', id: 45 });
+    expect(parseScanLink('https://sync.example.com/scan/spool/12?tab=1')).toEqual({ kind: 'spool', id: 12 });
+    expect(parseScanLink('http://192.168.1.5:7912/spool/show/31#details')).toEqual({ kind: 'spool', id: 31 });
+  });
 });
 
 describe('slot keys in paths', () => {
@@ -97,6 +114,24 @@ describe('resolveScanCode', () => {
 
   it('looks up a number no spool has as a UID typed in digits', async () => {
     expect(await resolveScanCode('04123456', deps({ '04123456': 3 }))).toEqual({ kind: 'spool', id: 3 });
+  });
+
+  it('does not let leading-zero barcodes or numeric NFC UIDs hijack spool IDs', async () => {
+    const withLeadingZeroBarcode = [
+      ...spools,
+      spool(44, { barcode: JSON.stringify('000012') }),
+    ];
+    const barcodeDeps = {
+      spools: vi.fn(async () => withLeadingZeroBarcode),
+      spoolByTagUid: vi.fn(async () => null),
+    };
+    // Must resolve the barcode on spool #44, not spool #12.
+    expect(await resolveScanCode('000012', barcodeDeps)).toEqual({ kind: 'spool', id: 44 });
+
+    // A 4-byte numeric-only NFC UID ("00000012") must look up tag UID, not spool #12.
+    const uidDeps = deps({ '00000012': 3 });
+    expect(await resolveScanCode('00000012', uidDeps)).toEqual({ kind: 'spool', id: 3 });
+    expect(uidDeps.spoolByTagUid).toHaveBeenCalledWith('00000012');
   });
 
   it('resolves filament-linked tags when no spool holds the UID', async () => {

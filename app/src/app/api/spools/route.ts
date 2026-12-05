@@ -7,8 +7,9 @@ import { applyLocationSync } from '@/lib/spool-location';
 import { SUGGEST_SPOOLS_KEY, serialSaveRefusal } from '@/lib/spool-suggestions';
 import { BAMBU_WRITEBACK_KEY, syncSpoolToBambuTray, type WritebackResult } from '@/lib/bambu-writeback';
 import { CREALITY_WRITEBACK_KEY, syncSpoolToCrealitySlot, type CrealityWritebackResult } from '@/lib/creality-writeback';
-import { findVirtualDryerForKey, getVirtualPrinters } from '@/lib/virtual-printers';
+import { findVirtualDryerForKey, getVirtualPrinters, VIRTUAL_KEY_PREFIX } from '@/lib/virtual-printers';
 import { parseExtraValue } from '@/lib/api/spoolman';
+import { isPositiveSafeInt, parseJsonObject } from '@/lib/url-safety';
 
 /** A tray as Home Assistant reports it now, with its printer; null if it can't be found. */
 async function findTray(trayId: string): Promise<{ tray: HATray; printer: HAPrinter; haClient: HomeAssistantClient } | null> {
@@ -51,12 +52,15 @@ export async function GET() {
 
 export async function POST(request: NextRequest) {
   try {
-    const body = await request.json();
-    const { spoolId, trayId, saveSerial } = body;
+    const parsed = await parseJsonObject(request);
+    if (!parsed.ok) {
+      return NextResponse.json({ error: parsed.error }, { status: 400 });
+    }
+    const { spoolId, trayId, saveSerial } = parsed.data;
 
     // Validate inputs before touching Spoolman to avoid malformed requests / 500s
-    if (typeof spoolId !== 'number' || !Number.isFinite(spoolId)) {
-      return NextResponse.json({ error: 'spoolId is required and must be a number' }, { status: 400 });
+    if (!isPositiveSafeInt(spoolId)) {
+      return NextResponse.json({ error: 'spoolId is required and must be a positive integer' }, { status: 400 });
     }
     if (typeof trayId !== 'string' || trayId.trim() === '') {
       return NextResponse.json({ error: 'trayId is required and must be a non-empty string' }, { status: 400 });
@@ -87,6 +91,8 @@ export async function POST(request: NextRequest) {
     // step with the tray this spool is being assigned to.
     await applyLocationSync(client);
 
+    const isVirtualTray = trayId.startsWith(VIRTUAL_KEY_PREFIX);
+
     // The user confirmed saving the tray's Bambu serial to the spool now rather
     // than on its first print (#104). Checked here against what the tray reports
     // now, whatever the dashboard showed.
@@ -95,7 +101,7 @@ export async function POST(request: NextRequest) {
     let foundTray: { tray: HATray; printer: HAPrinter; haClient: HomeAssistantClient } | null = null;
     if (saveSerial === true) {
       const [found, setting, spools] = await Promise.all([
-        findTray(trayId),
+        isVirtualTray ? Promise.resolve(null) : findTray(trayId),
         prisma.settings.findUnique({ where: { key: SUGGEST_SPOOLS_KEY } }),
         client.getSpools(),
       ]);
@@ -104,17 +110,30 @@ export async function POST(request: NextRequest) {
       if (!serialError) serial = found!.tray.tray_uuid!;
     }
 
-    // Check if the spool is leaving a Virtual Printer marked as a dryer (before reassigning).
+    // Check if the spool is leaving a Virtual Printer marked as a dryer (before reassigning),
+    // and capture any other spool currently in a Virtual Dryer slot that this assignment will displace.
     let leftDryerName: string | null = null;
+    let displacedDryer: { dryerName: string; spoolIds: number[] } | null = null;
     try {
       const virtualPrinters = await getVirtualPrinters();
       if (virtualPrinters.some((vp) => vp.isDryer)) {
-        const existingSpool = await client.getSpool(spoolId);
+        const nextDryer = findVirtualDryerForKey(trayId, virtualPrinters);
+        const [existingSpool, existingInTarget] = await Promise.all([
+          client.getSpool(spoolId),
+          nextDryer ? client.getSpoolsByTray(trayId) : Promise.resolve([]),
+        ]);
         const prevTray = parseExtraValue(existingSpool.extra?.['active_tray']).trim();
         const prevDryer = findVirtualDryerForKey(prevTray, virtualPrinters);
-        const nextDryer = findVirtualDryerForKey(trayId, virtualPrinters);
         if (prevDryer && prevDryer.id !== nextDryer?.id) {
           leftDryerName = prevDryer.name;
+        }
+        if (nextDryer) {
+          const displacedIds = existingInTarget
+            .map((s) => s.id)
+            .filter((id) => id !== spoolId);
+          if (displacedIds.length > 0) {
+            displacedDryer = { dryerName: nextDryer.name, spoolIds: displacedIds };
+          }
         }
       }
     } catch {
@@ -139,42 +158,65 @@ export async function POST(request: NextRequest) {
       }
     }
 
-    // Log activity
-    await createActivityLog({
-      type: 'spool_change',
-      message: `Assigned spool #${spoolId} to tray ${trayId}`,
-      details: { spoolId, trayId },
-    });
-
-    // Optional Bambu Lab AMS / Creality CFS write-back (best-effort; never fails assignment).
-    let writeback: (WritebackResult | CrealityWritebackResult) & { brand?: 'bambu_lab' | 'creality' } | undefined;
-    const [bambuWritebackSetting, crealityWritebackSetting] = await Promise.all([
-      prisma.settings.findUnique({ where: { key: BAMBU_WRITEBACK_KEY } }),
-      prisma.settings.findUnique({ where: { key: CREALITY_WRITEBACK_KEY } }),
-    ]);
-    if (bambuWritebackSetting?.value === 'true' || crealityWritebackSetting?.value === 'true') {
-      const resolved = foundTray ?? await findTray(trayId);
-      if (resolved && resolved.printer.brand === 'bambu_lab' && bambuWritebackSetting?.value === 'true') {
-        const res = await syncSpoolToBambuTray(resolved.haClient, resolved.printer, resolved.tray, updatedSpool);
-        writeback = { ...res, brand: 'bambu_lab' };
-        if (res.ok) {
+    // Also stamp last_dried on any spool displaced out of a Virtual Dryer slot
+    if (displacedDryer) {
+      for (const displacedId of displacedDryer.spoolIds) {
+        try {
+          await client.markSpoolDried(displacedId);
+          markedDried = true;
           await createActivityLog({
-            type: 'bambu_writeback',
-            message: `Synced spool #${spoolId} (${updatedSpool.filament.material}) to ${resolved.printer.name} (${resolved.tray.entity_id})`,
-            details: { spoolId, trayId, payload: res.payload },
+            type: 'spool_dried',
+            message: `Updated last dried date on spool #${displacedId} after leaving dryer "${displacedDryer.dryerName}"`,
+            details: { spoolId: displacedId, dryer: displacedDryer.dryerName, source: 'virtual_dryer', displacedBy: spoolId },
           });
-        }
-      } else if (resolved && resolved.printer.brand === 'creality' && crealityWritebackSetting?.value === 'true') {
-        const res = await syncSpoolToCrealitySlot(resolved.haClient, resolved.printer, resolved.tray, updatedSpool);
-        writeback = { ...res, brand: 'creality' };
-        if (res.ok) {
-          await createActivityLog({
-            type: 'creality_writeback',
-            message: `Synced spool #${spoolId} (${updatedSpool.filament.material}) to ${resolved.printer.name} CFS box ${res.payload?.box_id} slot ${(res.payload?.slot_id ?? 0) + 1}`,
-            details: { spoolId, trayId, payload: res.payload },
-          });
+        } catch (err) {
+          console.warn(`Could not stamp last_dried on displaced spool #${displacedId}:`, err);
         }
       }
+    }
+
+    // Post-assignment logging and optional printer write-back (best-effort; never
+    // return 500 after Spoolman was already updated).
+    let writeback: (WritebackResult | CrealityWritebackResult) & { brand?: 'bambu_lab' | 'creality' } | undefined;
+    try {
+      await createActivityLog({
+        type: 'spool_change',
+        message: `Assigned spool #${spoolId} to tray ${trayId}`,
+        details: { spoolId, trayId },
+      });
+
+      if (!isVirtualTray) {
+        const [bambuWritebackSetting, crealityWritebackSetting] = await Promise.all([
+          prisma.settings.findUnique({ where: { key: BAMBU_WRITEBACK_KEY } }),
+          prisma.settings.findUnique({ where: { key: CREALITY_WRITEBACK_KEY } }),
+        ]);
+        if (bambuWritebackSetting?.value === 'true' || crealityWritebackSetting?.value === 'true') {
+          const resolved = foundTray ?? await findTray(trayId);
+          if (resolved && resolved.printer.brand === 'bambu_lab' && bambuWritebackSetting?.value === 'true') {
+            const res = await syncSpoolToBambuTray(resolved.haClient, resolved.printer, resolved.tray, updatedSpool);
+            writeback = { ...res, brand: 'bambu_lab' };
+            if (res.ok) {
+              await createActivityLog({
+                type: 'bambu_writeback',
+                message: `Synced spool #${spoolId} (${updatedSpool.filament.material}) to ${resolved.printer.name} (${resolved.tray.entity_id})`,
+                details: { spoolId, trayId, payload: res.payload },
+              });
+            }
+          } else if (resolved && resolved.printer.brand === 'creality' && crealityWritebackSetting?.value === 'true') {
+            const res = await syncSpoolToCrealitySlot(resolved.haClient, resolved.printer, resolved.tray, updatedSpool);
+            writeback = { ...res, brand: 'creality' };
+            if (res.ok) {
+              await createActivityLog({
+                type: 'creality_writeback',
+                message: `Synced spool #${spoolId} (${updatedSpool.filament.material}) to ${resolved.printer.name} CFS box ${res.payload?.box_id} slot ${(res.payload?.slot_id ?? 0) + 1}`,
+                details: { spoolId, trayId, payload: res.payload },
+              });
+            }
+          }
+        }
+      }
+    } catch (err) {
+      console.warn('Post-assignment logging or write-back failed:', err);
     }
 
     if (saveSerial !== true) {
@@ -198,11 +240,15 @@ export async function POST(request: NextRequest) {
       }
     }
     if (serialSaved) {
-      await createActivityLog({
-        type: 'tag_stored',
-        message: `Stored spool serial on spool #${spoolId}, confirmed when it was assigned to tray ${trayId}`,
-        details: { spoolId, trayId, trayUuid: serial },
-      });
+      try {
+        await createActivityLog({
+          type: 'tag_stored',
+          message: `Stored spool serial on spool #${spoolId}, confirmed when it was assigned to tray ${trayId}`,
+          details: { spoolId, trayId, trayUuid: serial },
+        });
+      } catch (err) {
+        console.warn('Could not log stored spool serial:', err);
+      }
     }
     return NextResponse.json({
       spool: updatedSpool,
@@ -219,12 +265,15 @@ export async function POST(request: NextRequest) {
 
 export async function DELETE(request: NextRequest) {
   try {
-    const body = await request.json();
-    const { spoolId } = body;
+    const parsed = await parseJsonObject(request);
+    if (!parsed.ok) {
+      return NextResponse.json({ error: parsed.error }, { status: 400 });
+    }
+    const { spoolId } = parsed.data;
 
     // Validate inputs before touching Spoolman to avoid malformed requests / 500s
-    if (typeof spoolId !== 'number' || !Number.isFinite(spoolId)) {
-      return NextResponse.json({ error: 'spoolId is required and must be a number' }, { status: 400 });
+    if (!isPositiveSafeInt(spoolId)) {
+      return NextResponse.json({ error: 'spoolId is required and must be a positive integer' }, { status: 400 });
     }
 
     const spoolmanConnection = await prisma.spoolmanConnection.findFirst();
@@ -283,12 +332,16 @@ export async function DELETE(request: NextRequest) {
       }
     }
 
-    // Log activity
-    await createActivityLog({
-      type: 'spool_change',
-      message: `Unassigned spool #${spoolId} from tray`,
-      details: { spoolId },
-    });
+    // Log activity (best-effort after Spoolman was updated)
+    try {
+      await createActivityLog({
+        type: 'spool_change',
+        message: `Unassigned spool #${spoolId} from tray`,
+        details: { spoolId },
+      });
+    } catch (err) {
+      console.warn('Could not log spool unassignment:', err);
+    }
 
     return NextResponse.json({ spool: updatedSpool, ...(markedDried ? { markedDried: true } : {}) });
   } catch (error) {

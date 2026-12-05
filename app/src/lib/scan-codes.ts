@@ -12,6 +12,12 @@ export type ScanTarget =
   | { kind: 'slot'; key: string }
   | { kind: 'filament'; id: number; name?: string };
 
+function parsePositiveSafeId(raw: string | undefined): number | null {
+  if (!raw) return null;
+  const id = Number(raw);
+  return Number.isSafeInteger(id) && id > 0 ? id : null;
+}
+
 /** A spool, filament, or slot link, or null for anything else (a bare number is resolved by the server). */
 export function parseScanLink(input: string): ScanTarget | null {
   const text = input.trim();
@@ -20,16 +26,18 @@ export function parseScanLink(input: string): ScanTarget | null {
     const key = slotKeyFromSegment(slot[1]);
     return key ? { kind: 'slot', key } : null;
   }
-  const spoolId = text.match(/\/scan\/spool\/(\d+)/i)?.[1]
-    ?? text.match(/web\+spoolman:s-(\d+)/i)?.[1]
-    ?? text.match(/\/spool\/show\/(\d+)/i)?.[1]
-    ?? text.match(/[?&]sel=spool(?:%3A|:)(\d+)/i)?.[1];
-  if (spoolId) return { kind: 'spool', id: Number(spoolId) };
+  const spoolRaw = text.match(/\/scan\/spool\/([1-9]\d*)(?=$|[/?&#\s])/i)?.[1]
+    ?? text.match(/web\+spoolman:s-([1-9]\d*)(?=$|[/?&#\s])/i)?.[1]
+    ?? text.match(/\/spool\/show\/([1-9]\d*)(?=$|[/?&#\s])/i)?.[1]
+    ?? text.match(/[?&]sel=spool(?:%3A|:)([1-9]\d*)(?=$|[/?&#\s])/i)?.[1];
+  const spoolId = parsePositiveSafeId(spoolRaw);
+  if (spoolId !== null) return { kind: 'spool', id: spoolId };
 
-  const filamentId = text.match(/web\+spoolman:f-(\d+)/i)?.[1]
-    ?? text.match(/\/filament\/show\/(\d+)/i)?.[1]
-    ?? text.match(/[?&]sel=filament(?:%3A|:)(\d+)/i)?.[1];
-  return filamentId ? { kind: 'filament', id: Number(filamentId) } : null;
+  const filamentRaw = text.match(/web\+spoolman:f-([1-9]\d*)(?=$|[/?&#\s])/i)?.[1]
+    ?? text.match(/\/filament\/show\/([1-9]\d*)(?=$|[/?&#\s])/i)?.[1]
+    ?? text.match(/[?&]sel=filament(?:%3A|:)([1-9]\d*)(?=$|[/?&#\s])/i)?.[1];
+  const filamentId = parsePositiveSafeId(filamentRaw);
+  return filamentId !== null ? { kind: 'filament', id: filamentId } : null;
 }
 
 /** The path of a slot's page, which its tag or QR code links to. */

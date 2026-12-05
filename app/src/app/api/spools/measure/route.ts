@@ -3,6 +3,8 @@ import prisma from '@/lib/db';
 import { SpoolmanClient } from '@/lib/api/spoolman';
 import { createActivityLog } from '@/lib/activity-log';
 import { spoolEvents, SPOOL_UPDATED } from '@/lib/events';
+import { checkAndUpdateAlerts } from '@/lib/alerts';
+import { isPositiveSafeInt, parseJsonObject } from '@/lib/url-safety';
 
 /** Extract a concise human message from a Spoolman API error (which embeds the JSON body). */
 function extractSpoolmanMessage(error: unknown): string | null {
@@ -14,6 +16,10 @@ function extractSpoolmanMessage(error: unknown): string | null {
     const parsed = JSON.parse(body) as { message?: unknown; detail?: unknown };
     if (typeof parsed.message === 'string' && parsed.message.trim()) return parsed.message.trim();
     if (typeof parsed.detail === 'string' && parsed.detail.trim()) return parsed.detail.trim();
+    if (Array.isArray(parsed.detail)) {
+      const first = parsed.detail[0] as { msg?: unknown } | undefined;
+      if (typeof first?.msg === 'string' && first.msg.trim()) return first.msg.trim();
+    }
   } catch {
     if (body) return body;
   }
@@ -26,10 +32,13 @@ function extractSpoolmanMessage(error: unknown): string | null {
  */
 export async function POST(request: NextRequest) {
   try {
-    const body = await request.json();
-    const { spoolId, weight } = body;
+    const parsed = await parseJsonObject(request);
+    if (!parsed.ok) {
+      return NextResponse.json({ error: parsed.error }, { status: 400 });
+    }
+    const { spoolId, weight } = parsed.data;
 
-    if (typeof spoolId !== 'number' || !Number.isInteger(spoolId) || spoolId <= 0) {
+    if (!isPositiveSafeInt(spoolId)) {
       return NextResponse.json({ error: 'spoolId is required and must be a positive integer' }, { status: 400 });
     }
     if (typeof weight !== 'number' || !Number.isFinite(weight) || weight < 0 || weight > 50_000) {
@@ -55,18 +64,27 @@ export async function POST(request: NextRequest) {
     });
 
     spoolEvents.emit(SPOOL_UPDATED, {
-      type: 'usage',
+      type: 'measured',
       spoolId,
       spoolName: name,
       newWeight: spool.remaining_weight,
       timestamp: Date.now(),
     });
 
+    void checkAndUpdateAlerts().catch((err) => {
+      console.error('Failed to update alerts after measure:', err);
+    });
+
     return NextResponse.json({ success: true, spool });
   } catch (error) {
     const status = (error as { status?: number } | null)?.status;
-    if (status === 400 || status === 404) {
-      const msg = extractSpoolmanMessage(error) || 'Spoolman rejected this weight measurement. Check that empty spool weight is set.';
+    if (status === 400 || status === 404 || status === 422) {
+      const extracted = extractSpoolmanMessage(error);
+      const msg = status === 404
+        ? (extracted && extracted.toLowerCase() !== 'not found'
+            ? extracted
+            : 'Spool not found or this Spoolman version does not support scale measurements')
+        : (extracted || 'Spoolman rejected this weight measurement. Check that empty spool weight is set.');
       return NextResponse.json({ error: msg }, { status });
     }
     console.error('Error measuring spool:', error);

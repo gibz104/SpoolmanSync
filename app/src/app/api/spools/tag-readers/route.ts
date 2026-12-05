@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import prisma from '@/lib/db';
 import { SpoolmanClient } from '@/lib/api/spoolman';
+import { INTERNAL_WEB_READER_ID } from '@/lib/spoolman-tag-relay';
 
 /**
  * List recently seen hardware NFC/RFID readers registered in Spoolman 0.27+'s
@@ -19,7 +20,8 @@ export async function GET() {
       return NextResponse.json({ supported: false, readers: [] });
     }
 
-    const readers = await client.listTagReaders().catch(() => []);
+    const readers = (await client.listTagReaders().catch(() => []))
+      .filter((r) => r.reader_id !== INTERNAL_WEB_READER_ID);
     return NextResponse.json({ supported: true, readers });
   } catch (error) {
     console.error('Error listing Spoolman tag readers:', error);
