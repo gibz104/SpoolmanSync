@@ -9,6 +9,7 @@ import { isValidTrayUuid, classifyTrayState, isActivePrintState, isPhantomSerial
 import { processGlobal } from '@/lib/process-global';
 import { trayCarriesSpoolSerial } from '@/lib/creality';
 import { applyLocationSync } from '@/lib/spool-location';
+import { parseJsonObject } from '@/lib/url-safety';
 
 /**
  * Webhook endpoint for Home Assistant automations
@@ -43,7 +44,11 @@ export async function POST(request: NextRequest) {
       }
     }
 
-    const body = await request.json();
+    const parsed = await parseJsonObject(request);
+    if (!parsed.ok) {
+      return NextResponse.json({ error: parsed.error }, { status: 400 });
+    }
+    const body = parsed.data;
     const { event } = body;
 
     const spoolmanConnection = await prisma.spoolmanConnection.findFirst();
@@ -125,7 +130,14 @@ export async function POST(request: NextRequest) {
 
     // Handle tray_change event - auto-assign spool by serial number or handle empty tray
     if (event === 'tray_change') {
-      const { tray_entity_id, tray_uuid, name, material, current_print_state } = body;
+      const tray_entity_id = typeof body.tray_entity_id === 'string' ? body.tray_entity_id : '';
+      if (!tray_entity_id) {
+        return NextResponse.json({ error: 'tray_entity_id is required' }, { status: 400 });
+      }
+      const tray_uuid = typeof body.tray_uuid === 'string' ? body.tray_uuid : '';
+      const name = typeof body.name === 'string' ? body.name : undefined;
+      const material = typeof body.material === 'string' ? body.material : '';
+      const current_print_state = typeof body.current_print_state === 'string' ? body.current_print_state : undefined;
       const spools = await client.getSpools();
 
       // Resolve entity_id to unique_id for matching and assignment

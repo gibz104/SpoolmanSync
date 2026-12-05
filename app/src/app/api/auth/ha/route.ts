@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import prisma from '@/lib/db';
 import { isNetworkError, isTimeoutError } from '@/lib/network-error';
-import { parseServiceUrl } from '@/lib/url-safety';
+import { parseJsonObject, parseServiceUrl } from '@/lib/url-safety';
 
 /**
  * Get the base URL for OAuth callbacks from the request.
@@ -32,12 +32,18 @@ function getBaseUrl(request: NextRequest): string {
 
 /**
  * Initiate OAuth2 flow with Home Assistant
- * GET /api/auth/ha?ha_url=http://homeassistant:8123
+ * POST /api/auth/ha
+ * Body: { ha_url: "http://homeassistant:8123" }
  */
-export async function GET(request: NextRequest) {
+export async function POST(request: NextRequest) {
+  const parsed = await parseJsonObject(request);
+  if (!parsed.ok) {
+    return NextResponse.json({ error: parsed.error }, { status: 400 });
+  }
+
   // Trailing slashes removed, to prevent double-slash URLs. Only http(s): the
   // server fetches this address below.
-  const haUrl = parseServiceUrl(request.nextUrl.searchParams.get('ha_url'));
+  const haUrl = parseServiceUrl(parsed.data.ha_url);
 
   if (!haUrl) {
     return NextResponse.json({ error: 'A Home Assistant URL starting with http:// or https:// is required' }, { status: 400 });

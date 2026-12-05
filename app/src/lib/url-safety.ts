@@ -18,6 +18,20 @@ export function trimTrailingSlashes(value: string): string {
 }
 
 /**
+ * Returns true if a trimmed URL string contains whitespace, control characters,
+ * double quotes, or backslashes (which WHATWG URL parsing silently strips or
+ * percent-encodes, and which must not pass through raw into YAML or headers).
+ */
+function hasUnsafeUrlChar(value: string): boolean {
+  if (/\s/.test(value)) return true;
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x20 || code === 0x7f || code === 0x22 || code === 0x5c) return true;
+  }
+  return false;
+}
+
+/**
  * A Home Assistant, Spoolman or QR code base URL as typed: trimmed and without
  * trailing slashes, or null unless it is an http:// or https:// URL with no
  * query string or fragment (which would truncate appended API paths).
@@ -25,7 +39,7 @@ export function trimTrailingSlashes(value: string): string {
 export function parseServiceUrl(input: unknown): string | null {
   if (typeof input !== 'string') return null;
   const trimmed = trimTrailingSlashes(input.trim());
-  if (!trimmed || trimmed.length > 2048) return null;
+  if (!trimmed || trimmed.length > 2048 || hasUnsafeUrlChar(trimmed)) return null;
   let url: URL;
   try {
     url = new URL(trimmed);
@@ -42,12 +56,16 @@ export function parseServiceUrl(input: unknown): string | null {
  * or the Home Assistant Supervisor internal endpoint.
  */
 function isDisallowedWebhookHost(hostname: string): boolean {
-  const host = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  let host = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  let end = host.length;
+  while (end > 0 && host.charCodeAt(end - 1) === 46) end--;
+  host = host.slice(0, end);
   if (!host) return true;
   if (
     host === 'localhost' ||
     host.endsWith('.localhost') ||
     host === 'supervisor' ||
+    host === 'hassio' ||
     host === '0.0.0.0' ||
     host === '::' ||
     host === '::1' ||
@@ -59,9 +77,14 @@ function isDisallowedWebhookHost(hostname: string): boolean {
   if (/^127\./.test(host) || /^0\./.test(host) || /^169\.254\./.test(host)) {
     return true;
   }
-  // IPv6 link-local (fe80::/10) and IPv4-mapped loopback/link-local
+  // IPv6 link-local (fe80::/10) and IPv4-mapped loopback/unspecified/link-local
   if (/^fe[89ab][0-9a-f]:/i.test(host)) return true;
-  if (/^::ffff:(127\.|0\.|169\.254\.|7f[0-9a-f]{2}:|0?0?0?0:|a9fe:)/i.test(host)) return true;
+  if (
+    /^::ffff:(?:127\.|0\.|169\.254\.|7f[0-9a-f]{2}:|0{1,4}:|a9fe:)/i.test(host) ||
+    /^::ffff:0{0,2}[0-9a-f]{1,2}:[0-9a-f]{1,4}$/i.test(host)
+  ) {
+    return true;
+  }
   return false;
 }
 
@@ -74,7 +97,7 @@ function isDisallowedWebhookHost(hostname: string): boolean {
 export function parseWebhookUrl(input: unknown): string | null {
   if (typeof input !== 'string') return null;
   const trimmed = input.trim();
-  if (!trimmed || trimmed.length > 2048) return null;
+  if (!trimmed || trimmed.length > 2048 || hasUnsafeUrlChar(trimmed)) return null;
   let url: URL;
   try {
     url = new URL(trimmed);

@@ -7,6 +7,8 @@ const routeMocks = vi.hoisted(() => ({
   findFirstSpoolman: vi.fn(),
   settingsFindUnique: vi.fn(),
   settingsUpsert: vi.fn(),
+  activityLogFindMany: vi.fn(async () => []),
+  activityLogCount: vi.fn(async () => 0),
   createActivityLog: vi.fn(),
   checkAndUpdateAlerts: vi.fn(async () => []),
   fromConnection: vi.fn(async () => null),
@@ -24,6 +26,13 @@ vi.mock('@/lib/db', () => ({
       deleteMany: vi.fn(),
     },
     automation: { findMany: vi.fn(async () => []), upsert: vi.fn(), deleteMany: vi.fn() },
+    activityLog: {
+      findMany: routeMocks.activityLogFindMany,
+      count: routeMocks.activityLogCount,
+      findUnique: vi.fn(async () => null),
+      update: vi.fn(),
+      delete: vi.fn(),
+    },
   },
 }));
 
@@ -62,8 +71,11 @@ import { POST as spoolsPost, DELETE as spoolsDelete } from '@/app/api/spools/rou
 import { POST as driedPost } from '@/app/api/spools/dried/route';
 import { POST as virtualPost, PATCH as virtualPatch, DELETE as virtualDelete } from '@/app/api/virtual-printers/route';
 import { POST as settingsPost, PATCH as settingsPatch, DELETE as settingsDelete } from '@/app/api/settings/route';
-import { GET as authHaGet } from '@/app/api/auth/ha/route';
+import { POST as authHaPost } from '@/app/api/auth/ha/route';
 import { POST as automationsPost } from '@/app/api/automations/route';
+import { POST as webhookPost } from '@/app/api/webhook/route';
+import { POST as printersSetupPost, DELETE as printersSetupDelete } from '@/app/api/printers/setup/route';
+import { GET as logsGet, PATCH as logsPatch, DELETE as logsDelete } from '@/app/api/logs/route';
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -529,7 +541,21 @@ describe('virtual-printers, settings, auth/ha, and automations hardening', () =>
     expect((await automationsPost(req('http://localhost/api/automations', 'POST', '[]'))).status).toBe(400);
   });
 
-  it('cancels the pre-flight probe response body in GET /api/auth/ha', async () => {
+  it('cancels the pre-flight probe response body and validates JSON in POST /api/auth/ha', async () => {
+    const badJson = await authHaPost(new NextRequest('http://localhost/api/auth/ha', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{bad',
+    }));
+    expect(badJson.status).toBe(400);
+
+    const badUrl = await authHaPost(new NextRequest('http://localhost/api/auth/ha', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ha_url: 'ftp://ha.local:8123' }),
+    }));
+    expect(badUrl.status).toBe(400);
+
     const cancel = vi.fn(async () => {});
     vi.stubGlobal('fetch', vi.fn(async () => ({
       status: 401,
@@ -537,8 +563,30 @@ describe('virtual-printers, settings, auth/ha, and automations hardening', () =>
       body: { cancel },
     } as unknown as Response)));
 
-    const res = await authHaGet(new NextRequest('http://localhost/api/auth/ha?ha_url=http://ha.local:8123'));
+    const res = await authHaPost(new NextRequest('http://localhost/api/auth/ha', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ha_url: 'http://ha.local:8123' }),
+    }));
     expect(res.status).toBe(200);
     expect(cancel).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects malformed or non-object JSON in webhook, printers/setup, and logs routes, and includes usage_attention in errors filter', async () => {
+    const req = (url: string, method: string, body: string) =>
+      new NextRequest(url, { method, headers: { 'Content-Type': 'application/json' }, body });
+
+    expect((await webhookPost(req('http://localhost/api/webhook', 'POST', '{bad'))).status).toBe(400);
+    expect((await webhookPost(req('http://localhost/api/webhook', 'POST', '[]'))).status).toBe(400);
+    expect((await printersSetupPost(req('http://localhost/api/printers/setup', 'POST', 'null'))).status).toBe(400);
+    expect((await printersSetupDelete(req('http://localhost/api/printers/setup', 'DELETE', '{bad'))).status).toBe(400);
+    expect((await logsPatch(req('http://localhost/api/logs', 'PATCH', '[]'))).status).toBe(400);
+    expect((await logsDelete(req('http://localhost/api/logs', 'DELETE', '{bad'))).status).toBe(400);
+
+    const res = await logsGet(new NextRequest('http://localhost/api/logs?filter=errors'));
+    expect(res.status).toBe(200);
+    expect(routeMocks.activityLogFindMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: { type: { in: ['error', 'usage_attention'] } },
+    }));
   });
 });

@@ -5,6 +5,7 @@ import "./globals.css";
 import { Toaster } from "@/components/ui/sonner";
 import { Providers } from "@/components/providers";
 import { IngressPatcher } from "@/components/ingress-patcher";
+import { ingressPathFromHeader } from "@/lib/ingress-path";
 
 const geistSans = Geist({
   variable: "--font-geist-sans",
@@ -29,7 +30,7 @@ export default async function RootLayout({
   // In HA ingress mode, activate the IngressPatcher to rewrite
   // fetch/navigation URLs through the ingress proxy
   const headersList = await headers();
-  const ingressPath = headersList.get('x-ingress-path');
+  const ingressPath = ingressPathFromHeader(headersList.get('x-ingress-path'));
 
   return (
     <html lang="en" suppressHydrationWarning>

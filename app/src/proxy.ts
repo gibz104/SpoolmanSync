@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import type { NextRequest } from 'next/server';
 import { isCrossSiteApiRequest } from '@/lib/request-guard';
+import { ingressPathFromHeader } from '@/lib/ingress-path';
 
 /**
  * Proxy (formerly middleware). Refuses API requests that a browser makes for
@@ -16,14 +17,25 @@ import { isCrossSiteApiRequest } from '@/lib/request-guard';
  * for generating external URLs (e.g., QR codes, NFC tags).
  */
 export function proxy(request: NextRequest) {
-  if (isCrossSiteApiRequest(request.nextUrl.pathname, request.method, request.headers.get('sec-fetch-site'))) {
+  const forwardedHost = request.headers.get('x-forwarded-host')?.split(',')[0]?.trim();
+  const requestHost = forwardedHost || request.headers.get('host');
+
+  if (
+    isCrossSiteApiRequest(
+      request.nextUrl.pathname,
+      request.method,
+      request.headers.get('sec-fetch-site'),
+      request.headers.get('origin'),
+      requestHost,
+    )
+  ) {
     return NextResponse.json({ error: 'SpoolmanSync does not accept API requests from other websites' }, { status: 403 });
   }
 
   const response = NextResponse.next();
 
-  // Get the ingress path from the header
-  const ingressPath = request.headers.get('x-ingress-path');
+  // Get and sanitize the ingress path from the header
+  const ingressPath = ingressPathFromHeader(request.headers.get('x-ingress-path'));
 
   if (ingressPath) {
     // Pass the ingress path to the client via a cookie

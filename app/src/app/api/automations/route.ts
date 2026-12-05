@@ -18,8 +18,59 @@ import {
   getUseHaSecrets,
   setUseHaSecrets,
 } from '@/lib/webhook-secret';
-import { parseJsonObject } from '@/lib/url-safety';
+import { parseJsonObject, parseServiceUrl } from '@/lib/url-safety';
 import * as fs from 'fs/promises';
+
+interface FileSnapshot {
+  existed: boolean;
+  pathExisted: boolean;
+  content: string;
+}
+
+/**
+ * Snapshot a config file before mutating it so rollback can restore or remove it.
+ * Uses lstat on ENOENT so a dangling symlink is recognized as an existing path
+ * and is never unlinked during rollback.
+ */
+async function snapshotFile(filePath: string): Promise<FileSnapshot> {
+  try {
+    const content = await fs.readFile(/*turbopackIgnore: true*/ filePath, 'utf-8');
+    return { existed: true, pathExisted: true, content };
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    if (code !== 'ENOENT') throw err;
+    try {
+      await fs.lstat(/*turbopackIgnore: true*/ filePath);
+      return { existed: false, pathExisted: true, content: '' };
+    } catch (lstatErr) {
+      const lstatCode = (lstatErr as NodeJS.ErrnoException | null)?.code;
+      if (lstatCode !== 'ENOENT') throw lstatErr;
+      return { existed: false, pathExisted: false, content: '' };
+    }
+  }
+}
+
+async function revertFile(
+  filePath: string,
+  snapshot: FileSnapshot,
+  label: string,
+  failures: string[],
+): Promise<void> {
+  try {
+    if (snapshot.existed) {
+      await fs.writeFile(/*turbopackIgnore: true*/ filePath, snapshot.content, 'utf-8');
+    } else if (!snapshot.pathExisted) {
+      await fs.unlink(/*turbopackIgnore: true*/ filePath);
+    }
+    console.log(`Reverted ${label}`);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    if (snapshot.existed || code !== 'ENOENT') {
+      console.error(`Failed to revert ${label}:`, err);
+      failures.push(label);
+    }
+  }
+}
 
 
 /**
@@ -95,8 +146,21 @@ export async function POST(request: NextRequest) {
     }
 
     if (action === 'discover') {
+      if (isEmbeddedMode() || isAddonMode()) {
+        return NextResponse.json({
+          error: 'Manual configuration preview is only available in external mode',
+        }, { status: 400 });
+      }
+
+      const validWebhookUrl = parseServiceUrl(webhookUrl);
+      if (!validWebhookUrl) {
+        return NextResponse.json({
+          error: 'A valid http:// or https:// webhook URL is required',
+        }, { status: 400 });
+      }
+
       // Discover printers and trays, filtering out any removed from SpoolmanSync.
-      // By config entry id (#86) — matching the entry title as a substring also
+      // By config entry id (#86) - matching the entry title as a substring also
       // dropped printers whose serial merely contained it, which here means
       // generating automations that silently leave those printers untracked.
       const allDiscovered = await haClient.discoverPrinters();
@@ -115,7 +179,7 @@ export async function POST(request: NextRequest) {
       // Use the same config generator as embedded mode for consistency.
       // Generate/inject the webhook secret so the produced automations authenticate.
       const webhookSecret = await getOrCreateWebhookSecret();
-      const config = generateHAConfig(printers, webhookUrl, webhookSecret, { useSecrets });
+      const config = generateHAConfig(printers, validWebhookUrl, webhookSecret, { useSecrets });
 
       // Return printer registration data so the frontend can register
       // automations in the same per-printer format as auto-configure
@@ -258,20 +322,39 @@ export async function POST(request: NextRequest) {
       const configPath = `${haConfigPath}/configuration.yaml`;
       const secretsPath = `${haConfigPath}/secrets.yaml`;
 
+      let secretsSnapshot: FileSnapshot | null = null;
+      let automationsSnapshot: FileSnapshot | null = null;
+      let configSnapshot: FileSnapshot | null = null;
+      let packageSnapshot: FileSnapshot | null = null;
+      let packageFilePath = '';
+      let automationsWritten = false;
+      let packageWritten = false;
+      let secretsWritten = false;
+      let configWritten = false;
+
+      const rollback = async (): Promise<string[]> => {
+        const failures: string[] = [];
+        if (configWritten && configSnapshot) {
+          await revertFile(configPath, configSnapshot, 'configuration.yaml', failures);
+        }
+        if (packageWritten && packageFilePath && packageSnapshot) {
+          await revertFile(packageFilePath, packageSnapshot, packageFilePath, failures);
+        }
+        if (secretsWritten && secretsSnapshot) {
+          await revertFile(secretsPath, secretsSnapshot, 'secrets.yaml', failures);
+        }
+        if (automationsWritten && automationsSnapshot) {
+          await revertFile(automationsPath, automationsSnapshot, 'automations.yaml', failures);
+        }
+        return failures;
+      };
+
       try {
         // Validate secrets.yaml upfront before modifying any files (#110).
-        let existingSecrets = '';
-        let secretsExisted = false;
         let nextSecretsContent = '';
         if (useSecrets) {
-          try {
-            existingSecrets = await fs.readFile(secretsPath, 'utf-8');
-            secretsExisted = true;
-          } catch (err) {
-            const code = (err as NodeJS.ErrnoException | null)?.code;
-            if (code !== 'ENOENT') throw err;
-          }
-          const secretResult = upsertSecretEntry(existingSecrets, HA_SECRET_KEY, webhookSecret);
+          secretsSnapshot = await snapshotFile(secretsPath);
+          const secretResult = upsertSecretEntry(secretsSnapshot.content, HA_SECRET_KEY, webhookSecret);
           if (secretResult.conflict) {
             return NextResponse.json({
               error: `Cannot configure automatically: ${secretResult.conflict}.`,
@@ -280,22 +363,12 @@ export async function POST(request: NextRequest) {
           nextSecretsContent = secretResult.content;
         }
 
-        // Merge automations.yaml (preserves user-created automations)
-        let existingAutomations = '';
-        try {
-          existingAutomations = await fs.readFile(automationsPath, 'utf-8');
-        } catch {
-          console.log('No existing automations.yaml found');
-        }
-        const mergedAutomationsContent = mergeAutomations(existingAutomations, config.automationsYaml);
-        await fs.writeFile(automationsPath, mergedAutomationsContent, 'utf-8');
-        console.log('Wrote automations.yaml');
-
-        // Read existing configuration.yaml
-        let existingConfig = '';
-        try {
-          existingConfig = await fs.readFile(configPath, 'utf-8');
-        } catch {
+        // Read existing configuration.yaml and resolve all package/directive
+        // conflicts BEFORE mutating any file on disk (prevents partial writes
+        // and split-config !secret references without a matching secrets entry).
+        configSnapshot = await snapshotFile(configPath);
+        const existingConfig = configSnapshot.content;
+        if (!configSnapshot.existed) {
           console.log('No existing configuration.yaml found');
         }
 
@@ -321,65 +394,36 @@ export async function POST(request: NextRequest) {
           console.log('Removed duplicate SpoolmanSync packages directive from configuration.yaml (issue #73 repair)');
         }
 
-        // Step 2: Detect current packages configuration style
+        // Step 2: Detect current packages configuration style and target path
         const packagesConfig = detectPackagesConfig(cleanedConfig);
         console.log(`Detected packages style: ${packagesConfig.style}`);
 
-        // Step 3: Determine package file path and write it
-        let packageFilePath: string;
+        let packageDirPath: string | null = null;
         if (packagesConfig.style === 'directory') {
-          const dirPath = `${haConfigPath}/${packagesConfig.directoryPath}`;
-          await fs.mkdir(dirPath, { recursive: true });
-          packageFilePath = `${dirPath}/spoolmansync.yaml`;
+          packageDirPath = `${haConfigPath}/${packagesConfig.directoryPath}`;
+          packageFilePath = `${packageDirPath}/spoolmansync.yaml`;
         } else if (packagesConfig.style === 'named') {
           packageFilePath = `${haConfigPath}/spoolmansync_package.yaml`;
         } else {
-          // No packages — we'll create the directory and add the directive
-          const dirPath = `${haConfigPath}/packages`;
-          await fs.mkdir(dirPath, { recursive: true });
-          packageFilePath = `${dirPath}/spoolmansync.yaml`;
+          // No packages: create the directory and add the directive
+          packageDirPath = `${haConfigPath}/packages`;
+          packageFilePath = `${packageDirPath}/spoolmansync.yaml`;
         }
 
-        let existingPackageContent: string | null = null;
-        try {
-          existingPackageContent = await fs.readFile(/*turbopackIgnore: true*/ packageFilePath, 'utf-8');
-        } catch {
-          existingPackageContent = null;
-        }
-
-        const packageContent = toPackageFileContent(config.configurationAdditions);
-        await fs.writeFile(packageFilePath, packageContent, 'utf-8');
-        console.log(`Wrote package file: ${packageFilePath}`);
-
-        // If the repair moved us out of the broken duplicate state, the old
-        // package file under packages/ is orphaned (that directory is no
-        // longer referenced). Best-effort cleanup so it can't confuse anyone.
-        const legacyPackageFile = `${haConfigPath}/packages/spoolmansync.yaml`;
-        if (repair.repaired && packageFilePath !== legacyPackageFile) {
-          try {
-            await fs.unlink(legacyPackageFile);
-            console.log('Removed orphaned package file from packages/ (issue #73 repair)');
-          } catch { /* already gone — fine */ }
-        }
-
-        // Step 4: Modify configuration.yaml if needed (scenarios A and C)
+        // Step 3: Compute configuration.yaml changes and fail loudly on any
+        // conflict BEFORE touching automations.yaml, packageFilePath, or secrets.yaml.
         let finalConfig = cleanedConfig;
         let configModified = cleanedConfig !== existingConfig; // true if legacy block was stripped or repaired
 
         if (packagesConfig.style === 'none') {
           // Scenario A: add packages directive. This REFUSES rather than
           // inserting a duplicate when an unrecognized packages: entry already
-          // exists (issue #73) — a loud error beats a silently broken setup.
+          // exists (issue #73).
           const directiveResult = addPackagesDirective(finalConfig);
           if (directiveResult.conflict) {
-            // Deliberately do NOT delete the package file that was just
-            // written: it is inert unless something includes it, and in
-            // split configs (homeassistant: !include ...) this exact path
-            // may already be loaded via an include this tool cannot see —
-            // deleting it would break a working setup.
             return NextResponse.json({
               error: `Cannot configure automatically: ${directiveResult.conflict}. ` +
-                `The package file was written to ${packageFilePath}; make sure your packages configuration loads that folder, ` +
+                `No configuration files were modified; configure a packages entry that loads ${packageFilePath}, ` +
                 'or share your configuration.yaml formatting at https://github.com/gibz104/SpoolmanSync/issues so detection can be improved.',
             }, { status: 400 });
           }
@@ -389,12 +433,9 @@ export async function POST(request: NextRequest) {
           // Scenario C: add spoolmansync entry under existing packages block
           const withEntry = addPackageEntry(finalConfig, packagesConfig);
           if (withEntry === finalConfig) {
-            // The entry could not be placed — refuse loudly instead of
-            // reporting success with a package HA will never load. The
-            // written package file is left in place (inert until included).
             return NextResponse.json({
               error: 'Cannot configure automatically: configuration.yaml has a packages: block SpoolmanSync could not add an entry to. ' +
-                `The package file was written to ${packageFilePath}; add "spoolmansync: !include spoolmansync_package.yaml" under your packages: block yourself, ` +
+                'No configuration files were modified; add "spoolmansync: !include spoolmansync_package.yaml" under your packages: block yourself, ' +
                 'or share your configuration.yaml formatting at https://github.com/gibz104/SpoolmanSync/issues so detection can be improved.',
             }, { status: 400 });
           }
@@ -402,17 +443,38 @@ export async function POST(request: NextRequest) {
           configModified = true;
         }
 
-        // Step 5: Write secrets.yaml when !secret mode is enabled (#110).
+        // Snapshot remaining target files before any writes.
+        automationsSnapshot = await snapshotFile(automationsPath);
+        if (!automationsSnapshot.existed) {
+          console.log('No existing automations.yaml found');
+        }
+        packageSnapshot = await snapshotFile(packageFilePath);
+
+        // Step 4: Write automations.yaml (preserves user-created automations)
+        const mergedAutomationsContent = mergeAutomations(automationsSnapshot.content, config.automationsYaml);
+        automationsWritten = true;
+        await fs.writeFile(automationsPath, mergedAutomationsContent, 'utf-8');
+        console.log('Wrote automations.yaml');
+
+        // Step 5: Write package file
+        if (packageDirPath) {
+          await fs.mkdir(packageDirPath, { recursive: true });
+        }
+        const packageContent = toPackageFileContent(config.configurationAdditions);
+        packageWritten = true;
+        await fs.writeFile(/*turbopackIgnore: true*/ packageFilePath, packageContent, 'utf-8');
+        console.log(`Wrote package file: ${packageFilePath}`);
+
+        // Step 6: Write secrets.yaml when !secret mode is enabled (#110).
         // Never write a secrets.yaml.bak file (it could sit outside .gitignore);
         // keep the original contents in memory for rollback if checkConfig fails.
-        let secretsWritten = false;
-        if (useSecrets) {
-          if (secretsExisted) {
+        if (useSecrets && secretsSnapshot) {
+          secretsWritten = true;
+          if (secretsSnapshot.existed) {
             await fs.writeFile(secretsPath, nextSecretsContent, 'utf-8');
           } else {
             await fs.writeFile(secretsPath, nextSecretsContent, { encoding: 'utf-8', mode: 0o600 });
           }
-          secretsWritten = true;
           console.log('Updated secrets.yaml');
         }
 
@@ -421,142 +483,147 @@ export async function POST(request: NextRequest) {
           await fs.writeFile(`${configPath}.bak`, existingConfig, 'utf-8');
           console.log('Backed up configuration.yaml to configuration.yaml.bak');
 
+          configWritten = true;
           await fs.writeFile(configPath, finalConfig, 'utf-8');
           console.log('Wrote modified configuration.yaml');
         }
 
         if (configModified || secretsWritten) {
-          // Validate configuration via HA API
+          // Validate configuration via HA API.
+          // Keep try/catch narrowly around checkConfig() alone so rollback errors
+          // are never caught as an unsupported check_config endpoint.
+          let checkResult: Awaited<ReturnType<typeof haClient.checkConfig>> | null = null;
           try {
-            const checkResult = await haClient.checkConfig();
+            checkResult = await haClient.checkConfig();
+          } catch (validationError) {
+            console.warn('Could not validate configuration (HA may not support check_config):', validationError);
+            // Continue anyway: the config was written and backed up
+          }
+
+          if (checkResult) {
             if (checkResult.result === 'invalid') {
               console.error('Configuration validation failed:', checkResult.errors);
-
-              if (configModified) {
-                await fs.writeFile(configPath, existingConfig, 'utf-8');
-                console.log('Reverted configuration.yaml from backup');
+              const rollbackFailures = await rollback();
+              if (rollbackFailures.length > 0) {
+                return NextResponse.json({
+                  error: `Configuration validation failed and some files could not be restored (${rollbackFailures.join(', ')}). Error: ${checkResult.errors}`,
+                }, { status: 500 });
               }
-
-              if (existingPackageContent !== null) {
-                await fs.writeFile(packageFilePath, existingPackageContent, 'utf-8');
-              } else {
-                try { await fs.unlink(packageFilePath); } catch { /* ignore */ }
-              }
-
-              if (secretsWritten) {
-                if (secretsExisted) {
-                  await fs.writeFile(secretsPath, existingSecrets, 'utf-8');
-                } else {
-                  try { await fs.unlink(secretsPath); } catch { /* ignore */ }
-                }
-                console.log('Reverted secrets.yaml');
-              }
-
               return NextResponse.json({
                 error: `Configuration validation failed. Previous configuration files have been restored. Error: ${checkResult.errors}`,
               }, { status: 400 });
             }
             console.log('Configuration validated successfully');
-          } catch (validationError) {
-            console.warn('Could not validate configuration (HA may not support check_config):', validationError);
-            // Continue anyway — the config was written and backed up
           }
         }
 
-        // YAML-configured entities (rest_command, and removing the old usage
-        // helpers) require a restart to take effect - automation.reload is not sufficient.
-        // In embedded mode, restart automatically (dedicated HA instance, nothing else running).
-        // In addon mode, let the user decide when to restart (other integrations may be affected).
-        if (isEmbeddedMode()) {
+        // If the repair moved us out of the broken duplicate state, the old
+        // package file under packages/ is orphaned (that directory is no
+        // longer referenced). Best-effort cleanup after validation passes.
+        const legacyPackageFile = `${haConfigPath}/packages/spoolmansync.yaml`;
+        if (repair.repaired && packageFilePath !== legacyPackageFile) {
           try {
-            console.log('Restarting Home Assistant to load new configuration...');
-            await haClient.callService('homeassistant', 'restart', {});
-            console.log('HA restart initiated');
-          } catch {
-            console.log('HA restart initiated (connection dropped as expected)');
-          }
+            await fs.unlink(legacyPackageFile);
+            console.log('Removed orphaned package file from packages/ (issue #73 repair)');
+          } catch { /* already gone - fine */ }
         }
-
-        // Register one automation record per printer
-        const currentAutomationIds: string[] = [];
-        for (const printer of printers) {
-          const prefix = printer.prefix;
-          const printerTrayIds: string[] = [];
-          for (const ams of printer.ams_units) {
-            for (const tray of ams.trays) {
-              printerTrayIds.push(tray.entity_id);
-            }
-          }
-          for (const extSpool of printer.external_spools) {
-            printerTrayIds.push(extSpool.entity_id);
-          }
-
-          const automationId = `spoolmansync_update_spool_${prefix}`;
-          currentAutomationIds.push(automationId);
-
-          await prisma.automation.upsert({
-            where: { haAutomationId: automationId },
-            create: {
-              haAutomationId: automationId,
-              trayId: printerTrayIds.join(','),
-              printerId: printer.name,
-            },
-            update: {
-              trayId: printerTrayIds.join(','),
-              printerId: printer.name,
-            },
-          });
-        }
-
-        // Clean up stale automation records for printers no longer present
-        const staleRecords = await prisma.automation.findMany({
-          where: {
-            haAutomationId: { startsWith: 'spoolmansync_update_spool_' },
-            NOT: { haAutomationId: { in: currentAutomationIds } },
-          },
-        });
-        if (staleRecords.length > 0) {
-          await prisma.automation.deleteMany({
-            where: { id: { in: staleRecords.map(r => r.id) } },
-          });
-          console.log(`Cleaned up ${staleRecords.length} stale automation record(s)`);
-        }
-
-        // Token-carrying automations have been written and HA (re)started — begin
-        // enforcing the webhook secret now that the applied automations carry it.
-        await enableWebhookAuth();
-
-        const allTrayIds = printers.flatMap(p => [
-          ...p.ams_units.flatMap(ams => ams.trays.map(t => t.entity_id)),
-          ...p.external_spools.map(es => es.entity_id),
-        ]);
-
-        await createActivityLog({
-          type: 'automation_created',
-          message: `Auto-configured SpoolmanSync for ${config.printerCount} printer(s), ${config.trayCount} tray(s)`,
-          details: { printers: printers.map(p => p.name), trayIds: allTrayIds },
-        });
-
-        await logMissingEntities(config.missingEntities);
-
-        const addonMode = isAddonMode();
-        return NextResponse.json({
-          success: true,
-          printerCount: config.printerCount,
-          trayCount: config.trayCount,
-          missingEntities: config.missingEntities,
-          needsRestart: addonMode,
-          message: addonMode
-            ? `Configuration written for ${config.printerCount} printer(s), ${config.trayCount} tray(s). Home Assistant restart required to apply changes.`
-            : `Configured ${config.trayCount} trays successfully. HA is restarting to apply changes.`,
-        });
-
       } catch (writeError) {
         console.error('Failed to write HA config files:', writeError);
+        if (configWritten || packageWritten || secretsWritten || automationsWritten) {
+          await rollback();
+        }
         return NextResponse.json({
           error: `Failed to write configuration files: ${writeError instanceof Error ? writeError.message : 'Unknown error'}`,
         }, { status: 500 });
       }
+
+      // YAML-configured entities (rest_command, and removing the old usage
+      // helpers) require a restart to take effect - automation.reload is not sufficient.
+      // In embedded mode, restart automatically (dedicated HA instance, nothing else running).
+      // In addon mode, let the user decide when to restart (other integrations may be affected).
+      if (isEmbeddedMode()) {
+        try {
+          console.log('Restarting Home Assistant to load new configuration...');
+          await haClient.callService('homeassistant', 'restart', {});
+          console.log('HA restart initiated');
+        } catch {
+          console.log('HA restart initiated (connection dropped as expected)');
+        }
+      }
+
+      // Register one automation record per printer
+      const currentAutomationIds: string[] = [];
+      for (const printer of printers) {
+        const prefix = printer.prefix;
+        const printerTrayIds: string[] = [];
+        for (const ams of printer.ams_units) {
+          for (const tray of ams.trays) {
+            printerTrayIds.push(tray.entity_id);
+          }
+        }
+        for (const extSpool of printer.external_spools) {
+          printerTrayIds.push(extSpool.entity_id);
+        }
+
+        const automationId = `spoolmansync_update_spool_${prefix}`;
+        currentAutomationIds.push(automationId);
+
+        await prisma.automation.upsert({
+          where: { haAutomationId: automationId },
+          create: {
+            haAutomationId: automationId,
+            trayId: printerTrayIds.join(','),
+            printerId: printer.name,
+          },
+          update: {
+            trayId: printerTrayIds.join(','),
+            printerId: printer.name,
+          },
+        });
+      }
+
+      // Clean up stale automation records for printers no longer present
+      const staleRecords = await prisma.automation.findMany({
+        where: {
+          haAutomationId: { startsWith: 'spoolmansync_update_spool_' },
+          NOT: { haAutomationId: { in: currentAutomationIds } },
+        },
+      });
+      if (staleRecords.length > 0) {
+        await prisma.automation.deleteMany({
+          where: { id: { in: staleRecords.map(r => r.id) } },
+        });
+        console.log(`Cleaned up ${staleRecords.length} stale automation record(s)`);
+      }
+
+      // Token-carrying automations have been written and HA (re)started: begin
+      // enforcing the webhook secret now that the applied automations carry it.
+      await enableWebhookAuth();
+
+      const allTrayIds = printers.flatMap(p => [
+        ...p.ams_units.flatMap(ams => ams.trays.map(t => t.entity_id)),
+        ...p.external_spools.map(es => es.entity_id),
+      ]);
+
+      await createActivityLog({
+        type: 'automation_created',
+        message: `Auto-configured SpoolmanSync for ${config.printerCount} printer(s), ${config.trayCount} tray(s)`,
+        details: { printers: printers.map(p => p.name), trayIds: allTrayIds },
+      });
+
+      await logMissingEntities(config.missingEntities);
+
+      const addonMode = isAddonMode();
+      return NextResponse.json({
+        success: true,
+        printerCount: config.printerCount,
+        trayCount: config.trayCount,
+        missingEntities: config.missingEntities,
+        needsRestart: addonMode,
+        message: addonMode
+          ? `Configuration written for ${config.printerCount} printer(s), ${config.trayCount} tray(s). Home Assistant restart required to apply changes.`
+          : `Configured ${config.trayCount} trays successfully. HA is restarting to apply changes.`,
+      });
     }
 
     if (action === 'restart-ha') {

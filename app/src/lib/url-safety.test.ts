@@ -39,7 +39,9 @@ describe('parseServiceUrl', () => {
   it('refuses anything else', () => {
     for (const input of ['homeassistant.local:8123', '192.168.1.5:7912', 'javascript:alert(1)', 'file:///etc/passwd',
       'ftp://spoolman', 'data:text/plain,x', 'http://', '', '   ', 'http://' + 'a'.repeat(2050),
-      'http://spoolman:7912/foo?bar=1', 'http://spoolman:7912/foo#frag', 'http://spoolman:7912/foo?']) {
+      'http://spoolman:7912/foo?bar=1', 'http://spoolman:7912/foo#frag', 'http://spoolman:7912/foo?',
+      'http://192.168.1.5:3000/api/webhook"\n  evil: true', 'http://192.168.1.5:3000/api/a b',
+      'http://192.168.1.5:3000/api/a\\b']) {
       expect(parseServiceUrl(input), input.slice(0, 40)).toBeNull();
     }
     for (const input of [null, undefined, 42, { url: 'http://x' }]) expect(parseServiceUrl(input)).toBeNull();
@@ -56,19 +58,33 @@ describe('parseWebhookUrl and maskWebhookUrl', () => {
     );
   });
 
-  it('blocks loopback, link-local, supervisor, fragments, and embedded credentials', () => {
+  it('blocks loopback, link-local, supervisor, hassio, trailing-dot, IPv4-mapped IPv6, fragments, and embedded credentials', () => {
     for (const input of [
       'http://127.0.0.1:8123/api',
       'http://localhost:3000/api/settings',
+      'http://localhost./api/settings',
+      'http://localhost../api/settings',
+      'http://sub.localhost./api/settings',
       'http://[::1]:3000/test',
       'http://169.254.169.254/latest/meta-data/',
       'http://supervisor/core/api',
+      'http://supervisor./core/api',
+      'http://hassio/core/api',
+      'http://hassio./core/api',
+      'http://[::ffff:0.1.2.3]/test',
+      'http://[::ffff:0.0.0.0]/test',
+      'http://[::ffff:0.255.255.255]/test',
+      'http://[::ffff:127.0.0.1]/test',
+      'http://[::ffff:169.254.169.254]/test',
       'https://user:pass@ntfy.sh/topic',
       'https://discord.com/api/webhooks/1/2#frag',
       'file:///etc/passwd',
     ]) {
       expect(parseWebhookUrl(input), input).toBeNull();
     }
+    // Non-loopback/non-0.0.0.0/8 IPv4-mapped IPv6 addresses remain allowed.
+    expect(parseWebhookUrl('http://[::ffff:192.168.1.20]/hook')).toBe('http://[::ffff:192.168.1.20]/hook');
+    expect(parseWebhookUrl('http://[::ffff:1.2.3.4]/hook')).toBe('http://[::ffff:1.2.3.4]/hook');
   });
 
   it('masks secret webhook path and query segments', () => {

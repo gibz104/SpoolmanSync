@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import prisma from '@/lib/db';
 import { SpoolmanClient } from '@/lib/api/spoolman';
+import { parseJsonObject } from '@/lib/url-safety';
 
 /**
  * Look up a log entry and ensure it is a usage event. Only 'spool_usage' rows
@@ -53,7 +54,9 @@ export async function GET(request: NextRequest) {
       };
     } else if (filter === 'errors') {
       where = {
-        type: 'error',
+        type: {
+          in: ['error', 'usage_attention'],
+        },
       };
     }
     // 'all' filter shows everything
@@ -91,8 +94,12 @@ export async function GET(request: NextRequest) {
  */
 export async function PATCH(request: NextRequest) {
   try {
-    const body = await request.json();
-    const id = (body.id ?? '').toString();
+    const parsed = await parseJsonObject(request);
+    if (!parsed.ok) {
+      return NextResponse.json({ error: parsed.error }, { status: 400 });
+    }
+    const body = parsed.data;
+    const id = typeof body.id === 'string' ? body.id : '';
     const usedWeight = body.usedWeight;
     if (!id) {
       return NextResponse.json({ error: 'A log id is required' }, { status: 400 });
@@ -144,8 +151,12 @@ export async function PATCH(request: NextRequest) {
  */
 export async function DELETE(request: NextRequest) {
   try {
-    const body = await request.json();
-    const id = (body.id ?? '').toString();
+    const parsed = await parseJsonObject(request);
+    if (!parsed.ok) {
+      return NextResponse.json({ error: parsed.error }, { status: 400 });
+    }
+    const body = parsed.data;
+    const id = typeof body.id === 'string' ? body.id : '';
     if (!id) {
       return NextResponse.json({ error: 'A log id is required' }, { status: 400 });
     }

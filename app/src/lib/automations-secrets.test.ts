@@ -15,6 +15,7 @@ import type { HAPrinter } from './api/homeassistant';
  */
 
 let tmpRoot = '';
+let writeFileHook: ((path: string) => void) | null = null;
 const redirectPath = (p: string) =>
   p.startsWith('/config/') || p === '/config'
     ? join(tmpRoot, p.slice('/config'.length))
@@ -32,7 +33,11 @@ vi.mock('fs/promises', async () => {
   return {
     ...actual,
     readFile: (path: string, ...rest: unknown[]) => (actual.readFile as (...a: unknown[]) => unknown)(redirectPath(path), ...rest),
-    writeFile: (path: string, ...rest: unknown[]) => (actual.writeFile as (...a: unknown[]) => unknown)(redirectPath(path), ...rest),
+    lstat: (path: string, ...rest: unknown[]) => (actual.lstat as (...a: unknown[]) => unknown)(redirectPath(path), ...rest),
+    writeFile: async (path: string, ...rest: unknown[]) => {
+      writeFileHook?.(path);
+      return (actual.writeFile as (...a: unknown[]) => unknown)(redirectPath(path), ...rest);
+    },
     mkdir: (path: string, ...rest: unknown[]) => (actual.mkdir as (...a: unknown[]) => unknown)(redirectPath(path), ...rest),
     unlink: (path: string) => actual.unlink(redirectPath(path)),
   };
@@ -74,6 +79,7 @@ async function post(body: Record<string, unknown>) {
 
 beforeEach(async () => {
   tmpRoot = mkdtempSync(join(tmpdir(), 'spoolmansync-secrets-'));
+  writeFileHook = null;
   await prisma.settings.deleteMany();
   await prisma.automation.deleteMany();
   await prisma.activityLog.deleteMany();
@@ -155,5 +161,134 @@ describe('/api/automations !secret support (#110)', () => {
     expect(res.status).toBe(400);
     expect(res.body.error).toContain('multiple spoolmansync_token');
     await expect(realFs.access(join(tmpRoot, 'packages', 'spoolmansync.yaml'))).rejects.toThrow();
+  });
+
+  it('gates discover action to external mode and rejects invalid/injectable webhookUrl values', async () => {
+    isAddonMode.mockReturnValue(true);
+    const addonRes = await post({ action: 'discover', webhookUrl: 'http://192.168.1.5:3000/api/webhook' });
+    expect(addonRes.status).toBe(400);
+
+    isAddonMode.mockReturnValue(false);
+    isEmbeddedMode.mockReturnValue(true);
+    const embeddedRes = await post({ action: 'discover', webhookUrl: 'http://192.168.1.5:3000/api/webhook' });
+    expect(embeddedRes.status).toBe(400);
+
+    isEmbeddedMode.mockReturnValue(false);
+    for (const badUrl of [
+      '',
+      'not-a-url',
+      'ftp://192.168.1.5:3000/api/webhook',
+      'http://192.168.1.5:3000/api/webhook"\n  evil: true',
+      'http://192.168.1.5:3000/api/webhook\nfoo: bar',
+    ]) {
+      const res = await post({ action: 'discover', webhookUrl: badUrl });
+      expect(res.status, badUrl).toBe(400);
+    }
+  });
+
+  it('rolls back all four mutated files (configuration, package, secrets, and automations) when checkConfig fails', async () => {
+    isAddonMode.mockReturnValue(true);
+    const origConfig = 'default_config:\n';
+    const origAutomations = "- id: 'user_auto'\n  alias: User\n  triggers: []\n  actions: []\n";
+    await realFs.writeFile(join(tmpRoot, 'configuration.yaml'), origConfig);
+    await realFs.writeFile(join(tmpRoot, 'automations.yaml'), origAutomations);
+    checkConfig.mockResolvedValue({ result: 'invalid', errors: 'Invalid config' });
+
+    const res = await post({ action: 'auto-configure', useSecrets: true });
+    expect(res.status).toBe(400);
+    expect(res.body.error).toContain('Configuration validation failed');
+
+    expect(await realFs.readFile(join(tmpRoot, 'configuration.yaml'), 'utf-8')).toBe(origConfig);
+    expect(await realFs.readFile(join(tmpRoot, 'automations.yaml'), 'utf-8')).toBe(origAutomations);
+    await expect(realFs.access(join(tmpRoot, 'packages', 'spoolmansync.yaml'))).rejects.toThrow();
+    await expect(realFs.access(join(tmpRoot, 'secrets.yaml'))).rejects.toThrow();
+  });
+
+  it('never reports HTTP 200 when a rollback write fails after checkConfig invalid, and still reverts other files', async () => {
+    isAddonMode.mockReturnValue(true);
+    const origConfig = 'default_config:\n';
+    const origAutomations = "- id: 'user_auto'\n  alias: User\n  triggers: []\n  actions: []\n";
+    await realFs.writeFile(join(tmpRoot, 'configuration.yaml'), origConfig);
+    await realFs.writeFile(join(tmpRoot, 'automations.yaml'), origAutomations);
+    await realFs.writeFile(join(tmpRoot, 'secrets.yaml'), 'other_secret: "keep"\n');
+    checkConfig.mockResolvedValue({ result: 'invalid', errors: 'Invalid config' });
+
+    let configWriteCount = 0;
+    writeFileHook = (path) => {
+      if (path === '/config/configuration.yaml') {
+        configWriteCount++;
+        // Succeed on initial write, fail on rollback write.
+        if (configWriteCount === 2) {
+          throw new Error('EIO: disk full during rollback');
+        }
+      }
+    };
+
+    const res = await post({ action: 'auto-configure', useSecrets: true });
+    expect(res.status).toBe(500);
+    expect(res.body.error).toContain('configuration.yaml');
+    // Per-file try/catch ensured the remaining files were still reverted.
+    expect(await realFs.readFile(join(tmpRoot, 'automations.yaml'), 'utf-8')).toBe(origAutomations);
+    expect(await realFs.readFile(join(tmpRoot, 'secrets.yaml'), 'utf-8')).toBe('other_secret: "keep"\n');
+    await expect(realFs.access(join(tmpRoot, 'packages', 'spoolmansync.yaml'))).rejects.toThrow();
+  });
+
+  it('rolls back already-mutated files when a subsequent write fails', async () => {
+    isAddonMode.mockReturnValue(true);
+    const origAutomations = "- id: 'user_auto'\n  alias: User\n  triggers: []\n  actions: []\n";
+    await realFs.writeFile(join(tmpRoot, 'configuration.yaml'), 'homeassistant:\n  packages: !include_dir_named packages\n');
+    await realFs.writeFile(join(tmpRoot, 'automations.yaml'), origAutomations);
+
+    writeFileHook = (path) => {
+      if (path === '/config/secrets.yaml') {
+        throw new Error('EACCES: read-only secrets');
+      }
+    };
+
+    const res = await post({ action: 'auto-configure', useSecrets: true });
+    expect(res.status).toBe(500);
+    expect(await realFs.readFile(join(tmpRoot, 'automations.yaml'), 'utf-8')).toBe(origAutomations);
+    await expect(realFs.access(join(tmpRoot, 'packages', 'spoolmansync.yaml'))).rejects.toThrow();
+  });
+
+  it('never unlinks a dangling secrets.yaml symlink on rollback (checkConfig failure or write failure)', async () => {
+    isAddonMode.mockReturnValue(true);
+    await realFs.writeFile(join(tmpRoot, 'configuration.yaml'), 'homeassistant:\n  packages: !include_dir_named packages\n');
+
+    // Case 1: dangling symlink whose parent directory exists (writeFile succeeds, checkConfig fails).
+    const symlinkPath = join(tmpRoot, 'secrets.yaml');
+    await realFs.symlink(join(tmpRoot, 'missing-target.yaml'), symlinkPath);
+    checkConfig.mockResolvedValue({ result: 'invalid', errors: 'Bad secret' });
+
+    const res1 = await post({ action: 'auto-configure', useSecrets: true });
+    expect(res1.status).toBe(400);
+    const stat1 = await realFs.lstat(symlinkPath);
+    expect(stat1.isSymbolicLink()).toBe(true);
+
+    // Case 2: dangling symlink whose parent directory does not exist (writeFile throws ENOENT).
+    await realFs.unlink(symlinkPath);
+    await realFs.symlink(join(tmpRoot, 'no-such-dir', 'secrets.yaml'), symlinkPath);
+    checkConfig.mockResolvedValue({ result: 'valid', errors: null });
+
+    const res2 = await post({ action: 'auto-configure', useSecrets: true });
+    expect(res2.status).toBe(500);
+    const stat2 = await realFs.lstat(symlinkPath);
+    expect(stat2.isSymbolicLink()).toBe(true);
+    await expect(realFs.access(join(tmpRoot, 'packages', 'spoolmansync.yaml'))).rejects.toThrow();
+  });
+
+  it('refuses split-config conflicts BEFORE writing automations, package, or secrets files', async () => {
+    isAddonMode.mockReturnValue(true);
+    await realFs.writeFile(join(tmpRoot, 'configuration.yaml'), 'homeassistant: !include ha_settings.yaml\n');
+
+    const res = await post({ action: 'auto-configure', useSecrets: true });
+    expect(res.status).toBe(400);
+    expect(res.body.error).toContain('Cannot configure automatically');
+    expect(res.body.error).not.toMatch(/[—–]/);
+
+    // Neither automations.yaml, nor a package referencing !secret spoolmansync_token, nor secrets.yaml was written.
+    await expect(realFs.access(join(tmpRoot, 'automations.yaml'))).rejects.toThrow();
+    await expect(realFs.access(join(tmpRoot, 'packages', 'spoolmansync.yaml'))).rejects.toThrow();
+    await expect(realFs.access(join(tmpRoot, 'secrets.yaml'))).rejects.toThrow();
   });
 });

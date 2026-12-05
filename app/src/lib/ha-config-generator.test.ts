@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { parse as parseYaml } from 'yaml';
-import { generateHAConfig, mergeAutomations, stripSpoolmanSyncConfig, upsertSecretEntry, HA_SECRET_KEY } from './ha-config-generator';
+import { generateHAConfig, mergeAutomations, stripSpoolmanSyncConfig, upsertSecretEntry, addPackagesDirective, HA_SECRET_KEY } from './ha-config-generator';
 import type { HAPrinter } from './api/homeassistant';
 
 function bambuPrinter(): HAPrinter {
@@ -145,6 +145,92 @@ describe('upsertSecretEntry (#110)', () => {
     expect(upsertSecretEntry('spoolmansync_token: >\n  old\n', HA_SECRET_KEY, 'x').conflict).toMatch(/multi-line/);
     expect(upsertSecretEntry('spoolmansync_token: "a"\nspoolmansync_token: "b"\n', HA_SECRET_KEY, 'x').conflict).toMatch(/multiple/);
     expect(upsertSecretEntry('- item1\n- item2\n', HA_SECRET_KEY, 'x').conflict).toMatch(/mapping/);
+  });
+
+  it('updates quoted keys in place and ignores keys with extra colon suffixes', () => {
+    const dq = upsertSecretEntry('"spoolmansync_token": "old"\nother: "1"\n', HA_SECRET_KEY, 'new1');
+    expect(dq.conflict).toBeNull();
+    expect(parseYaml(dq.content)).toEqual({ spoolmansync_token: 'new1', other: '1' });
+
+    const sq = upsertSecretEntry("'spoolmansync_token': 'old'\nother: '1'\n", HA_SECRET_KEY, 'new2');
+    expect(sq.conflict).toBeNull();
+    expect(parseYaml(sq.content)).toEqual({ spoolmansync_token: 'new2', other: '1' });
+
+    const colonSuffix = upsertSecretEntry('spoolmansync_token:foo: "keep"\n', HA_SECRET_KEY, 'new3');
+    expect(colonSuffix.conflict).toBeNull();
+    expect(parseYaml(colonSuffix.content)).toEqual({ 'spoolmansync_token:foo': 'keep', spoolmansync_token: 'new3' });
+
+    // Mixed quoted + unquoted duplicate keys are refused.
+    expect(
+      upsertSecretEntry('spoolmansync_token: "a"\n"spoolmansync_token": "b"\n', HA_SECRET_KEY, 'x').conflict
+    ).toMatch(/multiple/);
+  });
+
+  it('allows leading document-start marker and values containing # or column-0 comments after key', () => {
+    const withDocStart = upsertSecretEntry('---\nother: "keep"\n', HA_SECRET_KEY, 'tok');
+    expect(withDocStart.conflict).toBeNull();
+    expect(parseYaml(withDocStart.content)).toEqual({ other: 'keep', spoolmansync_token: 'tok' });
+
+    const withHashInValue = upsertSecretEntry('spoolmansync_token: "abc#def"\n# col-0 comment\nother: "1"\n', HA_SECRET_KEY, 'fresh');
+    expect(withHashInValue.conflict).toBeNull();
+    expect(withHashInValue.content).toContain('# col-0 comment');
+    expect(parseYaml(withHashInValue.content)).toEqual({ spoolmansync_token: 'fresh', other: '1' });
+
+    const withSingleQuotedHash = upsertSecretEntry("spoolmansync_token: 'it''s#ok' # trailing\n", HA_SECRET_KEY, 'fresh2');
+    expect(withSingleQuotedHash.conflict).toBeNull();
+    expect(parseYaml(withSingleQuotedHash.content)).toEqual({ spoolmansync_token: 'fresh2' });
+  });
+
+  it('refuses YAML document-end markers, multi-doc files, and non-mapping top-level lines', () => {
+    for (const bad of [
+      'other: "1"\n...\n',
+      '...\n',
+      'other: "1"\n... # end\n',
+      'other: "1"\n---\nsecond: "2"\n',
+      'bare_scalar\n',
+      '!include extra_secrets.yaml\n',
+      '- key: val\n',
+      '{a: 1}\n',
+      '[1, 2]\n',
+      'foo # bar: baz\n',
+      '  indented_root: "1"\n',
+    ]) {
+      const res = upsertSecretEntry(bad, HA_SECRET_KEY, 'x');
+      expect(res.conflict, bad).not.toBeNull();
+      expect(res.content, bad).toBe(bad);
+    }
+  });
+
+  it('refuses all block scalar headers, unclosed quotes, and indented continuations including indented # lines', () => {
+    for (const bad of [
+      'spoolmansync_token: |\n  old\n',
+      'spoolmansync_token: |-\n  old\n',
+      'spoolmansync_token: |+\n  old\n',
+      'spoolmansync_token: |2\n  old\n',
+      'spoolmansync_token: |-2\n  old\n',
+      'spoolmansync_token: |2-\n  old\n',
+      'spoolmansync_token: >2+\n  old\n',
+      'spoolmansync_token: >+2 # comment\n  old\n',
+      'spoolmansync_token: |2-\n',
+      'spoolmansync_token: "unclosed\n',
+      'spoolmansync_token: "escaped\\"\n',
+      "spoolmansync_token: 'unclosed\n",
+      "spoolmansync_token: 'escaped''\n",
+      'spoolmansync_token: |\n  # hash inside block scalar\nother: "1"\n',
+      'spoolmansync_token:\n  # indented hash line\nother: "1"\n',
+      'spoolmansync_token: "old"\n  # indented comment\nother: "1"\n',
+      'spoolmansync_token:\n# col-0 comment\n  nested: "val"\n',
+    ]) {
+      const res = upsertSecretEntry(bad, HA_SECRET_KEY, 'x');
+      expect(res.conflict, bad).toMatch(/multi-line/);
+      expect(res.content, bad).toBe(bad);
+    }
+  });
+
+  it('addPackagesDirective conflict messages do not contain em or en dashes', () => {
+    const res = addPackagesDirective('homeassistant: !include ha_settings.yaml\n');
+    expect(res.conflict).not.toBeNull();
+    expect(res.conflict).not.toMatch(/[—–]/);
   });
 });
 

@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { HomeAssistantClient, filterNonPrinterBambuEntries } from '@/lib/api/homeassistant';
 import prisma from '@/lib/db';
 import { refreshUsagePrinters } from '@/lib/usage/tracker';
-import { isPathSegment } from '@/lib/url-safety';
+import { isPathSegment, parseJsonObject } from '@/lib/url-safety';
 
 const SUPPORTED_DOMAINS = ['bambu_lab', 'ha_creality_ws'] as const;
 type PrinterDomain = typeof SUPPORTED_DOMAINS[number];
@@ -110,17 +110,24 @@ export async function GET() {
  */
 export async function POST(request: NextRequest) {
   try {
+    const parsed = await parseJsonObject(request);
+    if (!parsed.ok) {
+      return NextResponse.json({ error: parsed.error }, { status: 400 });
+    }
+    const body = parsed.data;
+    const { action, flowId, userInput, entryId, domain } = body;
+
     const client = await HomeAssistantClient.fromConnection();
     if (!client) {
       return NextResponse.json({ error: 'Home Assistant not connected' }, { status: 400 });
     }
 
-    const body = await request.json();
-    const { action, flowId, userInput, entryId, domain } = body;
-
     switch (action) {
       case 'start': {
-        const targetDomain: PrinterDomain = SUPPORTED_DOMAINS.includes(domain) ? domain : 'bambu_lab';
+        const targetDomain: PrinterDomain =
+          typeof domain === 'string' && (SUPPORTED_DOMAINS as readonly string[]).includes(domain)
+            ? (domain as PrinterDomain)
+            : 'bambu_lab';
         try {
           const result = await client.startConfigFlow(targetDomain);
           return NextResponse.json(result);
@@ -141,7 +148,10 @@ export async function POST(request: NextRequest) {
         if (!isPathSegment(flowId)) {
           return NextResponse.json({ error: 'A valid flowId is required' }, { status: 400 });
         }
-        const result = await client.continueConfigFlow(flowId, userInput || {});
+        if (userInput !== undefined && (typeof userInput !== 'object' || userInput === null || Array.isArray(userInput))) {
+          return NextResponse.json({ error: 'userInput must be an object' }, { status: 400 });
+        }
+        const result = await client.continueConfigFlow(flowId, (userInput as Record<string, unknown>) || {});
         // A printer added: track its usage now, not at the next rediscovery.
         if (result.type === 'create_entry') refreshUsagePrinters();
         return NextResponse.json(result);
@@ -156,7 +166,7 @@ export async function POST(request: NextRequest) {
       }
 
       case 'unhide': {
-        if (!entryId) {
+        if (typeof entryId !== 'string' || !entryId) {
           return NextResponse.json({ error: 'entryId required' }, { status: 400 });
         }
         const hidden = await getHiddenPrinters();
@@ -186,10 +196,13 @@ export async function POST(request: NextRequest) {
  */
 export async function DELETE(request: NextRequest) {
   try {
-    const body = await request.json();
-    const { entryId } = body;
+    const parsed = await parseJsonObject(request);
+    if (!parsed.ok) {
+      return NextResponse.json({ error: parsed.error }, { status: 400 });
+    }
+    const { entryId } = parsed.data;
 
-    if (!entryId) {
+    if (typeof entryId !== 'string' || !entryId) {
       return NextResponse.json({ error: 'entryId required' }, { status: 400 });
     }
 

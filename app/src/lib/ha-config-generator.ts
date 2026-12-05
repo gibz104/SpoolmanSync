@@ -172,7 +172,7 @@ ${trayEntityIds.map(id => `        - ${id}`).join('\n')}
   variables:
     tray_entity_id: "{{ trigger.entity_id }}"
 ${creality
-    ? `    # Material-type code, logged for diagnostics only — never a spool serial.
+    ? `    # Material-type code, logged for diagnostics only, never a spool serial.
     material_code: "{{ state_attr(trigger.entity_id, 'rfid') | default('') }}"`
     : `    tray_uuid: "{{ state_attr(trigger.entity_id, 'tray_uuid') | default('') }}"`}
     name: "{{ state_attr(trigger.entity_id, 'name') | default('') }}"
@@ -228,7 +228,7 @@ function configurationAdditions(
 # REST command the tray-change automations use to notify SpoolmanSync
 rest_command:
   spoolmansync_tray_change:
-    url: "${webhookUrl}"
+    url: ${JSON.stringify(webhookUrl)}
     method: POST
     headers:
       Content-Type: "application/json"${secretHeader}
@@ -451,7 +451,7 @@ export function addPackagesDirective(configContent: string): AddDirectiveResult 
     if (value) {
       return {
         content: configContent,
-        conflict: `configuration.yaml has "homeassistant: ${value}" — its settings live in another file, so SpoolmanSync cannot add a packages entry under it automatically`,
+        conflict: `configuration.yaml has "homeassistant: ${value}"; its settings live in another file, so SpoolmanSync cannot add a packages entry under it automatically`,
       };
     }
 
@@ -604,7 +604,7 @@ export function toPackageFileContent(configurationAdditions: string): string {
     }
   }
 
-  return '# SpoolmanSync package — auto-generated, do not edit manually\n' +
+  return '# SpoolmanSync package (auto-generated, do not edit manually)\n' +
     lines.slice(firstKeyIndex).join('\n');
 }
 
@@ -615,11 +615,71 @@ export interface UpsertSecretResult {
 }
 
 /**
+ * Whether a non-empty, non-comment column-0 line is a YAML mapping entry
+ * (plain, double-quoted, or single-quoted key followed by `:` and whitespace/EOL).
+ */
+function isTopLevelMappingEntry(line: string): boolean {
+  if (line.startsWith('"')) {
+    return /^"(?:[^"\\]|\\.)*"\s*:(?:\s|$)/.test(line);
+  }
+  if (line.startsWith("'")) {
+    return /^'(?:[^']|'')*'\s*:(?:\s|$)/.test(line);
+  }
+  if (/^(?:[-?:](?:\s|$)|[,\[\]{}#&*!|>%@`])/.test(line)) {
+    return false;
+  }
+  const colonMatch = /:(?:\s|$)/.exec(line);
+  if (!colonMatch || colonMatch.index === 0) return false;
+  const keyPart = line.slice(0, colonMatch.index);
+  return !/\s#/.test(keyPart);
+}
+
+/**
+ * Whether a scalar value starting with `"` or `'` on a mapping line is unclosed
+ * (i.e. spans multiple lines or has unexpected trailing content after the quote).
+ */
+function hasUnclosedQuote(rawRest: string): boolean {
+  const trimmed = rawRest.trimStart();
+  if (trimmed.startsWith('"')) {
+    let i = 1;
+    while (i < trimmed.length) {
+      if (trimmed[i] === '\\') {
+        i += 2;
+        continue;
+      }
+      if (trimmed[i] === '"') {
+        const after = trimmed.slice(i + 1);
+        return !/^(?:\s*|\s+#.*)$/.test(after);
+      }
+      i++;
+    }
+    return true;
+  }
+  if (trimmed.startsWith("'")) {
+    let i = 1;
+    while (i < trimmed.length) {
+      if (trimmed[i] === "'") {
+        if (trimmed[i + 1] === "'") {
+          i += 2;
+          continue;
+        }
+        const after = trimmed.slice(i + 1);
+        return !/^(?:\s*|\s+#.*)$/.test(after);
+      }
+      i++;
+    }
+    return true;
+  }
+  return false;
+}
+
+/**
  * Add or update a single top-level key in Home Assistant's secrets.yaml (#110).
  *
  * Preserves comments, unrelated keys, UTF-8 BOM, and CRLF line endings. Refuses
- * with a conflict when secrets.yaml is not a top-level mapping, has duplicate
- * entries for the key, or stores the key as a multi-line value.
+ * with a conflict when secrets.yaml is not a top-level mapping, contains a YAML
+ * document-end marker, has duplicate entries for the key, or stores the key as
+ * a multi-line value.
  */
 export function upsertSecretEntry(existingContent: string, key: string, value: string): UpsertSecretResult {
   const eol = existingContent.includes('\r\n') ? '\r\n' : '\n';
@@ -634,11 +694,39 @@ export function upsertSecretEntry(existingContent: string, key: string, value: s
   const rawLines = body.split(/\r?\n/);
   if (body.endsWith('\n')) rawLines.pop();
 
+  let seenDocStart = false;
+  let seenMappingKey = false;
   for (const line of rawLines) {
     const trimmed = line.trim();
-    if (!trimmed || trimmed.startsWith('#')) continue;
+    if (!trimmed) continue;
     const indent = line.length - line.trimStart().length;
-    if (indent === 0 && /^(?:-(\s|$)|[\[{])/.test(line)) {
+    if (indent === 0) {
+      if (line.startsWith('#')) continue;
+      if (/^\.\.\.(?:\s|$)/.test(line)) {
+        return {
+          content: existingContent,
+          conflict: 'secrets.yaml contains a YAML document-end marker (...) that SpoolmanSync cannot update automatically',
+        };
+      }
+      if (/^---(?:\s+(?:#.*)?|\s*)$/.test(line)) {
+        if (seenDocStart || seenMappingKey) {
+          return {
+            content: existingContent,
+            conflict: 'secrets.yaml is not a single key-value YAML mapping',
+          };
+        }
+        seenDocStart = true;
+        continue;
+      }
+      if (!isTopLevelMappingEntry(line)) {
+        return {
+          content: existingContent,
+          conflict: 'secrets.yaml is not a key-value YAML mapping',
+        };
+      }
+      seenMappingKey = true;
+    } else if (!seenMappingKey) {
+      if (trimmed.startsWith('#')) continue;
       return {
         content: existingContent,
         conflict: 'secrets.yaml is not a key-value YAML mapping',
@@ -647,7 +735,7 @@ export function upsertSecretEntry(existingContent: string, key: string, value: s
   }
 
   const escapedKey = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const keyPattern = new RegExp(`^${escapedKey}\\s*:(.*)$`);
+  const keyPattern = new RegExp(`^(?:${escapedKey}|"${escapedKey}"|'${escapedKey}')\\s*:(?:\\s(.*)|$)`);
   const matches: number[] = [];
   for (let i = 0; i < rawLines.length; i++) {
     if (keyPattern.test(rawLines[i])) matches.push(i);
@@ -662,16 +750,25 @@ export function upsertSecretEntry(existingContent: string, key: string, value: s
 
   if (matches.length === 1) {
     const idx = matches[0];
-    const rest = (keyPattern.exec(rawLines[idx])?.[1] ?? '').replace(/#.*$/, '').trim();
-    const isBlockScalar = /^[|>][-+]?\d*$/.test(rest);
+    const rawRest = keyPattern.exec(rawLines[idx])?.[1] ?? '';
+    const trimmedRest = rawRest.trimStart();
+    const isQuoted = trimmedRest.startsWith('"') || trimmedRest.startsWith("'");
+    const unquotedRest = isQuoted ? '' : trimmedRest.replace(/(?:^|\s+)#.*$/, '').trim();
+    const isBlockScalar = !isQuoted && /^[|>](?:[-+]?[1-9]|[1-9][-+]?|[-+])?$/.test(unquotedRest);
+    const unclosedQuote = isQuoted && hasUnclosedQuote(rawRest);
     let hasIndentedContinuation = false;
     for (let j = idx + 1; j < rawLines.length; j++) {
-      const trimmed = rawLines[j].trim();
-      if (!trimmed || trimmed.startsWith('#')) continue;
-      hasIndentedContinuation = rawLines[j].length > rawLines[j].trimStart().length;
+      const nextLine = rawLines[j];
+      if (!nextLine.trim()) continue;
+      const nextIndent = nextLine.length - nextLine.trimStart().length;
+      if (nextIndent > 0) {
+        hasIndentedContinuation = true;
+        break;
+      }
+      if (nextLine.startsWith('#')) continue;
       break;
     }
-    if (isBlockScalar || hasIndentedContinuation) {
+    if (isBlockScalar || unclosedQuote || hasIndentedContinuation) {
       return {
         content: existingContent,
         conflict: `secrets.yaml has a multi-line ${key} entry that SpoolmanSync cannot update automatically`,
