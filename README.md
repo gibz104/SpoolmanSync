@@ -20,7 +20,8 @@ Works with **Bambu Lab** (X1C, P1S, P2S, A1, H2D, X2D, H3C, P3C with AMS, AMS 2 
 ### Printers and Spools
 - **Unified dashboard**: View Bambu Lab AMS units, Creality CFS units, external spools, and virtual dry boxes on one screen.
 - **Any filament brand**: Works with Polymaker, Sunlu, Elegoo, Hatchbox, eSUN, Bambu Lab, and generic spools.
-- **Click, QR, or NFC assignment**: Assign spools from the web UI, print QR label sheets, write NFC stickers, or scan Spoolman 0.27+ native tags and slot tags.
+- **Click, QR, NFC, and OpenPrintTag assignment**: Assign spools from the web UI, print QR label sheets, write NFC stickers, scan Spoolman 0.27+ spool/filament tags and slot tags, decode OpenPrintTag spools (Spoolman 0.27.1+), or pair ESPHome/PN532 hardware readers via Spoolman's tag scan relay.
+- **Quick scale weigh-in**: Enter a spool's gross scale weight inside the tray dialog (`Weigh`) to sync its remaining weight in Spoolman without leaving the dashboard.
 - **Bambu RFID auto-match**: Remembers each Bambu spool serial (`tray_uuid`) and auto-assigns it on future swaps.
 - **Bambu AMS and Creality CFS write-back (opt-in)**: Push third-party spool material, color, and nozzle temperatures back to non-RFID Bambu slots (`bambu_lab.set_filament`, with a live searchable profile picker from `bambu_lab.get_filament_data`) or Creality CFS slots (`ha_creality_ws.set_cfs_material`, experimental).
 - **Multi-unit and localized HA**: Supports multiple AMS/CFS units per printer and non-English Home Assistant installs (German, Dutch, Spanish, Italian, French, and more).
@@ -31,7 +32,7 @@ Works with **Bambu Lab** (X1C, P1S, P2S, A1, H2D, X2D, H3C, P3C with AMS, AMS 2 
 - **Pre-print runout guard**: Warns when a print starts if an assigned spool will run out, while ignoring trays covered by a matching backup spool in the same AMS/CFS. Warn only. Never pauses printers.
 - **AMS, CFS, and dry-box moisture monitoring and drying**: Live humidity and temperature pills on Bambu AMS (including AMS 3H/3P zones), Creality CFS, and Virtual Printers linked to Home Assistant sensors. Includes material-aware humidity warnings (PA/Nylon 20%, TPU/PC 25%, PETG/ABS/ASA 35%, PLA 50%), one-click AMS drying start/stop on AMS 2 Pro, AMS HT, and AMS 3H with material-safe temperature caps, and Spoolman `last_dried` tracking.
 - **Flexible alerts**: Send low-stock, runout, and humidity alerts via Home Assistant persistent notifications, HA `notify.*` mobile targets, or direct Discord, ntfy, and JSON webhooks.
-- **Kiosk mode**: Touchscreen layout for a dedicated spool-scanning station (such as a Raspberry Pi by your printer).
+- **Kiosk mode**: Touchscreen layout for a dedicated spool-scanning station (such as a Raspberry Pi or tablet by your printer), working with USB readers or ESPHome/PN532 readers connected to Spoolman 0.27+.
 
 ## Screenshots
 
@@ -63,7 +64,7 @@ Print custom QR label sheets, write NFC sticker tags, and tag AMS trays or stora
 | **Slicer-settled usage** | Yes (Bambu per-tray + Creality length) | Yes | Yes (scale + progress) | Yes | Manual templates |
 | **AMS / CFS write-back** | Yes (Bambu + Creality opt-in via HA) | Bambu only | Bambu only | Creality only | Manual automation |
 | **Runout, moisture & drying** | Yes (alerts + AMS 2 Pro/HT/3H drying) | No | Pre-print check (custom slicer) | No | Manual automation |
-| **QR sheets, Web NFC & Kiosk** | Yes (incl. Spoolman 0.27 tags & slot tags) | QR / NFC | NFC + console | RFID writer (CFTag) | DIY |
+| **QR, NFC, OpenPrintTag & Kiosk** | Yes (Spoolman 0.27+ tags, relay, OpenPrintTag, slot tags) | QR / NFC | NFC + console | RFID writer (CFTag) | DIY |
 
 > Pick **SpoolEase** if you want dedicated scale/console hardware with a custom slicer, or **OpenSpoolMan** / **CFSync** for a single-brand Docker tool without Home Assistant. Pick **SpoolmanSync** if you want one zero-YAML web app for Bambu Lab and Creality backed by Spoolman and Home Assistant.
 
@@ -134,7 +135,7 @@ SpoolmanSync reads printer entities directly over the Home Assistant WebSocket A
 ### Spool Matching and Printer Write-Back
 - **Manual assignment (all brands)**: Click any tray and pick a spool.
 - **RFID auto-match (Bambu Lab)**: Saves each Bambu spool's serial (`tray_uuid`) on its first print, or immediately when **Suggest spools for new Bambu spools** is enabled in Settings. Creality CFS reports material-type codes rather than unique spool serials, so Creality spools match by tray assignment.
-- **QR and NFC (all brands)**: Scan printed QR labels, tap NFC stickers, or scan a spool followed by a tray/slot tag. Supports Spoolman 0.27+ native NFC tags.
+- **QR, NFC, OpenPrintTag, and hardware readers (all brands)**: Scan printed QR labels (including Spoolman v2 links), tap NFC stickers, scan a spool followed by a tray/slot tag, or pair an ESPHome/PN532 reader through Spoolman 0.27+'s tag scan relay (works on iOS, desktop, and Kiosk mode). Supports Spoolman 0.27+ spool and filament tags, plus OpenPrintTag decoding and one-tap spool creation on Spoolman 0.27.1+.
 - **Bambu AMS write-back (opt-in)**: Enable **Sync assigned spools to Bambu Lab printer** in Settings to push material, color, and nozzle temperatures to non-RFID Bambu slots via `bambu_lab.set_filament` (or use **Sync to printer** inside a tray dialog). Pick exact built-in or custom slicer profiles via the searchable **Bambu profile** picker (`bambu_lab.get_filament_data`) and save them to Spoolman's `bambu_profile_id` extra field for future assignments. Official Bambu RFID slots are never overwritten.
 - **Creality CFS write-back (opt-in, experimental)**: Enable **Sync assigned spools to Creality CFS (experimental)** in Settings to push spool material, color, vendor, and temperatures via `ha_creality_ws.set_cfs_material` (or use **Sync to printer** inside a CFS slot dialog).
 
@@ -154,7 +155,8 @@ Supported alert types and drying controls:
 - **No printers appear**: Verify `ha-bambulab` or `ha_creality_ws` is installed in Home Assistant and check the **Logs** page.
 - **Nothing deducted after a print**: Open **Reports -> Recent Prints** to check the Home Assistant connection status and any warning notes on the print.
 - **Tray changes not detected**: Tray changes use the generated webhook automations. In external mode, restart Home Assistant after adding `rest_command` (reloading automations is not enough), then click **Mark as Configured**. Use your host IP instead of `localhost` if HA runs on another machine.
-- **QR scanner or Web NFC not working**: Browsers require HTTPS for camera and Web NFC on non-`localhost` hosts. Web NFC is Android-only (Chrome, Edge, Opera, Samsung Internet) and does not run inside the HA sidebar iframe; open SpoolmanSync directly over HTTPS (and set **Settings -> QR Code / NFC URL**). On iOS, the NFC tool copies the spool link for apps like NFC Tools.
+- **Cannot connect to Spoolman on a custom domain (HTTP 400)**: Spoolman 0.26+ blocks unknown hostnames by default. Add your Spoolman domain to `SPOOLMAN_ALLOWED_HOSTS` in Spoolman and reconnect.
+- **QR scanner or Web NFC not working**: Browsers require HTTPS for camera and Web NFC on non-`localhost` hosts. Web NFC is Android-only (Chrome, Edge, Opera, Samsung Internet) and does not run inside the HA sidebar iframe; open SpoolmanSync directly over HTTPS (and set **Settings -> QR Code / NFC URL**). On iOS or desktop, use the NFC link copy fallback or pair a hardware reader through Spoolman 0.27+'s tag scan relay.
 - **Creality weight looks wrong**: Usage is converted from extruded length using the filament's density and diameter in Spoolman. Verify those values in Spoolman.
 - **Print shows a warning in Recent Prints**: SpoolmanSync flags unaccounted prints instead of guessing (for example: unassigned tray, skipped objects, unconfirmed Spoolman write, power-loss resume, or HA never reporting a new weight). On `ha-bambulab` 2.2.26 or earlier, a missing print file can reuse an earlier print's weight ([ha-bambulab#2155](https://github.com/greghesp/ha-bambulab/issues/2155), fixed in 2.3.0).
 
