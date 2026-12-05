@@ -5,6 +5,34 @@ All notable changes to SpoolmanSync will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.3.0] - 2026-12-05
+
+### Added
+- Pre-print filament runout guard. Checks assigned spools when a print starts (Bambu slicer per-tray weight plus a configurable safety margin, or a configurable minimum gram floor for Creality) and warns on the dashboard and through your configured notification channels when a spool will run out. Trays covered by a matching backup spool on the same printer are skipped. Warn only; printers are never paused.
+- AMS, CFS, and dry-box moisture monitoring and `last_dried` tracking. Shows live humidity and temperature pills on Bambu AMS (exact %, AMS 3H/3P worst-case zone %, or classic 1-5 index), Creality CFS, and Virtual Printers linked to Home Assistant sensors, with material-aware high-humidity alerts (PA/Nylon/PVA 20%, TPU/PC 25%, PETG/ABS/ASA 35%, PLA 50%, or a custom override). Stamps `extra.last_dried` in Spoolman via one-tap **Mark dried** in the tray dialog, when a Bambu drying cycle finishes, or when removing a spool from a Virtual Printer marked as a dryer.
+- Bambu AMS drying controls. Start or stop filament drying from the dashboard on AMS 2 Pro, AMS HT, and AMS 3H units (`bambu_lab.start_filament_drying` and `stop_filament_drying`). Defaults to a safe temperature for the lowest-temperature filament loaded in that AMS, enforces hardware caps (65 C on AMS 2 Pro/3H, 85 C on AMS HT), and blocks starts while the printer is active.
+- Opt-in Bambu Lab AMS write-back and filament profile picker. Enable **Sync assigned spools to Bambu Lab printer** in Settings (or click **Sync to printer** in a tray dialog) to push material, color, and nozzle temperatures to non-RFID Bambu slots via `bambu_lab.set_filament`. Includes a searchable **Bambu profile** picker powered by `bambu_lab.get_filament_data` that can save a chosen profile to Spoolman's `bambu_profile_id` filament extra field for future assignments. Official Bambu RFID slots are never overwritten.
+- Opt-in Creality CFS write-back (experimental). Enable **Sync assigned spools to Creality CFS (experimental)** in Settings (or click **Sync to printer** in a CFS slot dialog) to push material, color, vendor, and nozzle temperatures via `ha_creality_ws.set_cfs_material` (requires `ha_creality_ws` 0.9.9+).
+- Shared notification channels under **Settings -> Notification Channels**. Deliver low-stock, runout, and humidity alerts via Home Assistant persistent notifications, auto-discovered `notify.*` mobile targets, or direct Discord, ntfy, and generic JSON webhooks with a built-in test button.
+- Spoolman 0.27+ Tag Scan Relay, OpenPrintTag, and filament tag support. Pair ESPHome, Home Assistant, or PN532 hardware tag readers connected to Spoolman 0.27+ from **Scan** and **Kiosk** mode over a server-side SSE relay so hardware readers work on iOS, desktop, and tablets without USB cables. Recognizes Spoolman 0.27+ filament-linked NFC tags, decodes OpenPrintTag spools (Spoolman 0.27.1+) with one-tap spool creation, and parses Spoolman v2 `?sel=spool:` and `?sel=filament:` links.
+- Quick scale weigh-in inside the tray dialog (**Weigh**) to sync remaining spool weight from a gross scale reading via Spoolman's measure endpoint.
+- Direct redirect from `/spool/show/<id>` to `/scan/spool/<id>` while preserving the Home Assistant ingress path (#109, contributed by @Thxlx), so Spoolman and Labelyard QR/NFC labels open straight to tray assignment when pointed at SpoolmanSync.
+- Opt-in `!secret spoolmansync_token` support on the Automations page and **Regenerate token** in Settings (#110), keeping the webhook token in Home Assistant's `secrets.yaml` instead of `configuration.yaml` or package YAML.
+- **Never auto-learn Bambu RFID serials** setting under Dashboard Display (#111) to turn off print-time serial learning while keeping automatic assignment for spools that already have a saved serial.
+- Bambu Lab P3C and seven-tray AMS 3P discovery, per-zone moisture pills, and usage tracking.
+
+### Changed
+- Embedded Home Assistant image no longer bundles manual HACS installation now that Home Assistant 2026.11+ includes the Marketplace natively, while continuing to bundle `ha-bambulab` and `ha_creality_ws`. Updated Marketplace and Home Assistant UI copy across the app and docs.
+- Spoolman 0.26+ compatibility: clears `extra.active_tray` with `null` on Spoolman 0.26+ instead of an empty string, and surfaces a `SPOOLMAN_ALLOWED_HOSTS` hint when Spoolman rejects a custom domain with HTTP 400.
+
+### Fixed
+- Automatic print-time Bambu RFID serial learning no longer steals a serial already assigned to another spool or overwrites a different serial on the assigned spool (#111), logging a **Check Usage** attention warning on conflict instead.
+- Home Assistant integration compatibility fixes: normalized drying remaining-time sensors reported in seconds or minutes, excluded AMS heater temperature sensors from cabinet temperature pills, handled `ha-bambulab` 2.3+ `print_weight` resets, and excluded `ha_creality_ws` debug switches from discovery.
+- Fixed dashboard SSE refresh handling for newly created or weighed spools, fixed a soft-lock when clicking the active tab on the Logs page, fixed a mobile overflow in the tray dialog action bar on narrow screens, and disabled add-on nginx buffering on SSE endpoints so live tag relay events stream immediately.
+
+### Security
+- Extended the cross-site API request guard to check the `Origin` header against the request host on mutating requests over plain-HTTP LAN connections where browsers omit `Sec-Fetch-Site`, blocked loopback and metadata targets for external notification webhooks, and tightened input validation across API routes.
+
 ## [2.2.0] - 2026-11-29
 
 ### Added
