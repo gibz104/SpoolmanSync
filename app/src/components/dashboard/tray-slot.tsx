@@ -1,10 +1,11 @@
 'use client';
 
 import { useState, useEffect, useMemo, useCallback } from 'react';
-import { ChevronDown, Droplets, Flame, Link2, Loader2, Nfc, Send } from 'lucide-react';
+import { ChevronDown, Droplets, Flame, Link2, Loader2, Nfc, PlusCircle, Scale, Send, Tag } from 'lucide-react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
+import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import {
   Dialog,
@@ -35,7 +36,8 @@ import { SpoolColorSwatch } from '@/components/spool-color-swatch';
 import type { HATray } from '@/lib/api/homeassistant';
 import type { Spool } from '@/lib/api/spoolman';
 import { buildSpoolSearchValue, parseExtraValue } from '@/lib/api/spoolman';
-import { linkTag } from '@/lib/scan-client';
+import { linkTag, scanOpenPrintTag } from '@/lib/scan-client';
+import { formatDecodedTagSummary } from '@/lib/openprinttag';
 import { useNfcBlocker } from '@/lib/use-nfc-blocker';
 import { useTagTap } from '@/lib/use-tag-tap';
 import { formatDriedAgo, parseLastDried, type SpoolMoistureWarning } from '@/lib/moisture-format';
@@ -89,6 +91,8 @@ interface TraySlotProps {
   onSyncToPrinter?: (spoolId: number, options?: SyncToPrinterOptions) => Promise<void>;
   /** Mark the currently assigned spool as dried in Spoolman (`extra.last_dried`). */
   onMarkDried?: (spoolId: number) => Promise<void>;
+  /** Update the assigned spool's remaining weight from a gross scale reading. */
+  onWeighSpool?: (spoolId: number, grossWeight: number) => Promise<void>;
   mismatch?: MismatchInfo;
   runoutWarning?: RunoutWarning;
   moistureWarning?: SpoolMoistureWarning;
@@ -164,6 +168,7 @@ export function TraySlot({
   onUnassign,
   onSyncToPrinter,
   onMarkDried,
+  onWeighSpool,
   mismatch,
   runoutWarning,
   moistureWarning,
@@ -173,6 +178,10 @@ export function TraySlot({
   const [open, setOpen] = useState(false);
   const [syncingPrinter, setSyncingPrinter] = useState(false);
   const [markingDried, setMarkingDried] = useState(false);
+  const [weighOpen, setWeighOpen] = useState(false);
+  const [weighInput, setWeighInput] = useState('');
+  const [weighing, setWeighing] = useState(false);
+  const [creatingFromTag, setCreatingFromTag] = useState(false);
   const [profilePickerOpen, setProfilePickerOpen] = useState(false);
   const [loadingProfiles, setLoadingProfiles] = useState(false);
   const [bambuProfiles, setBambuProfiles] = useState<BambuFilamentProfile[]>([]);
@@ -198,6 +207,8 @@ export function TraySlot({
   const close = () => {
     tap.cancel();
     setConfirming(null);
+    setWeighOpen(false);
+    setWeighInput('');
     setProfilePickerOpen(false);
     setSelectedProfile(null);
     setOpen(false);
@@ -249,9 +260,13 @@ export function TraySlot({
     setFilters({});
   }, []);
 
-  // Filter and sort spools
+  // Filter and sort spools (narrowed to a filament if a filament-linked NFC tag was tapped)
+  const filamentFilterId = tap.state.step === 'filament' ? tap.state.filamentId : null;
   const filteredSpools = useMemo(() => {
     const filtered = spools.filter((spool) => {
+      if (filamentFilterId !== null && spool.filament.id !== filamentFilterId) {
+        return false;
+      }
       for (const [key, value] of Object.entries(filters)) {
         if (value) {
           const spoolValue = getSpoolFieldValue(spool, key);
@@ -263,7 +278,7 @@ export function TraySlot({
       return true;
     });
     return sortSpools(filtered, sortBy);
-  }, [spools, filters, sortBy]);
+  }, [spools, filters, sortBy, filamentFilterId]);
 
   // Likely matches for a Bambu spool not seen before go first, the rest below (#104)
   const suggested = useMemo(() => new Set(suggestedSpoolIds ?? []), [suggestedSpoolIds]);
@@ -428,6 +443,24 @@ export function TraySlot({
     }
   };
 
+  const handleWeighSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!assignedSpool || !onWeighSpool) return;
+    const gross = Number(weighInput.replace(',', '.'));
+    if (!Number.isFinite(gross) || gross < 0) {
+      toast.error('Enter a valid scale weight in grams');
+      return;
+    }
+    setWeighing(true);
+    try {
+      await onWeighSpool(assignedSpool.id, gross);
+      setWeighOpen(false);
+      setWeighInput('');
+    } finally {
+      setWeighing(false);
+    }
+  };
+
   // Check if any enabled filters have values to show
   const hasFilterOptions = enabledFields.some(f => f.values.length > 0);
 
@@ -541,8 +574,8 @@ export function TraySlot({
           </DialogDescription>
         </DialogHeader>
 
-        {/* Currently assigned spool actions (Sync to printer, Bambu profile picker, & Mark dried) */}
-        {assignedSpool && (onSyncToPrinter || onMarkDried) && (
+        {/* Currently assigned spool actions (Weigh, Mark dried, Sync to printer, Bambu profile picker) */}
+        {assignedSpool && (onSyncToPrinter || onMarkDried || onWeighSpool) && (
           <div className="space-y-2 rounded-lg border bg-muted/40 px-3 py-2 text-xs">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2 min-w-0">
@@ -556,7 +589,20 @@ export function TraySlot({
                   </Badge>
                 )}
               </div>
-              <div className="flex items-center gap-1.5 shrink-0">
+              <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                {onWeighSpool && (
+                  <Button
+                    type="button"
+                    variant={weighOpen ? 'secondary' : 'outline'}
+                    size="sm"
+                    className="h-7 px-2 text-xs"
+                    onClick={() => setWeighOpen((prev) => !prev)}
+                    title="Update remaining weight from a gross scale reading"
+                  >
+                    <Scale className="h-3 w-3" />
+                    Weigh
+                  </Button>
+                )}
                 {onMarkDried && (
                   <Button
                     type="button"
@@ -590,6 +636,44 @@ export function TraySlot({
                 )}
               </div>
             </div>
+
+            {weighOpen && onWeighSpool && (
+              <form onSubmit={handleWeighSubmit} className="pt-1.5 border-t border-border/60 space-y-1.5">
+                <div className="flex items-center gap-2">
+                  <Input
+                    type="number"
+                    min={0}
+                    max={50000}
+                    step="0.1"
+                    value={weighInput}
+                    onChange={(e) => setWeighInput(e.target.value)}
+                    placeholder="Gross weight on scale (g)"
+                    className="h-7 text-xs flex-1"
+                    autoFocus
+                  />
+                  <Button type="submit" size="sm" className="h-7 px-2.5 text-xs" disabled={weighing || !weighInput.trim()}>
+                    {weighing ? <Loader2 className="h-3 w-3 animate-spin" /> : 'Save'}
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    className="h-7 px-2 text-xs"
+                    onClick={() => {
+                      setWeighOpen(false);
+                      setWeighInput('');
+                    }}
+                  >
+                    Cancel
+                  </Button>
+                </div>
+                <p className="text-[11px] text-muted-foreground">
+                  {typeof (assignedSpool.spool_weight ?? assignedSpool.filament.spool_weight) === 'number'
+                    ? `Spoolman subtracts the ${assignedSpool.spool_weight ?? assignedSpool.filament.spool_weight}g empty spool weight automatically.`
+                    : 'Enter total weight (spool + filament). Spoolman subtracts the empty spool weight configured for this spool.'}
+                </p>
+              </form>
+            )}
 
             {showBambuProfilePicker && (
               <div className="pt-1.5 border-t border-border/60 space-y-2">
@@ -813,19 +897,68 @@ export function TraySlot({
             </CommandList>
           </Command>
         )}
-        {tap.state.step === 'unlinked' && (
+        {tap.state.step === 'filament' && (
           <div className="flex items-start gap-2 rounded-lg border p-3 text-sm">
-            <Link2 className="h-4 w-4 mt-0.5 shrink-0 text-muted-foreground" />
+            <Tag className="h-4 w-4 mt-0.5 shrink-0 text-muted-foreground" />
             <p className="flex-1">
-              Spoolman doesn&apos;t know this tag yet. Pick its spool above, and the tag will be linked to it.
+              Tag linked to filament {tap.state.filamentName ? `"${tap.state.filamentName}"` : `#${tap.state.filamentId}`}. Pick one of its spools above.
             </p>
             <button
               type="button"
               onClick={tap.cancel}
               className="shrink-0 text-xs text-muted-foreground hover:text-foreground hover:underline"
             >
-              Don&apos;t link
+              Show all
             </button>
+          </div>
+        )}
+        {tap.state.step === 'unlinked' && (
+          <div className="space-y-2 rounded-lg border p-3 text-sm">
+            {tap.state.decoded && tap.state.openPrintTagPayloadB64 && tap.state.decoded.material_class === 'FFF' && (
+              <div className="flex items-center justify-between gap-2 pb-2 border-b">
+                <div className="min-w-0">
+                  <p className="font-medium text-xs">OpenPrintTag detected</p>
+                  <p className="text-xs text-muted-foreground truncate">
+                    {formatDecodedTagSummary(tap.state.decoded)}
+                  </p>
+                </div>
+                <Button
+                  type="button"
+                  size="sm"
+                  className="h-7 px-2.5 text-xs shrink-0"
+                  disabled={creatingFromTag}
+                  onClick={async () => {
+                    if (tap.state.step !== 'unlinked' || !tap.state.openPrintTagPayloadB64) return;
+                    setCreatingFromTag(true);
+                    const result = await scanOpenPrintTag(tap.state.uid, tap.state.openPrintTagPayloadB64, true);
+                    setCreatingFromTag(false);
+                    if (result.scan?.matched_spool_id) {
+                      toast.success(`Created spool #${result.scan.matched_spool_id} in Spoolman`);
+                      onAssign(result.scan.matched_spool_id);
+                      close();
+                    } else {
+                      toast.error(result.error || 'Could not create spool from OpenPrintTag');
+                    }
+                  }}
+                >
+                  {creatingFromTag ? <Loader2 className="h-3 w-3 animate-spin" /> : <PlusCircle className="h-3 w-3" />}
+                  Create and assign
+                </Button>
+              </div>
+            )}
+            <div className="flex items-start gap-2">
+              <Link2 className="h-4 w-4 mt-0.5 shrink-0 text-muted-foreground" />
+              <p className="flex-1">
+                Spoolman does not know this tag yet. Pick its spool above to link it.
+              </p>
+              <button
+                type="button"
+                onClick={tap.cancel}
+                className="shrink-0 text-xs text-muted-foreground hover:text-foreground hover:underline"
+              >
+                Don&apos;t link
+              </button>
+            </div>
           </div>
         )}
         {tap.state.step === 'error' && (

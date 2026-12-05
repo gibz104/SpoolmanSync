@@ -575,10 +575,10 @@ export async function POST(request: NextRequest) {
 
       // Validate Spoolman connection
       const client = new SpoolmanClient(spoolmanUrl);
-      const isValid = await client.checkConnection();
+      const connectionCheck = await client.checkConnectionDetailed();
 
-      if (!isValid) {
-        return NextResponse.json({ error: 'Cannot connect to Spoolman' }, { status: 400 });
+      if (!connectionCheck.ok) {
+        return NextResponse.json({ error: connectionCheck.error || 'Cannot connect to Spoolman' }, { status: 400 });
       }
 
       // Ensure required extra fields exist in Spoolman

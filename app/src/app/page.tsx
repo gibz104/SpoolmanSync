@@ -353,6 +353,32 @@ export default function Dashboard() {
     }
   };
 
+  const handleWeighSpool = async (spoolId: number, weight: number) => {
+    try {
+      const res = await fetch('/api/spools/measure', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ spoolId, weight }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        toast.error(data.error || 'Failed to update spool weight');
+        return;
+      }
+      const remaining = typeof data.spool?.remaining_weight === 'number'
+        ? Math.round(data.spool.remaining_weight)
+        : null;
+      toast.success(
+        remaining !== null
+          ? `Updated spool #${spoolId} to ${remaining}g remaining`
+          : `Updated weight for spool #${spoolId}`
+      );
+      fetchData();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to update spool weight');
+    }
+  };
+
   /** Move a printer one place up or down, and remember the order (#105). */
   const handlePrinterMove = async (prefix: string, offset: -1 | 1) => {
     const order = movePrinter(printers.map(p => p.prefix), prefix, offset);
@@ -696,6 +722,7 @@ export default function Dashboard() {
                 onSpoolUnassign={handleSpoolUnassign}
                 onSyncToPrinter={handleSyncToPrinter}
                 onMarkDried={handleMarkDried}
+                onWeighSpool={handleWeighSpool}
                 onStartDrying={setDryingTarget}
                 onStopDrying={handleStopDrying}
                 runoutWarnings={runoutWarnings.filter((w) => w.printerPrefix === printer.prefix)}

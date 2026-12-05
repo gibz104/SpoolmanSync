@@ -60,6 +60,7 @@ interface PrinterCardProps {
   onSpoolUnassign: (spoolId: number) => void;
   onSyncToPrinter?: (trayId: string, spoolId: number, options?: SyncToPrinterOptions) => Promise<void>;
   onMarkDried?: (spoolId: number) => Promise<void>;
+  onWeighSpool?: (spoolId: number, grossWeight: number) => Promise<void>;
   onStartDrying?: (target: DryingDialogTarget) => void;
   onStopDrying?: (deviceId: string, printerName: string, amsName: string) => Promise<void>;
   runoutWarnings?: RunoutWarning[];
@@ -85,6 +86,7 @@ export function PrinterCard({
   onSpoolUnassign,
   onSyncToPrinter,
   onMarkDried,
+  onWeighSpool,
   onStartDrying,
   onStopDrying,
   runoutWarnings = [],
@@ -236,6 +238,7 @@ export function PrinterCard({
                       onUnassign={onSpoolUnassign}
                       onSyncToPrinter={tray.can_sync_to_printer && onSyncToPrinter ? (spoolId, opts) => onSyncToPrinter(trayKey, spoolId, opts) : undefined}
                       onMarkDried={onMarkDried}
+                      onWeighSpool={onWeighSpool}
                       mismatch={tray.mismatch}
                       runoutWarning={runoutByTray.get(trayKey)}
                       moistureWarning={moistureByTray.get(trayKey)}
@@ -270,6 +273,7 @@ export function PrinterCard({
                     onUnassign={onSpoolUnassign}
                     onSyncToPrinter={extSpool.can_sync_to_printer && onSyncToPrinter ? (spoolId, opts) => onSyncToPrinter(trayKey, spoolId, opts) : undefined}
                     onMarkDried={onMarkDried}
+                    onWeighSpool={onWeighSpool}
                     runoutWarning={runoutByTray.get(trayKey)}
                     showLocation={showSpoolLocation}
                     suggestedSpoolIds={extSpool.suggested_spool_ids}

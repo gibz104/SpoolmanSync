@@ -3,6 +3,7 @@
  */
 import { parseScanLink, type ScanTarget } from '@/lib/scan-codes';
 import { forgetScans } from '@/lib/scan-memory';
+import type { SpoolmanTagScan } from '@/lib/api/spoolman';
 
 /**
  * The spool or slot a scanned or typed code means: a link straight away,
@@ -43,6 +44,37 @@ export async function linkTag(spoolId: number, uid: string, { move = true } = {}
     return { supported: data.supported !== false, linked: !!data.linked, movedFrom: data.movedFrom ?? null };
   } catch {
     return { supported: true, linked: false, error: 'SpoolmanSync could not be reached' };
+  }
+}
+
+export interface OpenPrintTagScanResult {
+  supported: boolean;
+  scan?: SpoolmanTagScan;
+  error?: string;
+}
+
+/**
+ * Decode an OpenPrintTag payload in Spoolman 0.27.1+, optionally creating a
+ * new vendor/filament/spool when `create` is true. Never throws.
+ */
+export async function scanOpenPrintTag(
+  uid: string,
+  payloadB64: string,
+  create = false
+): Promise<OpenPrintTagScanResult> {
+  try {
+    const res = await fetch('/api/spools/openprinttag', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ uid, payloadB64, create }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      return { supported: true, error: data.error || 'Could not decode OpenPrintTag in Spoolman' };
+    }
+    return { supported: data.supported !== false, scan: data.scan };
+  } catch {
+    return { supported: true, error: 'SpoolmanSync could not be reached' };
   }
 }
 

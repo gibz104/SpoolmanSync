@@ -19,6 +19,7 @@ export async function GET(request: NextRequest) {
     const target = await resolveScanCode(code, {
       spools: async () => (await client.getSpools()).filter(s => !s.archived),
       spoolByTagUid: uid => client.findSpoolByTagUid(uid),
+      filamentByTagUid: uid => client.findFilamentByTagUid(uid).catch(() => null),
     });
     if (!target) return NextResponse.json({ error: `No spool found for: ${code.trim()}` }, { status: 404 });
     return NextResponse.json({ target });

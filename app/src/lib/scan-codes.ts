@@ -7,9 +7,12 @@
  * (/scan/tray/<key>): the AMS tray, external spool or storage slot a spool
  * goes in, so that scanning a spool and then a slot assigns it (#97).
  */
-export type ScanTarget = { kind: 'spool'; id: number } | { kind: 'slot'; key: string };
+export type ScanTarget =
+  | { kind: 'spool'; id: number }
+  | { kind: 'slot'; key: string }
+  | { kind: 'filament'; id: number; name?: string };
 
-/** A spool or slot link, or null for anything else (a bare number is resolved by the server). */
+/** A spool, filament, or slot link, or null for anything else (a bare number is resolved by the server). */
 export function parseScanLink(input: string): ScanTarget | null {
   const text = input.trim();
   const slot = text.match(/\/scan\/tray\/([^/?#\s]+)/i);
@@ -17,10 +20,16 @@ export function parseScanLink(input: string): ScanTarget | null {
     const key = slotKeyFromSegment(slot[1]);
     return key ? { kind: 'slot', key } : null;
   }
-  const id = text.match(/\/scan\/spool\/(\d+)/i)?.[1]
+  const spoolId = text.match(/\/scan\/spool\/(\d+)/i)?.[1]
     ?? text.match(/web\+spoolman:s-(\d+)/i)?.[1]
-    ?? text.match(/\/spool\/show\/(\d+)/i)?.[1];
-  return id ? { kind: 'spool', id: Number(id) } : null;
+    ?? text.match(/\/spool\/show\/(\d+)/i)?.[1]
+    ?? text.match(/[?&]sel=spool(?:%3A|:)(\d+)/i)?.[1];
+  if (spoolId) return { kind: 'spool', id: Number(spoolId) };
+
+  const filamentId = text.match(/web\+spoolman:f-(\d+)/i)?.[1]
+    ?? text.match(/\/filament\/show\/(\d+)/i)?.[1]
+    ?? text.match(/[?&]sel=filament(?:%3A|:)(\d+)/i)?.[1];
+  return filamentId ? { kind: 'filament', id: Number(filamentId) } : null;
 }
 
 /** The path of a slot's page, which its tag or QR code links to. */
@@ -38,7 +47,7 @@ export function slotKeyFromSegment(segment: string): string | null {
 }
 
 /** The page a scanned spool or slot opens. */
-export function scanTargetPath(target: ScanTarget): string {
+export function scanTargetPath(target: Extract<ScanTarget, { kind: 'spool' | 'slot' }>): string {
   return target.kind === 'spool' ? `/scan/spool/${target.id}` : slotPath(target.key);
 }
 

@@ -36,6 +36,18 @@ function install(fake: FakeSpoolman) {
       const holder = fake.tags.get(list[1]);
       return reply(200, holder?.spool ? [spool(holder.spool, true)] : []);
     }
+    const filamentList = path.match(/^\/filament\?tag=(\w+)$/);
+    if (method === 'GET' && filamentList) {
+      if (!modern) return reply(200, [{ id: 5, name: 'F5', material: 'PLA' }]);
+      const holder = fake.tags.get(filamentList[1]);
+      return reply(200, holder?.filament
+        ? [{ id: holder.filament, name: `F${holder.filament}`, material: 'PLA', tags: [{ uid: filamentList[1], format: null }] }]
+        : []);
+    }
+    if (method === 'GET' && path === '/tag/reader') {
+      if (!modern) return reply(404, { detail: 'Not Found' });
+      return reply(200, [{ reader_id: 'esphome-desk', name: 'Desk Reader', last_seen: '2026-12-04T00:00:00Z' }]);
+    }
     const link = path.match(/^\/spool\/(\d+)\/tag$/);
     if (method === 'POST' && link && modern) {
       const id = Number(link[1]);
@@ -145,6 +157,25 @@ describe('linkTagUid', () => {
   it('refuses text that is no UID', async () => {
     install(fake('0.27.1'));
     await expect(client().linkTagUid(3, 'zz')).rejects.toThrow('not a tag UID');
+  });
+});
+
+describe('findFilamentByTagUid and listTagReaders', () => {
+  it('finds a filament linked to a tag UID on Spoolman 0.27+ and returns null on older versions', async () => {
+    install(fake('0.27.1', [['0A0B0C0D', { filament: 5 }]]));
+    expect((await client().findFilamentByTagUid('0a:0b:0c:0d'))?.id).toBe(5);
+    expect(await client().findFilamentByTagUid('04A2B3C4')).toBeNull();
+
+    install(fake('0.26.1', [['0A0B0C0D', { filament: 5 }]]));
+    expect(await client().findFilamentByTagUid('0A0B0C0D')).toBeNull();
+  });
+
+  it('lists readers on 0.27+ and returns [] on 404 for older versions', async () => {
+    install(fake('0.27.1'));
+    expect(await client().listTagReaders()).toHaveLength(1);
+
+    install(fake('0.26.1'));
+    expect(await client().listTagReaders()).toEqual([]);
   });
 });
 

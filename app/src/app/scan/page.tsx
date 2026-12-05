@@ -6,12 +6,16 @@ import { Nav } from '@/components/nav';
 import { QRScanner } from '@/components/qr-scanner';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
+import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { Input } from '@/components/ui/input';
+import { Tag } from 'lucide-react';
 import { toast } from 'sonner';
 import type { Spool } from '@/lib/api/spoolman';
 import { QRCodeGenerator } from '@/components/qr-code-generator';
 import { NFCWriter } from '@/components/nfc-writer';
 import { NFCReader } from '@/components/nfc-reader';
+import { SpoolmanTagRelayCard } from '@/components/spoolman-tag-relay-card';
+import { SpoolPickList } from '@/components/spool-pick-list';
 import { SlotTags } from '@/components/slot-tags';
 import { scanTargetPath } from '@/lib/scan-codes';
 import { lookUpScanCode } from '@/lib/scan-client';
@@ -23,6 +27,7 @@ function ScanPageContent() {
   const [allSpools, setAllSpools] = useState<Spool[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [matchedFilament, setMatchedFilament] = useState<{ id: number; name?: string } | null>(null);
   const [manualBarcode, setManualBarcode] = useState('');
   const [spoolsLoading, setSpoolsLoading] = useState(true);
   const [directAccessPort, setDirectAccessPort] = useState<number | undefined>(undefined);
@@ -32,13 +37,18 @@ function ScanPageContent() {
   const handleScan = useCallback(async (scannedData: string) => {
     setLoading(true);
     setError(null);
+    setMatchedFilament(null);
 
     try {
-      // A spool or slot link opens straight away; anything else (a spool id,
-      // a barcode, a tag's UID) is looked up.
+      // A spool or slot link opens straight away; a filament link/tag shows its
+      // active spools to pick from; anything else is looked up on the server.
       const target = await lookUpScanCode(scannedData);
       if (target) {
-        router.push(scanTargetPath(target));
+        if (target.kind === 'filament') {
+          setMatchedFilament({ id: target.id, name: target.name });
+        } else {
+          router.push(scanTargetPath(target));
+        }
       } else {
         setError(`No spool found for: ${scannedData}`);
         toast.error('No matching spool found');
@@ -131,6 +141,40 @@ function ScanPageContent() {
           </CardContent>
         </Card>
       )}
+
+      {/* Spoolman 0.27+ Hardware Tag Reader Relay (ESPHome / PN532) */}
+      <SpoolmanTagRelayCard spools={allSpools} />
+
+      {/* Filament match picker (when a scanned link or tag points to a filament) */}
+      {matchedFilament && (() => {
+        const matchingSpools = allSpools.filter(s => s.filament.id === matchedFilament.id);
+        return (
+          <Card>
+            <CardContent className="pt-6 space-y-3">
+              <Alert>
+                <Tag className="h-4 w-4" />
+                <AlertTitle>
+                  Matched filament {matchedFilament.name ? `"${matchedFilament.name}"` : `#${matchedFilament.id}`}
+                </AlertTitle>
+                <AlertDescription>
+                  {matchingSpools.length > 0
+                    ? 'Pick one of its active spools to assign.'
+                    : 'No active spools were found for this filament in Spoolman.'}
+                </AlertDescription>
+              </Alert>
+              {matchingSpools.length > 0 && (
+                <SpoolPickList
+                  spools={matchingSpools}
+                  onPick={spool => router.push(`/scan/spool/${spool.id}`)}
+                />
+              )}
+              <Button variant="outline" onClick={() => setMatchedFilament(null)} className="w-full">
+                Dismiss
+              </Button>
+            </CardContent>
+          </Card>
+        );
+      })()}
 
       {/* Manual Entry */}
       <Card>

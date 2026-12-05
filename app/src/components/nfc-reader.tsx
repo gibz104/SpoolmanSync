@@ -3,26 +3,28 @@
 import { useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { toast } from 'sonner';
-import { Nfc, Loader2, Link2 } from 'lucide-react';
+import { Nfc, Loader2, Link2, PlusCircle, Tag } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { SpoolPickList } from '@/components/spool-pick-list';
 import type { Spool } from '@/lib/api/spoolman';
+import { formatDecodedTagSummary } from '@/lib/openprinttag';
 import { scanTargetPath } from '@/lib/scan-codes';
-import { linkTag } from '@/lib/scan-client';
+import { linkTag, scanOpenPrintTag } from '@/lib/scan-client';
 import { useTagTap } from '@/lib/use-tag-tap';
 
 /**
  * Read an NFC tag with this phone and open what it points at (#89): a spool or
- * slot link written on the tag, or else the spool Spoolman has the tag's UID
- * linked to. A tag Spoolman doesn't know can be linked to a spool here. Only
- * rendered where Web NFC works (see web-nfc.ts).
+ * slot link written on the tag, the spool or filament Spoolman has the tag's
+ * UID linked to, or an OpenPrintTag payload decoded by Spoolman 0.27.1+.
+ * Only rendered where Web NFC works (see web-nfc.ts).
  */
 export function NFCReader({ spools }: { spools: Spool[] }) {
   const router = useRouter();
   const tap = useTagTap(target => router.push(scanTargetPath(target)));
   const { state } = tap;
   const [linking, setLinking] = useState(false);
+  const [creating, setCreating] = useState(false);
 
   const handleLink = async (spool: Spool, uid: string) => {
     setLinking(true);
@@ -36,6 +38,22 @@ export function NFCReader({ spools }: { spools: Spool[] }) {
     tap.fail(result.supported
       ? result.error || 'Could not link the tag in Spoolman.'
       : 'Linking tags to spools needs Spoolman 0.27 or later.');
+  };
+
+  const handleCreateOpenPrintTag = async (uid: string, payloadB64: string) => {
+    setCreating(true);
+    const result = await scanOpenPrintTag(uid, payloadB64, true);
+    if (result.scan?.matched_spool_id) {
+      toast.success(
+        result.scan.created
+          ? `Created spool #${result.scan.matched_spool_id} in Spoolman`
+          : `Matched spool #${result.scan.matched_spool_id}`
+      );
+      router.push(`/scan/spool/${result.scan.matched_spool_id}`);
+      return;
+    }
+    setCreating(false);
+    tap.fail(result.error || 'Spoolman could not create a spool from this OpenPrintTag.');
   };
 
   return (
@@ -67,18 +85,75 @@ export function NFCReader({ spools }: { spools: Spool[] }) {
         </Alert>
       )}
 
+      {state.step === 'filament' && (() => {
+        const matchingSpools = spools.filter(s => s.filament.id === state.filamentId);
+        return (
+          <div className="space-y-3">
+            <Alert>
+              <Tag className="h-4 w-4" />
+              <AlertTitle>
+                Tag linked to filament {state.filamentName ? `"${state.filamentName}"` : `#${state.filamentId}`}
+              </AlertTitle>
+              <AlertDescription>
+                {matchingSpools.length > 0
+                  ? 'Pick one of its active spools to assign.'
+                  : 'No active spools were found for this filament in Spoolman.'}
+              </AlertDescription>
+            </Alert>
+            {matchingSpools.length > 0 && (
+              <SpoolPickList
+                spools={matchingSpools}
+                onPick={spool => router.push(`/scan/spool/${spool.id}`)}
+              />
+            )}
+            <Button variant="outline" onClick={tap.cancel} className="w-full">
+              Cancel
+            </Button>
+          </div>
+        );
+      })()}
+
       {state.step === 'unlinked' && (
         <div className="space-y-3">
+          {state.decoded && state.openPrintTagPayloadB64 && state.decoded.material_class === 'FFF' && (
+            <div className="rounded-lg border p-3 space-y-2.5 bg-muted/40">
+              <div className="flex items-center gap-2">
+                {state.decoded.color_hex && (
+                  <span
+                    className="h-4 w-4 rounded-full border shrink-0"
+                    style={{ backgroundColor: state.decoded.color_hex.startsWith('#') ? state.decoded.color_hex : `#${state.decoded.color_hex}` }}
+                  />
+                )}
+                <div className="min-w-0">
+                  <p className="text-sm font-medium truncate">
+                    OpenPrintTag detected
+                  </p>
+                  <p className="text-xs text-muted-foreground truncate">
+                    {formatDecodedTagSummary(state.decoded)}
+                  </p>
+                </div>
+              </div>
+              <Button
+                type="button"
+                className="w-full"
+                onClick={() => handleCreateOpenPrintTag(state.uid, state.openPrintTagPayloadB64!)}
+                disabled={creating || linking}
+              >
+                {creating ? <Loader2 className="h-4 w-4 mr-2 animate-spin" /> : <PlusCircle className="h-4 w-4 mr-2" />}
+                Create spool in Spoolman
+              </Button>
+            </div>
+          )}
           <Alert>
             <Link2 className="h-4 w-4" />
-            <AlertTitle>This tag isn&apos;t linked to a spool</AlertTitle>
+            <AlertTitle>This tag is not linked to a spool</AlertTitle>
             <AlertDescription>
-              Pick the spool it belongs to, and Spoolman will know the tag from now on.
+              Pick an existing spool to link it, and Spoolman will recognize this tag from now on.
               <span className="block font-mono text-xs text-muted-foreground mt-1">{state.uid}</span>
             </AlertDescription>
           </Alert>
-          <SpoolPickList spools={spools} onPick={spool => handleLink(spool, state.uid)} disabled={linking} />
-          <Button variant="outline" onClick={tap.cancel} className="w-full" disabled={linking}>
+          <SpoolPickList spools={spools} onPick={spool => handleLink(spool, state.uid)} disabled={linking || creating} />
+          <Button variant="outline" onClick={tap.cancel} className="w-full" disabled={linking || creating}>
             Cancel
           </Button>
         </div>

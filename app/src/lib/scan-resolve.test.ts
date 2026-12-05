@@ -6,10 +6,16 @@ import { resolveScanCode } from './scan-resolve';
 const spool = (id: number, extra: Record<string, string> = {}) => ({ id, extra, archived: false }) as unknown as Spool;
 
 describe('parseScanLink', () => {
-  it('reads SpoolmanSync and Spoolman spool links', () => {
+  it('reads SpoolmanSync and Spoolman spool and filament links (including v2 ?sel= URLs)', () => {
     expect(parseScanLink('https://sync.example.com/scan/spool/12')).toEqual({ kind: 'spool', id: 12 });
     expect(parseScanLink('web+spoolman:s-7')).toEqual({ kind: 'spool', id: 7 });
+    expect(parseScanLink('WEB+SPOOLMAN:S-7')).toEqual({ kind: 'spool', id: 7 });
     expect(parseScanLink('http://192.168.1.5:7912/spool/show/31')).toEqual({ kind: 'spool', id: 31 });
+    expect(parseScanLink('http://192.168.1.5:7912/?dir=asc&sel=spool:45')).toEqual({ kind: 'spool', id: 45 });
+    expect(parseScanLink('http://192.168.1.5:7912/?sel=spool%3A46')).toEqual({ kind: 'spool', id: 46 });
+    expect(parseScanLink('http://192.168.1.5:7912/filament/show/8')).toEqual({ kind: 'filament', id: 8 });
+    expect(parseScanLink('WEB+SPOOLMAN:F-9')).toEqual({ kind: 'filament', id: 9 });
+    expect(parseScanLink('http://192.168.1.5:7912/?sel=filament%3A10')).toEqual({ kind: 'filament', id: 10 });
   });
 
   it('reads slot links, whatever the slot key holds', () => {
@@ -91,6 +97,20 @@ describe('resolveScanCode', () => {
 
   it('looks up a number no spool has as a UID typed in digits', async () => {
     expect(await resolveScanCode('04123456', deps({ '04123456': 3 }))).toEqual({ kind: 'spool', id: 3 });
+  });
+
+  it('resolves filament-linked tags when no spool holds the UID', async () => {
+    const d = {
+      ...deps(),
+      filamentByTagUid: vi.fn(async (uid: string) =>
+        uid === '0A0B0C0D' ? { id: 5, name: 'Prusament PETG Orange', material: 'PETG' } : null
+      ),
+    };
+    expect(await resolveScanCode('0a:0b:0c:0d', d)).toEqual({
+      kind: 'filament',
+      id: 5,
+      name: 'Prusament PETG Orange',
+    });
   });
 
   it('finds nothing for an unknown code, and asks Spoolman only about real UIDs', async () => {

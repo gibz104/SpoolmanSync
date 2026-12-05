@@ -8,6 +8,7 @@
  * with a message about browser permissions that no setting could fix.
  */
 import { normalizeTagUid } from '@/lib/scan-codes';
+import { OPENPRINTTAG_MIME, wrapOpenPrintTagMimePayload } from '@/lib/openprinttag';
 
 // Web NFC (Chrome on Android), which TypeScript's DOM types leave out.
 declare global {
@@ -47,6 +48,7 @@ declare global {
 
   interface NDEFRecord {
     recordType: string;
+    mediaType?: string;
     data?: DataView;
     encoding?: string;
   }
@@ -100,10 +102,12 @@ export function isSecureUrl(url: string): boolean {
   }
 }
 
-/** What a tapped tag holds: its UID ('' if not reported) and its URL and text records' text. */
+/** What a tapped tag holds: its UID ('' if not reported), URL/text records, and optional OpenPrintTag payload. */
 export interface TappedTag {
   uid: string;
   texts: string[];
+  /** Base64 NFC-V wrapped OpenPrintTag payload when an `application/vnd.openprinttag` MIME record was present. */
+  openPrintTagPayloadB64?: string;
 }
 
 /** The text of a tag's URL and text records, where a link would be. */
@@ -118,6 +122,18 @@ function recordTexts(event: NDEFReadingEvent): string[] {
     }
   }
   return texts;
+}
+
+/** Extract and wrap an OpenPrintTag MIME record payload for Spoolman 0.27.1+, if present. */
+function openPrintTagPayload(event: NDEFReadingEvent): string | undefined {
+  for (const record of event.message?.records ?? []) {
+    if (record.recordType !== 'mime' || !record.data || record.data.byteLength === 0) continue;
+    const mime = (record.mediaType ?? '').split(';')[0].trim().toLowerCase();
+    if (mime !== OPENPRINTTAG_MIME) continue;
+    const bytes = new Uint8Array(record.data.buffer, record.data.byteOffset, record.data.byteLength);
+    return wrapOpenPrintTagMimePayload(bytes);
+  }
+  return undefined;
 }
 
 /**
@@ -148,7 +164,12 @@ export function readNfcTag(signal: AbortSignal, onUnreadable?: () => void): Prom
       if (scan.signal.aborted) return;
       signal.removeEventListener('abort', cancel);
       scan.abort();
-      resolve({ uid: normalizeTagUid(event.serialNumber ?? ''), texts: recordTexts(event) });
+      const optPayload = openPrintTagPayload(event);
+      resolve({
+        uid: normalizeTagUid(event.serialNumber ?? ''),
+        texts: recordTexts(event),
+        ...(optPayload ? { openPrintTagPayloadB64: optPayload } : {}),
+      });
     };
     reader.onreadingerror = () => {
       if (!scan.signal.aborted) onUnreadable?.();

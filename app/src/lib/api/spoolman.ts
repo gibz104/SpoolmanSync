@@ -21,9 +21,12 @@ export interface Filament {
   density: number;
   diameter: number;
   weight?: number;
+  spool_weight?: number | null;
   settings_extruder_temp?: number | null;
   settings_bed_temp?: number | null;
   extra?: Record<string, string>;
+  /** Spoolman 0.27+: the NFC/RFID tags linked directly to this filament. */
+  tags?: SpoolTag[];
 }
 
 export interface Spool {
@@ -49,6 +52,45 @@ export interface SpoolTag {
   /** Upper-case hex, no separators. */
   uid: string;
   format?: string | null;
+}
+
+export interface SpoolmanTagReader {
+  reader_id: string;
+  name?: string | null;
+  last_seen: string;
+  last_uid?: string | null;
+}
+
+export interface SpoolmanDecodedTag {
+  material_class?: string | null;
+  material?: string | null;
+  name?: string | null;
+  vendor_name?: string | null;
+  article_number?: string | null;
+  color_hex?: string | null;
+  diameter?: number | null;
+  density?: number | null;
+  weight?: number | null;
+  initial_weight?: number | null;
+  spool_weight?: number | null;
+  used_weight?: number | null;
+  extruder_temp?: number | null;
+  bed_temp?: number | null;
+  instance_uuid?: string | null;
+}
+
+export interface SpoolmanTagScan {
+  uid: string;
+  reader_id: string;
+  name?: string | null;
+  format?: string | null;
+  payload_b64?: string | null;
+  matched_spool_id: number | null;
+  spool?: Spool | null;
+  matched_filament_id: number | null;
+  filament?: Filament | null;
+  decoded?: SpoolmanDecodedTag | null;
+  created?: boolean;
 }
 
 /** The error for a response Spoolman refused, carrying its HTTP status. */
@@ -205,6 +247,7 @@ export class SpoolmanClient {
   private locationResolver: LocationResolver | null = null;
   private locationMatcher: LocationMatcher | null = null;
   private unassignedLocation = '';
+  private versionPromise: Promise<{ major: number; minor: number } | null> | null = null;
 
   constructor(baseUrl: string) {
     this.baseUrl = baseUrl.replace(/\/$/, '');
@@ -260,7 +303,7 @@ export class SpoolmanClient {
    * Sanitize an extra object before writing to Spoolman.
    * Converts any entity_id in active_tray to a unique_id.
    */
-  private async sanitizeExtra(extra: Record<string, string>): Promise<Record<string, string>> {
+  private async sanitizeExtra(extra: Record<string, string | null>): Promise<Record<string, string | null>> {
     if (!this.entityIdResolver) return extra;
 
     const activeTrayRaw = extra['active_tray'];
@@ -286,16 +329,22 @@ export class SpoolmanClient {
    *
    * Spoolman merges a PATCH's extra fields by key from 0.22.0, so only the
    * changes are sent and a field another client changed meanwhile is left
-   * alone. Before 0.22.0 a PATCH replaced the whole object, so the spool's
-   * other fields (its serial, the user's own fields) have to go back with it.
+   * alone. From 0.26.0, null removes a key cleanly instead of storing "".
+   * Before 0.22.0 a PATCH replaced the whole object, so the spool's other
+   * fields (its serial, the user's own fields) have to go back with it.
    * They also go back when the version can't be read, which is safe on any
    * version.
    */
-  private async extraPatch(spool: Spool | number, changes: Record<string, string>): Promise<Record<string, string>> {
+  private async extraPatch(spool: Spool | number, changes: Record<string, string | null>): Promise<Record<string, string | null>> {
     const merges = await this.isAtLeast(22).catch(() => false);
-    if (merges) return this.sanitizeExtra({ ...changes });
+    const supportsNullClear = await this.isAtLeast(26).catch(() => false);
+    const normalized: Record<string, string | null> = {};
+    for (const [key, value] of Object.entries(changes)) {
+      normalized[key] = value === null && !supportsNullClear ? JSON.stringify('') : value;
+    }
+    if (merges) return this.sanitizeExtra(normalized);
     const current = typeof spool === 'number' ? await this.getSpool(spool) : spool;
-    return this.sanitizeExtra({ ...current.extra, ...changes });
+    return this.sanitizeExtra({ ...current.extra, ...normalized });
   }
 
   private request(endpoint: string, options: RequestInit = {}): Promise<Response> {
@@ -317,15 +366,33 @@ export class SpoolmanClient {
   }
 
   /**
+   * Check if connection is valid, surfacing Spoolman 0.26+ host-guard refusals clearly.
+   */
+  async checkConnectionDetailed(): Promise<{ ok: boolean; error?: string }> {
+    try {
+      const response = await fetch(`${this.baseUrl}/api/v1/health`, {
+        signal: AbortSignal.timeout(15_000),
+      });
+      if (response.ok) return { ok: true };
+      const body = await response.text().catch(() => '');
+      if (response.status === 400 && /SPOOLMAN_ALLOWED_HOSTS|unknown host|does not answer to/i.test(body)) {
+        return {
+          ok: false,
+          error: 'Spoolman refused this hostname. Add it to SPOOLMAN_ALLOWED_HOSTS in Spoolman and try again.',
+        };
+      }
+      return { ok: false, error: `Cannot connect to Spoolman (HTTP ${response.status})` };
+    } catch {
+      return { ok: false, error: 'Cannot connect to Spoolman' };
+    }
+  }
+
+  /**
    * Check if connection is valid
    */
   async checkConnection(): Promise<boolean> {
-    try {
-      const response = await fetch(`${this.baseUrl}/api/v1/health`);
-      return response.ok;
-    } catch {
-      return false;
-    }
+    const result = await this.checkConnectionDetailed();
+    return result.ok;
   }
 
   /**
@@ -432,10 +499,10 @@ export class SpoolmanClient {
     // whether to also clear the native location field.
     const oldTrayRaw = spool.extra?.['active_tray'];
 
-    // A JSON-encoded empty string clears the assignment (Spoolman requires
-    // extra field values to be valid JSON).
+    // Clear the assignment: null deletes the extra field row on Spoolman 0.26+,
+    // while extraPatch falls back to JSON-encoded "" on older versions.
     const body: Record<string, unknown> = {
-      extra: await this.extraPatch(spool, { active_tray: JSON.stringify('') }),
+      extra: await this.extraPatch(spool, { active_tray: null }),
     };
 
     // GUARDED location clear: only touch `location` if it still equals the label
@@ -526,7 +593,7 @@ export class SpoolmanClient {
       await this.fetch<Spool>(`/spool/${spool.id}`, {
         method: 'PATCH',
         body: JSON.stringify({
-          extra: await this.extraPatch(spool, { tag: JSON.stringify('') }),
+          extra: await this.extraPatch(spool, { tag: null }),
         }),
       });
     }
@@ -554,9 +621,18 @@ export class SpoolmanClient {
 
   /** Whether Spoolman is at least version 0.<minor>; 1.0 and later count too. */
   private async isAtLeast(minor: number): Promise<boolean> {
-    const { version } = await this.fetch<{ version?: string }>('/info');
-    const [major, min] = (version ?? '').split('.').map(Number);
-    return major > 0 || (major === 0 && min >= minor);
+    if (!this.versionPromise) {
+      this.versionPromise = this.fetch<{ version?: string }>('/info')
+        .then(({ version }) => {
+          const [major, min] = (version ?? '').split('.').map(Number);
+          if (!Number.isFinite(major) || !Number.isFinite(min)) return null;
+          return { major, minor: min };
+        })
+        .catch(() => null);
+    }
+    const parsed = await this.versionPromise;
+    if (!parsed) return false;
+    return parsed.major > 0 || (parsed.major === 0 && parsed.minor >= minor);
   }
 
   /**
@@ -569,6 +645,57 @@ export class SpoolmanClient {
     if (!target) return null;
     const spools: Spool[] = await this.fetch(`/spool?tag=${target}`);
     return spools.find(s => s.tags?.some(t => normalizeTagUid(t.uid) === target)) ?? null;
+  }
+
+  /**
+   * The filament a tag (by its hardware UID) is linked to in Spoolman (0.27+).
+   * Spoolman before 0.27 ignores the `tag` filter and lists every filament, so
+   * only a filament that actually carries the tag counts.
+   */
+  async findFilamentByTagUid(uid: string): Promise<Filament | null> {
+    const target = normalizeTagUid(uid);
+    if (!target) return null;
+    const filaments: Filament[] = await this.fetch(`/filament?tag=${target}`);
+    return filaments.find(f => f.tags?.some(t => normalizeTagUid(t.uid) === target)) ?? null;
+  }
+
+  /**
+   * List hardware tag readers that recently posted to Spoolman's scan relay (0.27+).
+   * Returns [] on older Spoolman versions or if no readers have scanned since restart.
+   */
+  async listTagReaders(): Promise<SpoolmanTagReader[]> {
+    const response = await this.request('/tag/reader');
+    if (response.status === 404) return [];
+    if (!response.ok) throw await apiError(response);
+    const data = await response.json();
+    return Array.isArray(data) ? data : [];
+  }
+
+  /**
+   * Report or decode a tag scan via Spoolman's /api/v1/tag/scan endpoint (0.27+,
+   * OpenPrintTag decoding and optional spool creation from 0.27.1).
+   */
+  async scanTag(params: {
+    uid: string;
+    reader_id?: string;
+    name?: string;
+    format?: string;
+    payload_b64?: string;
+    create?: boolean;
+  }): Promise<SpoolmanTagScan> {
+    const target = normalizeTagUid(params.uid);
+    if (!target) throw new Error(`"${params.uid}" is not a tag UID`);
+    return this.fetch<SpoolmanTagScan>('/tag/scan', {
+      method: 'POST',
+      body: JSON.stringify({
+        uid: target,
+        ...(params.reader_id ? { reader_id: params.reader_id } : {}),
+        ...(params.name ? { name: params.name } : {}),
+        ...(params.format ? { format: params.format } : {}),
+        ...(params.payload_b64 ? { payload_b64: params.payload_b64 } : {}),
+        ...(params.create !== undefined ? { create: params.create } : {}),
+      }),
+    });
   }
 
   /**
@@ -620,6 +747,17 @@ export class SpoolmanClient {
     return this.fetch(`/spool/${positiveId(spoolId, 'spool ID')}/use`, {
       method: 'PUT',
       body: JSON.stringify({ use_weight: weight }),
+    });
+  }
+
+  /**
+   * Update spool weight from a gross scale reading (filament + empty spool weight).
+   * Spoolman subtracts the spool/filament/vendor tare weight automatically.
+   */
+  async measureSpool(spoolId: number, grossWeight: number): Promise<Spool> {
+    return this.fetch(`/spool/${positiveId(spoolId, 'spool ID')}/measure`, {
+      method: 'PUT',
+      body: JSON.stringify({ weight: grossWeight }),
     });
   }
 
@@ -676,18 +814,28 @@ export class SpoolmanClient {
   }
 
   /**
-   * Save (or clear when empty) `extra.bambu_profile_id` on a Spoolman filament,
-   * preserving any other extra fields on Spoolman versions prior to 0.22.
+   * Save (or clear when empty) `extra.bambu_profile_id` on a Spoolman filament.
+   * Spoolman only began per-key merging on filament PATCH extra fields in 0.26.0
+   * (spools merged from 0.22.0), so earlier versions must send the full extra map
+   * to avoid wiping unrelated custom filament fields.
    */
   async setFilamentBambuProfile(filamentId: number, profileId: string): Promise<Filament> {
     await this.ensureBambuProfileFieldExist();
     const id = positiveId(filamentId, 'filament ID');
     const cleaned = profileId.trim();
-    const merges = await this.isAtLeast(22).catch(() => false);
-    const changes: Record<string, string> = { bambu_profile_id: JSON.stringify(cleaned) };
-    const extra = merges
-      ? changes
-      : { ...(await this.getFilament(id)).extra, ...changes };
+    const mergesFilamentExtra = await this.isAtLeast(26).catch(() => false);
+    let extra: Record<string, string | null>;
+    if (mergesFilamentExtra) {
+      extra = { bambu_profile_id: cleaned ? JSON.stringify(cleaned) : null };
+    } else {
+      const current = { ...(await this.getFilament(id)).extra };
+      if (cleaned) {
+        current.bambu_profile_id = JSON.stringify(cleaned);
+      } else {
+        delete current.bambu_profile_id;
+      }
+      extra = current;
+    }
     return this.fetch<Filament>(`/filament/${id}`, {
       method: 'PATCH',
       body: JSON.stringify({ extra }),

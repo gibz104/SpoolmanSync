@@ -82,7 +82,7 @@ describe('readNfcTag', () => {
       this.signal = options?.signal;
       if (FakeReader.scanError) throw FakeReader.scanError;
     }
-    tap(serialNumber: string, records: { recordType: string; data?: DataView }[] = []) {
+    tap(serialNumber: string, records: { recordType: string; mediaType?: string; data?: DataView }[] = []) {
       this.onreading?.({ serialNumber, message: { records } });
     }
   }
@@ -116,6 +116,21 @@ describe('readNfcTag', () => {
     const read = readNfcTag(new AbortController().signal);
     FakeReader.last.tap('aa:bb:cc:dd');
     expect(await read).toEqual({ uid: 'AABBCCDD', texts: [] });
+  });
+
+  it('wraps application/vnd.openprinttag MIME records into openPrintTagPayloadB64', async () => {
+    withReader();
+    const read = readNfcTag(new AbortController().signal);
+    const sampleCbor = new Uint8Array([0xa1, 0x00, 0x05]);
+    FakeReader.last.tap('e0:04:01:02:03:04:05:06', [
+      { recordType: 'mime', mediaType: 'application/vnd.openprinttag', data: new DataView(sampleCbor.buffer) },
+    ]);
+    const tag = await read;
+    expect(tag.uid).toBe('E004010203040506');
+    expect(tag.texts).toEqual([]);
+    expect(tag.openPrintTagPayloadB64).toBeTruthy();
+    const decoded = Buffer.from(tag.openPrintTagPayloadB64!, 'base64');
+    expect(decoded[0]).toBe(0xe1);
   });
 
   it('keeps reading past a tag it could not read, and says so', async () => {

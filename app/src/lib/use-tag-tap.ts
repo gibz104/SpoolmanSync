@@ -2,33 +2,37 @@
 
 import { useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
-import { linkTag, lookUpScanCode } from '@/lib/scan-client';
+import type { SpoolmanDecodedTag } from '@/lib/api/spoolman';
+import { linkTag, lookUpScanCode, scanOpenPrintTag } from '@/lib/scan-client';
 import { parseScanLink, type ScanTarget } from '@/lib/scan-codes';
 import { nfcErrorMessage, readNfcTag } from '@/lib/web-nfc';
+
+export type NavigableScanTarget = Extract<ScanTarget, { kind: 'spool' | 'slot' }>;
 
 export type TagTapState =
   | { step: 'idle' }
   /** `hint`: why the last tag held to the phone did nothing. */
   | { step: 'reading'; hint?: string }
   | { step: 'looking-up' }
-  /** A tag with no link on it that Spoolman doesn't know, so it can be linked to a spool. */
-  | { step: 'unlinked'; uid: string }
+  /** A tag linked directly to a filament in Spoolman (0.27+); pick one of its spools. */
+  | { step: 'filament'; filamentId: number; filamentName?: string; uid?: string }
+  /** A tag with no link on it that Spoolman doesn't know, so it can be linked or created via OpenPrintTag. */
+  | { step: 'unlinked'; uid: string; openPrintTagPayloadB64?: string; decoded?: SpoolmanDecodedTag | null }
   | { step: 'error'; message: string };
 
 /**
  * Read one NFC tag with this phone and find what it points at (#89): a spool or
- * slot link written on it, or else the spool Spoolman has the tag's UID linked
- * to. That goes to `onTarget`, which can return a message to show instead when
- * the tag is no use where it was read. Only for a page with no NFC blocker
- * (see useNfcBlocker). Reading stops on cancel() and when the page unmounts.
+ * slot link written on it, or else the spool or filament Spoolman has the tag's
+ * UID linked to, or an OpenPrintTag payload decoded by Spoolman 0.27.1+.
+ * Reading stops on cancel() and when the page unmounts.
  */
-export function useTagTap(onTarget: (target: ScanTarget) => string | void) {
+export function useTagTap(onTarget: (target: NavigableScanTarget) => string | void) {
   const [state, setState] = useState<TagTapState>({ step: 'idle' });
   const scan = useRef<AbortController | null>(null);
 
   useEffect(() => () => scan.current?.abort(), []);
 
-  const found = (target: ScanTarget) => {
+  const found = (target: NavigableScanTarget) => {
     const message = onTarget(target);
     setState(message ? { step: 'error', message } : { step: 'idle' });
   };
@@ -54,6 +58,10 @@ export function useTagTap(onTarget: (target: ScanTarget) => string | void) {
     for (const text of tag.texts) {
       const target = parseScanLink(text);
       if (!target) continue;
+      if (target.kind === 'filament') {
+        setState({ step: 'filament', filamentId: target.id, filamentName: target.name, uid: tag.uid || undefined });
+        return;
+      }
       // A sticker written before tags were linked in Spoolman says which spool
       // it is on, so Spoolman learns its UID now, without rewriting it. Never
       // taken from a spool Spoolman already has it linked to.
@@ -69,8 +77,42 @@ export function useTagTap(onTarget: (target: ScanTarget) => string | void) {
     try {
       const target = await lookUpScanCode(tag.uid);
       if (controller.signal.aborted) return;
-      if (target) found(target);
-      else setState({ step: 'unlinked', uid: tag.uid });
+      if (target) {
+        if (target.kind === 'filament') {
+          setState({ step: 'filament', filamentId: target.id, filamentName: target.name, uid: tag.uid });
+        } else {
+          found(target);
+        }
+        return;
+      }
+
+      // Unknown UID: if the tag carried an OpenPrintTag MIME record, ask Spoolman 0.27.1+ to decode it.
+      if (tag.openPrintTagPayloadB64) {
+        const opt = await scanOpenPrintTag(tag.uid, tag.openPrintTagPayloadB64, false);
+        if (controller.signal.aborted) return;
+        if (opt.scan?.matched_spool_id) {
+          found({ kind: 'spool', id: opt.scan.matched_spool_id });
+          return;
+        }
+        if (opt.scan?.matched_filament_id) {
+          setState({
+            step: 'filament',
+            filamentId: opt.scan.matched_filament_id,
+            filamentName: opt.scan.filament?.name || opt.scan.filament?.material || undefined,
+            uid: tag.uid,
+          });
+          return;
+        }
+        setState({
+          step: 'unlinked',
+          uid: tag.uid,
+          openPrintTagPayloadB64: tag.openPrintTagPayloadB64,
+          decoded: opt.scan?.decoded ?? null,
+        });
+        return;
+      }
+
+      setState({ step: 'unlinked', uid: tag.uid });
     } catch {
       if (!controller.signal.aborted) setState({ step: 'error', message: 'Could not look the tag up in Spoolman.' });
     }
