@@ -10,7 +10,7 @@
  */
 import prisma from '@/lib/db';
 import { HomeAssistantClient, type HAPrinter } from '@/lib/api/homeassistant';
-import { SpoolmanClient, type Spool } from '@/lib/api/spoolman';
+import { SpoolmanClient, normalizeTag, type Spool } from '@/lib/api/spoolman';
 import { createActivityLog } from '@/lib/activity-log';
 import { checkAndUpdateAlerts } from '@/lib/alerts';
 import {
@@ -30,6 +30,9 @@ import { watchFor, watchedEntities, type PrinterWatch } from './printers';
 import { ABANDON_AFTER_MS, advance, missedPrint, plateMark, type Ended, type Job, type Outcome, type PreviousPrint, type SessionState } from './session';
 import { assignedSpools, markInterruptedWrites, settle, type SettleResult } from './ledger';
 import { removeLegacyEntities } from './legacy-cleanup';
+
+/** Settings key to stop automatic Bambu RFID serial learning during prints (#111). */
+export const NEVER_AUTO_LEARN_SERIAL_KEY = 'never_auto_learn_serial';
 
 const HEARTBEAT_MS = 60_000;
 const REDISCOVER_MS = 10 * 60_000;
@@ -573,15 +576,53 @@ export class UsageTracker {
    * Store the Bambu spool serial (tray_uuid) on a spool that was just billed from
    * that tray, so it is auto-assigned when reinserted. Bambu only: Creality has
    * no per-spool serial (see src/lib/creality.ts).
+   *
+   * Never steals a serial another spool already holds, and never overwrites a
+   * different serial already on this spool (#111).
    */
   private async learnSerial(spoolman: SpoolmanClient, spool: Spool, entityId: string | null): Promise<void> {
     const serial = entityId ? this.source.states.get(entityId)?.attributes.tray_uuid : undefined;
-    if (typeof serial !== 'string' || !isValidTrayUuid(serial) || spool.extra?.tag === JSON.stringify(serial)) return;
-    const key = `${spool.id}:${serial}`;
+    if (typeof serial !== 'string' || !isValidTrayUuid(serial)) return;
+    const target = normalizeTag(serial);
+    const existingTag = normalizeTag(spool.extra?.tag);
+    if (existingTag === target) return;
+
+    const disabled = await prisma.settings.findUnique({ where: { key: NEVER_AUTO_LEARN_SERIAL_KEY } });
+    if (disabled?.value === 'true') return;
+
+    const key = `${spool.id}:${target}`;
     if (this.taggedSerials.has(key)) return;
     this.taggedSerials.add(key);
+
     try {
-      await spoolman.setSpoolTag(spool.id, serial);
+      if (existingTag !== '') {
+        await createActivityLog({
+          type: 'usage_attention',
+          message: `Skipped storing Bambu serial on spool #${spool.id} (${spool.filament.name}) because it already has a different serial. Check that the right spool is assigned to this tray.`,
+          details: { spoolId: spool.id, trayUuid: serial, reason: 'spool_already_has_serial' },
+        });
+        return;
+      }
+
+      const saved = await spoolman.addSpoolTag(spool.id, serial);
+      if (!saved) {
+        const spools = await this.spools(spoolman, true).catch(() => [] as Spool[]);
+        const holder = spools.find(s => s.id !== spool.id && normalizeTag(s.extra?.tag) === target);
+        await createActivityLog({
+          type: 'usage_attention',
+          message: holder
+            ? `Skipped storing Bambu serial on spool #${spool.id} (${spool.filament.name}) because spool #${holder.id} (${holder.filament.name}) already has this serial. Check that the right spool is assigned to this tray.`
+            : `Skipped storing Bambu serial on spool #${spool.id} (${spool.filament.name}) because this serial or spool already has a tag stored. Check that the right spool is assigned to this tray.`,
+          details: {
+            spoolId: spool.id,
+            ...(holder ? { holderSpoolId: holder.id } : {}),
+            trayUuid: serial,
+            reason: holder ? 'serial_already_assigned' : 'tag_conflict',
+          },
+        });
+        return;
+      }
+
       await createActivityLog({
         type: 'tag_stored',
         message: `Stored spool serial on spool #${spool.id} (${spool.filament.name})`,

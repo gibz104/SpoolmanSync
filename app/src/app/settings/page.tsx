@@ -46,6 +46,7 @@ interface Settings {
   neverAutoClearTray?: boolean;
   ignoreColorMismatch?: boolean;
   suggestSpoolsForSerial?: boolean;
+  neverAutoLearnSerial?: boolean;
   bambuFilamentWriteback?: boolean;
   webhookConfigured?: boolean;
 }
@@ -129,6 +130,7 @@ function SettingsContent() {
   const [neverAutoClearTray, setNeverAutoClearTray] = useState(false);
   const [ignoreColorMismatch, setIgnoreColorMismatch] = useState(false);
   const [suggestSpoolsForSerial, setSuggestSpoolsForSerial] = useState(false);
+  const [neverAutoLearnSerial, setNeverAutoLearnSerial] = useState(false);
   const [bambuFilamentWriteback, setBambuFilamentWriteback] = useState(false);
   const [crealityFilamentWriteback, setCrealityFilamentWriteback] = useState(false);
   const [syncSpoolmanLocation, setSyncSpoolmanLocation] = useState(false);
@@ -344,6 +346,9 @@ function SettingsContent() {
       }
       if (data.suggestSpoolsForSerial !== undefined) {
         setSuggestSpoolsForSerial(data.suggestSpoolsForSerial);
+      }
+      if (data.neverAutoLearnSerial !== undefined) {
+        setNeverAutoLearnSerial(data.neverAutoLearnSerial);
       }
       if (data.bambuFilamentWriteback !== undefined) {
         setBambuFilamentWriteback(data.bambuFilamentWriteback);
@@ -1825,6 +1830,35 @@ function SettingsContent() {
                       hint="Bambu Lab only. When a tray holds a Bambu spool whose RFID serial no spool has yet, its assignment dialog lists the likely matches first: the same material and color, a Bambu or blank vendor, no serial yet, and in no other tray. Picking one asks whether to save the serial to it right away, so the spool is assigned automatically whenever it's loaded. Otherwise the serial is saved after the spool's first print."
                     >
                       Suggest spools for new Bambu spools
+                    </LabelWithHint>
+                  </div>
+
+                  <div className="flex items-center space-x-3">
+                    <Checkbox
+                      id="never-auto-learn-serial"
+                      checked={neverAutoLearnSerial}
+                      onCheckedChange={async (checked) => {
+                        const enabled = checked === true;
+                        setNeverAutoLearnSerial(enabled);
+                        try {
+                          const res = await fetch('/api/settings', {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ type: 'never_auto_learn_serial', enabled }),
+                          });
+                          if (!res.ok) throw new Error();
+                          toast.success(enabled ? 'Automatic Bambu serial learning turned off' : 'Automatic Bambu serial learning turned on');
+                        } catch {
+                          setNeverAutoLearnSerial(!enabled);
+                          toast.error('Failed to save setting');
+                        }
+                      }}
+                    />
+                    <LabelWithHint
+                      htmlFor="never-auto-learn-serial"
+                      hint="Bambu Lab only. Stop SpoolmanSync from writing Bambu RFID serials to spools in Spoolman during prints. Useful if you add spool serials yourself with an NFC reader. Existing serials in Spoolman are still used to auto-assign spools when loaded."
+                    >
+                      Never auto-learn Bambu RFID serials
                     </LabelWithHint>
                   </div>
 

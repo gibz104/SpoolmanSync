@@ -190,6 +190,16 @@ describe('addSpoolTag', () => {
     expect(await client.addSpoolTag(7, 'A1B2C3D4')).toBe(true);
     expect(calls.filter(c => c.method === 'PATCH')).toHaveLength(0);
   });
+
+  it('writes nothing when the spool already holds a different serial', async () => {
+    for (const existing of ['"DEADBEEF"', 'deadbeef']) {
+      const calls = installFetch([spoolWithTag(7, existing)]);
+      const client = new SpoolmanClient('http://spoolman');
+
+      expect(await client.addSpoolTag(7, 'A1B2C3D4')).toBe(false);
+      expect(calls.filter(c => c.method === 'PATCH')).toHaveLength(0);
+    }
+  });
 });
 
 describe('countTaggedSpools (diagnostic)', () => {

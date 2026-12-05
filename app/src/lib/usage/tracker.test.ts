@@ -8,7 +8,7 @@ import type { HAPrinter } from '@/lib/api/homeassistant';
 import type { SpoolmanClient } from '@/lib/api/spoolman';
 import { filamentWeight } from '@/lib/webhook-helpers';
 import { spoolEvents, SPOOL_UPDATED, type SpoolUpdateEvent } from '@/lib/events';
-import { UsageTracker } from './tracker';
+import { UsageTracker, NEVER_AUTO_LEARN_SERIAL_KEY } from './tracker';
 
 /**
  * The usage tracker end to end: Home Assistant entity changes in, Spoolman
@@ -47,6 +47,7 @@ beforeEach(async () => {
   await prisma.usageDeduction.deleteMany();
   await prisma.printSession.deleteMany();
   await prisma.activityLog.deleteMany();
+  await prisma.settings.deleteMany();
   ha = new FakeHA();
   spoolman = new FakeSpoolman();
   printers = [bambuPrinter()];
@@ -569,6 +570,55 @@ describe('Bambu', () => {
   it('stores the Bambu spool serial on the spool it billed', async () => {
     ha.attr(X1.tray(1), { tray_uuid: 'A1B2C3D4E5F60718' });
     await bambuPrint(ha, flush, { name: 'benchy', plate: 10, tray: 1 });
+    expect(spoolman.spools.find(s => s.id === 1)!.extra.tag).toBe(JSON.stringify('A1B2C3D4E5F60718'));
+  });
+
+  it('never steals a Bambu serial already held by another spool (#111)', async () => {
+    // Spool #2 already has this Bambu serial (e.g. entered by hand via NFC scanner),
+    // while spool #1 (non-Bambu) is still assigned to tray 1 when the user prints.
+    spoolman.spools.find(s => s.id === 2)!.extra.tag = 'a1b2c3d4e5f60718';
+    ha.attr(X1.tray(1), { tray_uuid: 'A1B2C3D4E5F60718' });
+    await bambuPrint(ha, flush, { name: 'benchy', plate: 10, tray: 1 });
+
+    expect(spoolman.spools.find(s => s.id === 2)!.extra.tag).toBe('a1b2c3d4e5f60718');
+    expect(spoolman.spools.find(s => s.id === 1)!.extra.tag).toBeUndefined();
+    const warnings = await prisma.activityLog.findMany({ where: { type: 'usage_attention' } });
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0].message).toContain('spool #2');
+    expect(warnings[0].message).toContain('already has this serial');
+  });
+
+  it('never overwrites a different Bambu serial already on the billed spool (#111)', async () => {
+    spoolman.spools.find(s => s.id === 1)!.extra.tag = JSON.stringify('1122334455667788');
+    ha.attr(X1.tray(1), { tray_uuid: 'A1B2C3D4E5F60718' });
+    await bambuPrint(ha, flush, { name: 'benchy', plate: 10, tray: 1 });
+
+    expect(spoolman.spools.find(s => s.id === 1)!.extra.tag).toBe(JSON.stringify('1122334455667788'));
+    const warnings = await prisma.activityLog.findMany({ where: { type: 'usage_attention' } });
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0].message).toContain('already has a different serial');
+  });
+
+  it('recognizes a matching hand-entered bare serial without rewriting or warning', async () => {
+    spoolman.spools.find(s => s.id === 1)!.extra.tag = 'a1b2c3d4e5f60718';
+    ha.attr(X1.tray(1), { tray_uuid: 'A1B2C3D4E5F60718' });
+    await bambuPrint(ha, flush, { name: 'benchy', plate: 10, tray: 1 });
+
+    expect(spoolman.spools.find(s => s.id === 1)!.extra.tag).toBe('a1b2c3d4e5f60718');
+    expect(await prisma.activityLog.findMany({ where: { type: { in: ['tag_stored', 'usage_attention'] } } })).toHaveLength(0);
+  });
+
+  it('skips automatic serial learning when never_auto_learn_serial is enabled (#111)', async () => {
+    await prisma.settings.create({ data: { key: NEVER_AUTO_LEARN_SERIAL_KEY, value: 'true' } });
+    ha.attr(X1.tray(1), { tray_uuid: 'A1B2C3D4E5F60718' });
+    await bambuPrint(ha, flush, { name: 'benchy', plate: 10, tray: 1 });
+
+    expect(spoolman.spools.find(s => s.id === 1)!.extra.tag).toBeUndefined();
+    expect(await prisma.activityLog.findMany({ where: { type: { in: ['tag_stored', 'usage_attention'] } } })).toHaveLength(0);
+
+    // Turning the opt-out back off allows learning without restarting the tracker.
+    await prisma.settings.update({ where: { key: NEVER_AUTO_LEARN_SERIAL_KEY }, data: { value: 'false' } });
+    await bambuPrint(ha, flush, { name: 'benchy-2', plate: 12, tray: 1 });
     expect(spoolman.spools.find(s => s.id === 1)!.extra.tag).toBe(JSON.stringify('A1B2C3D4E5F60718'));
   });
 

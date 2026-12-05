@@ -10,7 +10,7 @@ import {
   completeHAOnboarding,
 } from '@/lib/api/homeassistant';
 import { createActivityLog } from '@/lib/activity-log';
-import { reconnectUsageTracker } from '@/lib/usage/tracker';
+import { reconnectUsageTracker, NEVER_AUTO_LEARN_SERIAL_KEY } from '@/lib/usage/tracker';
 import { isWebhookAuthEnabled } from '@/lib/webhook-secret';
 import { parseJsonObject, parseServiceUrl, trimTrailingSlashes } from '@/lib/url-safety';
 import { PRINTER_ORDER_KEY, isPrinterOrder, mergePrinterOrder, parsePrinterOrder } from '@/lib/printer-order';
@@ -65,6 +65,7 @@ export async function GET() {
       const neverAutoClearSetting = await prisma.settings.findUnique({ where: { key: 'never_auto_clear_tray' } });
       const ignoreColorSetting = await prisma.settings.findUnique({ where: { key: 'ignore_color_mismatch' } });
       const suggestSpoolsSetting = await prisma.settings.findUnique({ where: { key: SUGGEST_SPOOLS_KEY } });
+      const neverAutoLearnSetting = await prisma.settings.findUnique({ where: { key: NEVER_AUTO_LEARN_SERIAL_KEY } });
       const bambuWritebackSetting = await prisma.settings.findUnique({ where: { key: BAMBU_WRITEBACK_KEY } });
       const crealityWritebackSetting = await prisma.settings.findUnique({ where: { key: CREALITY_WRITEBACK_KEY } });
       const syncLocationSetting = await prisma.settings.findUnique({ where: { key: 'sync_spoolman_location' } });
@@ -89,6 +90,7 @@ export async function GET() {
         neverAutoClearTray: neverAutoClearSetting?.value === 'true',
         ignoreColorMismatch: ignoreColorSetting?.value === 'true',
         suggestSpoolsForSerial: suggestSpoolsSetting?.value === 'true',
+        neverAutoLearnSerial: neverAutoLearnSetting?.value === 'true',
         bambuFilamentWriteback: bambuWritebackSetting?.value === 'true',
         crealityFilamentWriteback: crealityWritebackSetting?.value === 'true',
         syncSpoolmanLocation: syncLocationSetting?.value === 'true',
@@ -282,6 +284,7 @@ export async function GET() {
     const neverAutoClearSetting = await prisma.settings.findUnique({ where: { key: 'never_auto_clear_tray' } });
     const ignoreColorSetting = await prisma.settings.findUnique({ where: { key: 'ignore_color_mismatch' } });
     const suggestSpoolsSetting = await prisma.settings.findUnique({ where: { key: SUGGEST_SPOOLS_KEY } });
+    const neverAutoLearnSetting = await prisma.settings.findUnique({ where: { key: NEVER_AUTO_LEARN_SERIAL_KEY } });
     const bambuWritebackSetting = await prisma.settings.findUnique({ where: { key: BAMBU_WRITEBACK_KEY } });
     const crealityWritebackSetting = await prisma.settings.findUnique({ where: { key: CREALITY_WRITEBACK_KEY } });
     const syncLocationSetting = await prisma.settings.findUnique({ where: { key: 'sync_spoolman_location' } });
@@ -302,6 +305,7 @@ export async function GET() {
       neverAutoClearTray: neverAutoClearSetting?.value === 'true',
       ignoreColorMismatch: ignoreColorSetting?.value === 'true',
       suggestSpoolsForSerial: suggestSpoolsSetting?.value === 'true',
+      neverAutoLearnSerial: neverAutoLearnSetting?.value === 'true',
       bambuFilamentWriteback: bambuWritebackSetting?.value === 'true',
       crealityFilamentWriteback: crealityWritebackSetting?.value === 'true',
       syncSpoolmanLocation: syncLocationSetting?.value === 'true',
@@ -503,6 +507,19 @@ export async function POST(request: NextRequest) {
       await prisma.settings.upsert({
         where: { key: SUGGEST_SPOOLS_KEY },
         create: { key: SUGGEST_SPOOLS_KEY, value: String(enabled) },
+        update: { value: String(enabled) },
+      });
+      return NextResponse.json({ success: true });
+    }
+
+    if (type === NEVER_AUTO_LEARN_SERIAL_KEY) {
+      // Stop automatic Bambu RFID serial learning during prints for users who
+      // populate spool tags in Spoolman themselves (issue #111). Existing tags
+      // are still used for auto-assignment when a spool is loaded.
+      const enabled = body.enabled === true;
+      await prisma.settings.upsert({
+        where: { key: NEVER_AUTO_LEARN_SERIAL_KEY },
+        create: { key: NEVER_AUTO_LEARN_SERIAL_KEY, value: String(enabled) },
         update: { value: String(enabled) },
       });
       return NextResponse.json({ success: true });

@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import type { HAPrinter } from '@/lib/api/homeassistant';
-import type { Spool } from '@/lib/api/spoolman';
+import { normalizeTag, type Spool } from '@/lib/api/spoolman';
 import type { EntityMap } from './entities';
 
 const dbFile = join(mkdtempSync(join(tmpdir(), 'spoolmansync-usage-')), 'test.db');
@@ -145,6 +145,20 @@ export class FakeSpoolman {
     const spool = this.spools.find(s => s.id === spoolId)!;
     spool.extra = { ...spool.extra, tag: JSON.stringify(tag) };
     return structuredClone(spool);
+  }
+
+  async addSpoolTag(spoolId: number, tag: string): Promise<boolean> {
+    if (this.failWith) throw this.failWith;
+    const target = normalizeTag(tag);
+    if (!target) return false;
+    const active = this.spools.filter(s => !s.archived);
+    const holder = active.find(s => normalizeTag(s.extra?.tag) === target);
+    if (holder) return holder.id === spoolId;
+    const current = active.find(s => s.id === spoolId);
+    if (current && normalizeTag(current.extra?.tag) !== '') return false;
+    if (!current) return false;
+    current.extra = { ...current.extra, tag: JSON.stringify(tag) };
+    return true;
   }
 }
 

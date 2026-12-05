@@ -557,16 +557,18 @@ export class SpoolmanClient {
   }
 
   /**
-   * Store a Bambu spool serial on a spool unless another spool has it: then
-   * nothing is written, and false is returned. For a serial the user confirms
-   * when assigning a spool (#104), which must not take it from another spool
-   * the way setSpoolTag does.
+   * Store a Bambu spool serial on a spool unless another spool already holds
+   * it or this spool already holds a different serial. In either conflict case
+   * nothing is written and false is returned (#104, #111).
    */
   async addSpoolTag(spoolId: number, trayUuid: string): Promise<boolean> {
     const target = normalizeTag(trayUuid);
     if (!target) return false;
-    const holder = (await this.getSpools()).find(s => normalizeTag(s.extra?.['tag']) === target);
+    const spools = await this.getSpools();
+    const holder = spools.find(s => normalizeTag(s.extra?.['tag']) === target);
     if (holder) return holder.id === spoolId;
+    const current = spools.find(s => s.id === spoolId);
+    if (current && normalizeTag(current.extra?.['tag']) !== '') return false;
 
     await this.fetch<Spool>(`/spool/${positiveId(spoolId, 'spool ID')}`, {
       method: 'PATCH',
