@@ -20,6 +20,7 @@ vi.mock('@/lib/db', () => {
 const discoverPrinters = vi.hoisted(() => vi.fn());
 vi.mock('@/lib/api/homeassistant', () => ({
   AMS_3H_NAME: 'AMS 3H',
+  AMS_3P_NAME: 'AMS 3P',
   HomeAssistantClient: { fromConnection: async () => ({ discoverPrinters }) },
 }));
 
