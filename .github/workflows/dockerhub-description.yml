@@ -1,0 +1,139 @@
+name: Sync Docker Hub Descriptions
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'README.md'
+      - '.github/workflows/dockerhub-description.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dockerhub-description
+  cancel-in-progress: true
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Update Docker Hub repository descriptions
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import sys
+          import urllib.error
+          import urllib.request
+
+          username = os.environ.get("DOCKERHUB_USERNAME", "").strip()
+          token = os.environ.get("DOCKERHUB_TOKEN", "").strip()
+          gh_repo = os.environ.get("GITHUB_REPOSITORY", "gibz104/SpoolmanSync").strip()
+
+          if not username or not token:
+              print("DOCKERHUB_USERNAME or DOCKERHUB_TOKEN secret is not set; skipping.")
+              sys.exit(0)
+
+          with open("README.md", "r", encoding="utf-8") as f:
+              readme = f.read()
+
+          raw_base = f"https://raw.githubusercontent.com/{gh_repo}/main/"
+          blob_base = f"https://github.com/{gh_repo}/blob/main/"
+
+          def is_relative(target: str) -> bool:
+              return not target.startswith(("http://", "https://", "#", "mailto:"))
+
+          # 1. Rewrite relative image URLs to raw.githubusercontent.com so images render on Docker Hub.
+          def rewrite_image(match: re.Match) -> str:
+              alt, target = match.group(1), match.group(2).strip()
+              if not is_relative(target):
+                  return match.group(0)
+              return f"![{alt}]({raw_base}{target.lstrip('./')})"
+
+          transformed = re.sub(r"!\[([^\]]*)\]\(([^)]+)\)", rewrite_image, readme)
+
+          # 2. Rewrite remaining relative markdown links (including badge outer links) to GitHub blob URLs.
+          def rewrite_link(match: re.Match) -> str:
+              target = match.group(1).strip()
+              if not is_relative(target):
+                  return match.group(0)
+              return f"]({blob_base}{target.lstrip('./')})"
+
+          transformed = re.sub(r"\]\(([^)]+)\)", rewrite_link, transformed)
+
+          # 3. Strip GitHub-only alert tags (> [!NOTE], etc.) so Docker Hub renders clean blockquotes.
+          transformed = re.sub(r"^> \[!(?:NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*\n", "", transformed, flags=re.MULTILINE)
+
+          def api_request(url: str, method: str, payload: dict, bearer: str | None = None) -> dict:
+              data = json.dumps(payload).encode("utf-8")
+              headers = {"Content-Type": "application/json", "Accept": "application/json"}
+              if bearer:
+                  headers["Authorization"] = f"Bearer {bearer}"
+              req = urllib.request.Request(url, data=data, headers=headers, method=method)
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as resp:
+                      body = resp.read().decode("utf-8")
+                      return json.loads(body) if body else {}
+              except urllib.error.HTTPError as e:
+                  err_body = e.read().decode("utf-8", errors="replace")
+                  raise RuntimeError(f"{method} {url} failed with HTTP {e.code}: {err_body}") from None
+
+          # Exchange Docker Hub username + PAT for a short-lived Hub API JWT.
+          try:
+              auth = api_request(
+                  "https://hub.docker.com/v2/auth/token",
+                  "POST",
+                  {"identifier": username, "secret": token},
+              )
+              jwt = auth.get("access_token")
+          except RuntimeError:
+              auth = api_request(
+                  "https://hub.docker.com/v2/users/login/",
+                  "POST",
+                  {"username": username, "password": token},
+              )
+              jwt = auth.get("token")
+
+          if not jwt:
+              raise RuntimeError("Docker Hub authentication returned no token.")
+
+          repos = [
+              (
+                  "spoolmansync",
+                  "Automatic Bambu Lab and Creality filament tracking for Spoolman via Home Assistant.",
+                  "",
+              ),
+              (
+                  "spoolmansync-homeassistant",
+                  "Pre-configured Home Assistant image for SpoolmanSync embedded mode (Bambu Lab & Creality).",
+                  "> This is the pre-configured Home Assistant companion image used by SpoolmanSync's embedded Docker Compose profile.\n\n",
+              ),
+              (
+                  "spoolmansync-addon",
+                  "Home Assistant add-on image for SpoolmanSync (Bambu Lab and Creality filament tracking).",
+                  "> This is the Home Assistant add-on image for SpoolmanSync, installed via the Home Assistant add-on repository.\n\n",
+              ),
+          ]
+
+          namespace = username.lower()
+          for repo_name, short_desc, intro in repos:
+              assert len(short_desc) <= 100, f"Short description too long for {repo_name}: {len(short_desc)}"
+              full_desc = intro + transformed
+              byte_len = len(full_desc.encode("utf-8"))
+              if byte_len > 25000:
+                  raise RuntimeError(f"Full description for {repo_name} is {byte_len} bytes (Docker Hub max is 25000).")
+              url = f"https://hub.docker.com/v2/repositories/{namespace}/{repo_name}/"
+              api_request(url, "PATCH", {"description": short_desc, "full_description": full_desc}, bearer=jwt)
+              print(f"Updated {namespace}/{repo_name} ({byte_len} bytes)")
+          PY
