@@ -137,13 +137,13 @@ function ScanPageContent() {
             </CardDescription>
           </CardHeader>
           <CardContent>
-            <NFCReader spools={allSpools} />
+            <NFCReader spools={allSpools} spoolsLoading={spoolsLoading} />
           </CardContent>
         </Card>
       )}
 
       {/* Spoolman 0.27+ Hardware Tag Reader Relay (ESPHome / PN532) */}
-      <SpoolmanTagRelayCard spools={allSpools} />
+      <SpoolmanTagRelayCard spools={allSpools} spoolsLoading={spoolsLoading} />
 
       {/* Filament match picker (when a scanned link or tag points to a filament) */}
       {matchedFilament && (() => {
@@ -157,12 +157,18 @@ function ScanPageContent() {
                   Matched filament {matchedFilament.name ? `"${matchedFilament.name}"` : `#${matchedFilament.id}`}
                 </AlertTitle>
                 <AlertDescription>
-                  {matchingSpools.length > 0
-                    ? 'Pick one of its active spools to assign.'
-                    : 'No active spools were found for this filament in Spoolman.'}
+                  {spoolsLoading
+                    ? 'Loading active spools from Spoolman...'
+                    : matchingSpools.length > 0
+                      ? 'Pick one of its active spools to assign.'
+                      : 'No active spools were found for this filament in Spoolman.'}
                 </AlertDescription>
               </Alert>
-              {matchingSpools.length > 0 && (
+              {spoolsLoading ? (
+                <div className="flex items-center justify-center py-6">
+                  <div className="animate-spin rounded-full h-6 w-6 border-b-2 border-primary" />
+                </div>
+              ) : matchingSpools.length > 0 && (
                 <SpoolPickList
                   spools={matchingSpools}
                   onPick={spool => router.push(`/scan/spool/${spool.id}`)}

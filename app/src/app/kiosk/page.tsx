@@ -16,6 +16,8 @@ import { lookUpScanCode, scanOpenPrintTag } from '@/lib/scan-client';
 import type { RelayTagScan } from '@/lib/spoolman-tag-relay';
 import { useSpoolmanTagRelay } from '@/lib/use-spoolman-tag-relay';
 
+const RELAY_DEDUPE_WINDOW_MS = 1500;
+
 export default function KioskPage() {
   const router = useRouter();
   const [enabled, setEnabled] = useState(false);
@@ -25,29 +27,72 @@ export default function KioskPage() {
   const [filamentPick, setFilamentPick] = useState<{ id: number; name?: string; spools: Spool[] } | null>(null);
   const [pendingOpenPrintTag, setPendingOpenPrintTag] = useState<RelayTagScan | null>(null);
   const [creatingFromTag, setCreatingFromTag] = useState(false);
+  const [createTagError, setCreateTagError] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const creatingFromTagRef = useRef(false);
+  const lastRelayScanRef = useRef<{ uid: string; at: number } | null>(null);
+  const filamentFetchAbortRef = useRef<AbortController | null>(null);
+  const filamentFetchSeqRef = useRef(0);
 
   useEffect(() => {
     setEnabled(isKioskMode());
     setChecking(false);
   }, []);
 
+  useEffect(() => () => filamentFetchAbortRef.current?.abort(), []);
+
+  const cancelFilamentLoad = useCallback(() => {
+    filamentFetchAbortRef.current?.abort();
+    filamentFetchAbortRef.current = null;
+    filamentFetchSeqRef.current += 1;
+  }, []);
+
   const loadSpoolsForFilament = useCallback(async (filamentId: number, filamentName?: string) => {
+    filamentFetchAbortRef.current?.abort();
+    const controller = new AbortController();
+    filamentFetchAbortRef.current = controller;
+    const seq = ++filamentFetchSeqRef.current;
+
     try {
-      const res = await fetch('/api/spools');
-      const data = res.ok ? await res.json() : { spools: [] };
+      const res = await fetch('/api/spools', { signal: controller.signal });
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status}`);
+      }
+      const data = await res.json();
+      if (controller.signal.aborted || seq !== filamentFetchSeqRef.current) return;
       const list = ((data.spools || []) as Spool[]).filter(s => s.filament.id === filamentId);
       setFilamentPick({ id: filamentId, name: filamentName, spools: list });
-    } catch {
+    } catch (err) {
+      if (controller.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+        return;
+      }
+      if (seq !== filamentFetchSeqRef.current) return;
       setNotFound('Could not load spools for that filament');
     }
   }, []);
 
   const handleRelayScan = useCallback((scan: RelayTagScan) => {
-    if (!enabled) return;
+    if (!enabled || creatingFromTagRef.current) return;
+
+    const uid = scan.uid.trim().toLowerCase();
+    const now = Date.now();
+    if (
+      uid &&
+      lastRelayScanRef.current &&
+      lastRelayScanRef.current.uid === uid &&
+      now - lastRelayScanRef.current.at < RELAY_DEDUPE_WINDOW_MS
+    ) {
+      return;
+    }
+    if (uid) {
+      lastRelayScanRef.current = { uid, at: now };
+    }
+
+    cancelFilamentLoad();
     setNotFound(null);
     setFilamentPick(null);
     setPendingOpenPrintTag(null);
+    setCreateTagError(null);
 
     if (scan.matchedSpoolId) {
       router.push(`/scan/spool/${scan.matchedSpoolId}`);
@@ -62,28 +107,37 @@ export default function KioskPage() {
       return;
     }
     setNotFound(`Tag ${scan.uid} is not linked to a spool in Spoolman yet.`);
-  }, [enabled, router, loadSpoolsForFilament]);
+  }, [enabled, router, loadSpoolsForFilament, cancelFilamentLoad]);
 
   const relay = useSpoolmanTagRelay(handleRelayScan);
 
-  // Keep input focused in kiosk idle mode, but never steal focus while the
-  // user is actively interacting: skip if the input is already focused, if it
-  // holds text, or if a filament/OpenPrintTag choice is on screen.
+  const focusScanInput = useCallback(() => {
+    if (relay.selection) return;
+    const input = inputRef.current;
+    if (!input) return;
+    const active = document.activeElement;
+    if (active === input) return;
+    if (active && ['SELECT', 'BUTTON', 'INPUT', 'A', 'TEXTAREA'].includes(active.tagName)) return;
+    input.focus();
+  }, [relay.selection]);
+
+  // Event-driven focus management for USB keyboard readers: focus when idle
+  // screen mounts or returns from a modal choice, and when the window regains
+  // focus, without polling or stealing focus from controls or hardware relays.
   useEffect(() => {
-    if (!enabled || filamentPick || pendingOpenPrintTag) return;
-    const refocus = () => {
-      const input = inputRef.current;
-      if (!input) return;
-      const active = document.activeElement;
-      if (active === input) return;
-      if (active && ['SELECT', 'BUTTON', 'INPUT'].includes(active.tagName)) return;
-      if (input.value) return;
-      input.focus();
+    if (!enabled || filamentPick || pendingOpenPrintTag || relay.selection) return;
+    focusScanInput();
+    const handleWindowFocus = () => {
+      if (document.visibilityState === 'hidden') return;
+      focusScanInput();
     };
-    refocus();
-    const interval = setInterval(refocus, 1000);
-    return () => clearInterval(interval);
-  }, [enabled, filamentPick, pendingOpenPrintTag]);
+    window.addEventListener('focus', handleWindowFocus);
+    document.addEventListener('visibilitychange', handleWindowFocus);
+    return () => {
+      window.removeEventListener('focus', handleWindowFocus);
+      document.removeEventListener('visibilitychange', handleWindowFocus);
+    };
+  }, [enabled, filamentPick, pendingOpenPrintTag, relay.selection, focusScanInput]);
 
   const handleEnable = () => {
     enableKioskMode();
@@ -91,21 +145,27 @@ export default function KioskPage() {
   };
 
   const handleExit = () => {
+    cancelFilamentLoad();
     disableKioskMode();
     router.push('/');
   };
 
   const handleCreateFromOpenPrintTag = async () => {
-    if (!pendingOpenPrintTag?.payloadB64) return;
+    if (!pendingOpenPrintTag?.payloadB64 || creatingFromTagRef.current) return;
+    creatingFromTagRef.current = true;
     setCreatingFromTag(true);
-    const result = await scanOpenPrintTag(pendingOpenPrintTag.uid, pendingOpenPrintTag.payloadB64, true);
-    setCreatingFromTag(false);
-    if (result.scan?.matched_spool_id) {
-      router.push(`/scan/spool/${result.scan.matched_spool_id}`);
-      return;
+    setCreateTagError(null);
+    try {
+      const result = await scanOpenPrintTag(pendingOpenPrintTag.uid, pendingOpenPrintTag.payloadB64, true);
+      if (result.scan?.matched_spool_id) {
+        router.push(`/scan/spool/${result.scan.matched_spool_id}`);
+        return;
+      }
+      setCreateTagError(result.error || 'Could not create spool from OpenPrintTag');
+    } finally {
+      creatingFromTagRef.current = false;
+      setCreatingFromTag(false);
     }
-    setPendingOpenPrintTag(null);
-    setNotFound(result.error || 'Could not create spool from OpenPrintTag');
   };
 
   // A reader types what the tag holds: a spool/filament/slot link, a spool id,
@@ -118,11 +178,17 @@ export default function KioskPage() {
       setNotFound(null);
       setFilamentPick(null);
       setPendingOpenPrintTag(null);
-      if (!code) return;
+      setCreateTagError(null);
+      cancelFilamentLoad();
+      if (!code) {
+        if (!relay.selection) inputRef.current?.focus();
+        return;
+      }
       try {
         const target = await lookUpScanCode(code);
         if (!target) {
           setNotFound(`No spool found for ${code}`);
+          if (!relay.selection) inputRef.current?.focus();
         } else if (target.kind === 'filament') {
           await loadSpoolsForFilament(target.id, target.name);
         } else {
@@ -130,9 +196,10 @@ export default function KioskPage() {
         }
       } catch {
         setNotFound('Could not look that up');
+        if (!relay.selection) inputRef.current?.focus();
       }
     },
-    [scanInput, router, loadSpoolsForFilament]
+    [scanInput, router, loadSpoolsForFilament, cancelFilamentLoad, relay.selection]
   );
 
   if (checking) return null;
@@ -149,8 +216,22 @@ export default function KioskPage() {
           Spoolman Tag Reader
         </span>
         {relay.selection && (
-          <Badge variant={relay.connected ? 'default' : 'secondary'} className="text-[10px] py-0">
-            {relay.connected ? 'Listening' : 'Connecting...'}
+          <Badge
+            variant={
+              relay.status === 'connected'
+                ? 'default'
+                : relay.status === 'error'
+                  ? 'destructive'
+                  : 'secondary'
+            }
+            className="text-[10px] py-0"
+            title={relay.errorMessage || undefined}
+          >
+            {relay.status === 'connected'
+              ? 'Listening'
+              : relay.status === 'error'
+                ? 'Unavailable'
+                : 'Connecting...'}
           </Badge>
         )}
       </div>
@@ -184,6 +265,9 @@ export default function KioskPage() {
           <RefreshCw className={`h-3.5 w-3.5 ${relay.loadingReaders ? 'animate-spin' : ''}`} />
         </Button>
       </div>
+      {relay.status === 'error' && relay.errorMessage && (
+        <p className="text-[11px] text-destructive">{relay.errorMessage}</p>
+      )}
     </div>
   ) : null;
 
@@ -257,14 +341,23 @@ export default function KioskPage() {
                     #{spool.id} {spool.filament.name || spool.filament.material}
                   </p>
                   <p className="text-xs text-muted-foreground">
-                    {Math.round(spool.remaining_weight)}g remaining
+                    {typeof spool.remaining_weight === 'number'
+                      ? `${Math.round(spool.remaining_weight)}g remaining`
+                      : 'Remaining weight unknown'}
                     {spool.location ? ` • ${spool.location}` : ''}
                   </p>
                 </div>
               </Button>
             ))}
           </div>
-          <Button variant="ghost" className="w-full" onClick={() => setFilamentPick(null)}>
+          <Button
+            variant="ghost"
+            className="w-full"
+            onClick={() => {
+              cancelFilamentLoad();
+              setFilamentPick(null);
+            }}
+          >
             Cancel
           </Button>
         </div>
@@ -284,6 +377,9 @@ export default function KioskPage() {
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-3">
+            {createTagError && (
+              <p className="text-sm text-destructive text-center">{createTagError}</p>
+            )}
             <Button
               size="lg"
               className="w-full"
@@ -298,7 +394,10 @@ export default function KioskPage() {
             <Button
               variant="outline"
               className="w-full"
-              onClick={() => setPendingOpenPrintTag(null)}
+              onClick={() => {
+                setPendingOpenPrintTag(null);
+                setCreateTagError(null);
+              }}
               disabled={creatingFromTag}
             >
               Cancel
@@ -330,7 +429,7 @@ export default function KioskPage() {
             }}
             placeholder="Waiting for scan..."
             className="text-center text-[clamp(0.875rem,3.5vw,1.125rem)] h-[clamp(2.5rem,8vw,3rem)]"
-            autoFocus
+            autoFocus={!relay.selection}
           />
         </form>
         {notFound && (

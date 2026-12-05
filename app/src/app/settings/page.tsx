@@ -71,6 +71,23 @@ interface VirtualPrinter {
   isDryer?: boolean;
 }
 
+interface MaskedNotificationConfigResponse {
+  haPersistent?: boolean;
+  haNotifyTargets?: string[];
+  webhookFormat?: WebhookFormat;
+  webhookUrl?: string;
+  webhookUrlMasked?: string;
+  hasWebhookUrl?: boolean;
+}
+
+function coerceClampedInt(raw: string, min: number, max: number, fallback: number): number {
+  const trimmed = raw.trim();
+  if (!trimmed) return fallback;
+  const n = Number(trimmed);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, Math.round(n)));
+}
+
 function SettingsContent() {
   const searchParams = useSearchParams();
   const [settings, setSettings] = useState<Settings | null>(null);
@@ -138,12 +155,16 @@ function SettingsContent() {
   const [savingAlerts, setSavingAlerts] = useState(false);
 
   // Notification channels, Runout Guard, and Moisture Alerts
-  const [notificationConfig, setNotificationConfig] = useState<NotificationConfig>({
+  const [notificationConfig, setNotificationConfig] = useState<Omit<NotificationConfig, 'webhookUrl'>>({
     haPersistent: true,
     haNotifyTargets: [],
-    webhookUrl: '',
     webhookFormat: 'auto',
   });
+  const [hasWebhookUrl, setHasWebhookUrl] = useState(false);
+  const [webhookUrlMasked, setWebhookUrlMasked] = useState('');
+  const [webhookUrlInput, setWebhookUrlInput] = useState('');
+  const [webhookUrlDirty, setWebhookUrlDirty] = useState(false);
+  const [clearWebhookUrl, setClearWebhookUrl] = useState(false);
   const [haNotifyServices, setHaNotifyServices] = useState<string[]>([]);
   const [savingNotifications, setSavingNotifications] = useState(false);
   const [testingNotifications, setTestingNotifications] = useState(false);
@@ -152,6 +173,8 @@ function SettingsContent() {
     safetyMarginPercent: 5,
     crealityMinGrams: 50,
   });
+  const [runoutMarginInput, setRunoutMarginInput] = useState('5');
+  const [runoutCrealityFloorInput, setRunoutCrealityFloorInput] = useState('50');
   const [savingRunout, setSavingRunout] = useState(false);
   const [moistureConfig, setMoistureConfig] = useState<MoistureAlertConfig>({
     enabled: false,
@@ -159,6 +182,15 @@ function SettingsContent() {
   });
   const [humidityAlerts, setHumidityAlerts] = useState<ActiveHumidityAlert[]>([]);
   const [savingMoisture, setSavingMoisture] = useState(false);
+
+  // Hydration guards so background polls (e.g. embedded HA startup) never wipe unsaved form edits.
+  const seededHaUrl = useRef(false);
+  const seededSpoolmanUrl = useRef(false);
+  const seededQrBaseUrl = useRef(false);
+  const seededNotifications = useRef(false);
+  const seededRunout = useRef(false);
+  const seededMoisture = useRef(false);
+  const seededAlerts = useRef(false);
 
   // Virtual printers states
   const [virtualPrinters, setVirtualPrinters] = useState<VirtualPrinter[]>([]);
@@ -201,44 +233,67 @@ function SettingsContent() {
     }
   }, [searchParams]);
 
+  const haConnected = Boolean(settings?.homeassistant?.connected);
+  const spoolmanConnected = Boolean(settings?.spoolman);
+  const embeddedWaitingForHa = Boolean(settings?.embeddedMode && !settings?.homeassistant && !loading);
+
+  const applyNotificationConfigResponse = (cfg: MaskedNotificationConfigResponse) => {
+    setNotificationConfig({
+      haPersistent: typeof cfg.haPersistent === 'boolean' ? cfg.haPersistent : true,
+      haNotifyTargets: Array.isArray(cfg.haNotifyTargets) ? cfg.haNotifyTargets : [],
+      webhookFormat: cfg.webhookFormat ?? 'auto',
+    });
+    const hasUrl = typeof cfg.hasWebhookUrl === 'boolean'
+      ? cfg.hasWebhookUrl
+      : Boolean(cfg.webhookUrlMasked || cfg.webhookUrl);
+    setHasWebhookUrl(hasUrl);
+    setWebhookUrlMasked(typeof cfg.webhookUrlMasked === 'string' ? cfg.webhookUrlMasked : '');
+    setWebhookUrlInput('');
+    setWebhookUrlDirty(false);
+    setClearWebhookUrl(false);
+  };
+
   // Fetch printers when HA is connected, and poll to stay in sync
   // with changes made directly in HA (e.g. printer added/removed in ha-bambulab)
   useEffect(() => {
-    if (settings?.homeassistant?.connected) {
+    if (haConnected) {
       fetchPrinters();
       fetchVirtualPrinters();
       const interval = setInterval(fetchPrinters, 10000);
       return () => clearInterval(interval);
     }
-  }, [settings?.homeassistant?.connected]);
+  }, [haConnected]);
 
   // Fetch filter fields and alert config when Spoolman is connected
   useEffect(() => {
-    if (settings?.spoolman) {
+    if (spoolmanConnected) {
       fetchFilterFields();
       fetchAlertConfig();
     }
-  }, [settings?.spoolman]);
+  }, [spoolmanConnected]);
 
   // Fetch notification channels + HA notify.* targets whenever HA or Spoolman connects
   useEffect(() => {
-    if (!settings?.spoolman && !settings?.homeassistant?.connected) return;
+    if (!spoolmanConnected && !haConnected) return;
     let cancelled = false;
     fetch('/api/notifications')
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
         if (cancelled || !data) return;
-        if (data.config) setNotificationConfig(data.config);
+        if (data.config && !seededNotifications.current) {
+          seededNotifications.current = true;
+          applyNotificationConfigResponse(data.config as MaskedNotificationConfigResponse);
+        }
         if (Array.isArray(data.haNotifyServices)) setHaNotifyServices(data.haNotifyServices);
       })
       .catch(() => {
         // Silently fail
       });
     return () => { cancelled = true; };
-  }, [settings?.spoolman, settings?.homeassistant?.connected]);
+  }, [spoolmanConnected, haConnected]);
 
   // Refresh the Spoolman location suggestions whenever this tab regains focus.
-  // Locations are managed in Spoolman, out of band from this app — without this
+  // Locations are managed in Spoolman, out of band from this app - without this
   // the datalist stays frozen at whatever it was when the page mounted, so
   // locations added or removed in another tab never show up.
   useEffect(() => {
@@ -255,13 +310,13 @@ function SettingsContent() {
 
   // Auto-refresh settings when in embedded mode and waiting for HA
   useEffect(() => {
-    if (settings?.embeddedMode && !settings?.homeassistant && !loading) {
+    if (embeddedWaitingForHa) {
       const interval = setInterval(() => {
         fetchSettings();
       }, 3000); // Poll every 3 seconds
       return () => clearInterval(interval);
     }
-  }, [settings?.embeddedMode, settings?.homeassistant, loading]);
+  }, [embeddedWaitingForHa]);
 
   const fetchSettings = async () => {
     try {
@@ -269,13 +324,16 @@ function SettingsContent() {
       const data = await res.json();
       setSettings(data);
 
-      if (data.homeassistant) {
+      if (data.homeassistant && !seededHaUrl.current) {
+        seededHaUrl.current = true;
         setHaUrl(data.homeassistant.url);
       }
-      if (data.spoolman) {
+      if (data.spoolman && !seededSpoolmanUrl.current) {
+        seededSpoolmanUrl.current = true;
         setSpoolmanUrl(data.spoolman.url);
       }
-      if (data.qrBaseUrl !== undefined) {
+      if (data.qrBaseUrl !== undefined && !seededQrBaseUrl.current) {
+        seededQrBaseUrl.current = true;
         setQrBaseUrl(data.qrBaseUrl);
       }
       if (data.showSpoolLocation !== undefined) {
@@ -414,6 +472,9 @@ function SettingsContent() {
       toast.success('Home Assistant disconnected');
       setSettings(prev => prev ? { ...prev, homeassistant: null } : null);
       setHaUrl('');
+      seededHaUrl.current = false;
+      setHaSensors({ humidity: [], temperature: [] });
+      setHaNotifyServices([]);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to disconnect');
     } finally {
@@ -506,6 +567,7 @@ function SettingsContent() {
       }
 
       toast.success('Spoolman connected successfully');
+      seededSpoolmanUrl.current = false;
       fetchSettings();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to connect to Spoolman');
@@ -564,16 +626,42 @@ function SettingsContent() {
       const res = await fetch('/api/alerts');
       if (res.ok) {
         const data = await res.json();
-        if (data.config) setAlertConfig(data.config);
+        if (data.config && !seededAlerts.current) {
+          seededAlerts.current = true;
+          setAlertConfig(data.config);
+        }
         if (data.alerts) setActiveAlerts(data.alerts);
         if (data.availableGroups) setAvailableGroups(data.availableGroups);
-        if (data.runoutConfig) setRunoutConfig(data.runoutConfig);
-        if (data.moistureConfig) setMoistureConfig(data.moistureConfig);
+        if (data.runoutConfig && !seededRunout.current) {
+          seededRunout.current = true;
+          setRunoutConfig(data.runoutConfig);
+          setRunoutMarginInput(String(data.runoutConfig.safetyMarginPercent));
+          setRunoutCrealityFloorInput(String(data.runoutConfig.crealityMinGrams));
+        }
+        if (data.moistureConfig && !seededMoisture.current) {
+          seededMoisture.current = true;
+          setMoistureConfig(data.moistureConfig);
+        }
         if (data.humidityAlerts) setHumidityAlerts(data.humidityAlerts);
       }
     } catch {
       // Silently fail
     }
+  };
+
+  const buildNotificationSavePayload = () => {
+    const trimmedUrl = webhookUrlInput.trim();
+    const shouldClear = clearWebhookUrl || (webhookUrlDirty && !trimmedUrl);
+    return {
+      haPersistent: notificationConfig.haPersistent,
+      haNotifyTargets: notificationConfig.haNotifyTargets,
+      webhookFormat: notificationConfig.webhookFormat,
+      ...(shouldClear
+        ? { clearWebhookUrl: true, webhookUrlChanged: true, webhookUrl: '' }
+        : webhookUrlDirty
+          ? { webhookUrlChanged: true, webhookUrl: trimmedUrl }
+          : {}),
+    };
   };
 
   const saveNotificationSettings = async () => {
@@ -582,11 +670,14 @@ function SettingsContent() {
       const res = await fetch('/api/notifications', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(notificationConfig),
+        body: JSON.stringify(buildNotificationSavePayload()),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || 'Failed to save notification channels');
-      if (data.config) setNotificationConfig(data.config);
+      if (data.config) {
+        seededNotifications.current = true;
+        applyNotificationConfigResponse(data.config as MaskedNotificationConfigResponse);
+      }
       toast.success('Notification channels saved');
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to save notification channels');
@@ -602,18 +693,22 @@ function SettingsContent() {
       const saveRes = await fetch('/api/notifications', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(notificationConfig),
+        body: JSON.stringify(buildNotificationSavePayload()),
       });
+      const saveData = await saveRes.json().catch(() => ({}));
       if (!saveRes.ok) {
-        const errData = await saveRes.json().catch(() => ({}));
-        throw new Error(errData.error || 'Invalid notification settings');
+        throw new Error(saveData.error || 'Invalid notification settings');
+      }
+      if (saveData.config) {
+        seededNotifications.current = true;
+        applyNotificationConfigResponse(saveData.config as MaskedNotificationConfigResponse);
       }
       const res = await fetch('/api/notifications', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action: 'test' }),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || 'Failed to send test notification');
       const results = (data.results || []) as Array<{ channel: string; ok: boolean; error?: string }>;
       if (results.length === 0) {
@@ -636,14 +731,23 @@ function SettingsContent() {
   const saveRunoutSettings = async () => {
     setSavingRunout(true);
     try {
+      const payload: RunoutGuardConfig = {
+        enabled: runoutConfig.enabled,
+        safetyMarginPercent: coerceClampedInt(runoutMarginInput, 0, 50, 0),
+        crealityMinGrams: coerceClampedInt(runoutCrealityFloorInput, 0, 2000, 0),
+      };
       const res = await fetch('/api/alerts', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ type: 'runout_guard', ...runoutConfig }),
+        body: JSON.stringify({ type: 'runout_guard', ...payload }),
       });
       if (!res.ok) throw new Error('Failed to save runout guard settings');
-      const data = await res.json();
-      if (data.runoutConfig) setRunoutConfig(data.runoutConfig);
+      const data = await res.json().catch(() => ({}));
+      const saved = (data.runoutConfig ?? payload) as RunoutGuardConfig;
+      seededRunout.current = true;
+      setRunoutConfig(saved);
+      setRunoutMarginInput(String(saved.safetyMarginPercent));
+      setRunoutCrealityFloorInput(String(saved.crealityMinGrams));
       toast.success('Runout guard settings saved');
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to save runout guard settings');
@@ -661,8 +765,15 @@ function SettingsContent() {
         body: JSON.stringify({ type: 'moisture', ...moistureConfig }),
       });
       if (!res.ok) throw new Error('Failed to save humidity alert settings');
-      const data = await res.json();
-      if (data.moistureConfig) setMoistureConfig(data.moistureConfig);
+      const data = await res.json().catch(() => ({}));
+      const savedConfig = (data.moistureConfig ?? moistureConfig) as MoistureAlertConfig;
+      seededMoisture.current = true;
+      setMoistureConfig(savedConfig);
+      if (Array.isArray(data.humidityAlerts)) {
+        setHumidityAlerts(data.humidityAlerts);
+      } else if (!savedConfig.enabled) {
+        setHumidityAlerts([]);
+      }
       toast.success('Humidity alert settings saved');
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to save humidity alert settings');
@@ -1260,15 +1371,15 @@ function SettingsContent() {
 
           <Separator />
 
-          {/* Bambu Lab Printers */}
+          {/* Printers */}
           {settings?.homeassistant?.connected && (
             <Card>
               <CardHeader>
                 <div className="flex items-center justify-between">
                   <div>
-                    <CardTitle>Bambu Lab Printers</CardTitle>
+                    <CardTitle>Printers</CardTitle>
                     <CardDescription>
-                      Configure your Bambu Lab printers to sync with Spoolman.
+                      Configure your Bambu Lab and Creality printers to sync with Spoolman.
                     </CardDescription>
                   </div>
                   <Button onClick={() => setAddPrinterOpen(true)}>
@@ -1281,7 +1392,7 @@ function SettingsContent() {
                   {printers.length === 0 && hiddenPrinters.length === 0 && (
                     <div className="text-center py-6 text-muted-foreground">
                       <p>No printers configured yet.</p>
-                      <p className="text-sm mt-1">Click &quot;Add Printer&quot; to connect your Bambu Lab printer.</p>
+                      <p className="text-sm mt-1">Click &quot;Add Printer&quot; to connect your printer.</p>
                     </div>
                   )}
                   {printers.map((printer) => (
@@ -1982,32 +2093,46 @@ function SettingsContent() {
                     </Label>
                   </div>
 
-                  {haNotifyServices.length > 0 && (
-                    <div className="space-y-2">
-                      <Label className="text-sm font-medium">Home Assistant notify services (mobile app, push, etc.)</Label>
-                      <div className="grid gap-2 sm:grid-cols-2 pl-2">
-                        {haNotifyServices.map((svc) => (
-                          <div key={svc} className="flex items-center space-x-2">
-                            <Checkbox
-                              id={`notify-svc-${svc}`}
-                              checked={notificationConfig.haNotifyTargets.includes(svc)}
-                              onCheckedChange={(checked) => {
-                                setNotificationConfig((prev) => ({
-                                  ...prev,
-                                  haNotifyTargets: checked === true
-                                    ? [...new Set([...prev.haNotifyTargets, svc])]
-                                    : prev.haNotifyTargets.filter((t) => t !== svc),
-                                }));
-                              }}
-                            />
-                            <Label htmlFor={`notify-svc-${svc}`} className="cursor-pointer text-sm font-mono">
-                              notify.{svc}
-                            </Label>
-                          </div>
-                        ))}
+                  {(() => {
+                    const discoveredSet = new Set(haNotifyServices);
+                    const allNotifyServices = [
+                      ...haNotifyServices,
+                      ...notificationConfig.haNotifyTargets.filter((t) => !discoveredSet.has(t)),
+                    ];
+                    if (allNotifyServices.length === 0) return null;
+                    return (
+                      <div className="space-y-2">
+                        <Label className="text-sm font-medium">Home Assistant notify services (mobile app, push, etc.)</Label>
+                        <div className="grid gap-2 sm:grid-cols-2 pl-2">
+                          {allNotifyServices.map((svc) => {
+                            const unavailable = !discoveredSet.has(svc);
+                            return (
+                              <div key={svc} className="flex items-center space-x-2">
+                                <Checkbox
+                                  id={`notify-svc-${svc}`}
+                                  checked={notificationConfig.haNotifyTargets.includes(svc)}
+                                  onCheckedChange={(checked) => {
+                                    setNotificationConfig((prev) => ({
+                                      ...prev,
+                                      haNotifyTargets: checked === true
+                                        ? [...new Set([...prev.haNotifyTargets, svc])]
+                                        : prev.haNotifyTargets.filter((t) => t !== svc),
+                                    }));
+                                  }}
+                                />
+                                <Label htmlFor={`notify-svc-${svc}`} className="cursor-pointer text-sm font-mono">
+                                  notify.{svc}
+                                  {unavailable && (
+                                    <span className="ml-1 font-sans text-xs text-muted-foreground">(unavailable)</span>
+                                  )}
+                                </Label>
+                              </div>
+                            );
+                          })}
+                        </div>
                       </div>
-                    </div>
-                  )}
+                    );
+                  })()}
 
                   <div className="space-y-2">
                     <LabelWithHint
@@ -2017,14 +2142,83 @@ function SettingsContent() {
                       External Webhook URL (Discord / ntfy / JSON)
                     </LabelWithHint>
                     <div className="flex flex-col sm:flex-row gap-2">
-                      <Input
-                        id="notif-webhook-url"
-                        type="url"
-                        placeholder="https://ntfy.sh/my-printers or https://discord.com/api/webhooks/..."
-                        value={notificationConfig.webhookUrl}
-                        onChange={(e) => setNotificationConfig((prev) => ({ ...prev, webhookUrl: e.target.value }))}
-                        className="flex-1"
-                      />
+                      {hasWebhookUrl && !webhookUrlDirty && !clearWebhookUrl ? (
+                        <div className="flex flex-1 items-center justify-between gap-2 rounded-md border border-input bg-muted/40 px-3 py-2 text-sm min-h-10">
+                          <span className="font-mono text-xs truncate" title="Saved webhook URL (masked)">
+                            {webhookUrlMasked || 'Saved webhook URL'}
+                          </span>
+                          <div className="flex items-center gap-1 shrink-0">
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="sm"
+                              className="h-7 px-2 text-xs"
+                              onClick={() => {
+                                setWebhookUrlDirty(true);
+                                setClearWebhookUrl(false);
+                                setWebhookUrlInput('');
+                              }}
+                            >
+                              Replace
+                            </Button>
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="sm"
+                              className="h-7 px-2 text-xs text-destructive hover:text-destructive"
+                              onClick={() => {
+                                setClearWebhookUrl(true);
+                                setWebhookUrlDirty(false);
+                                setWebhookUrlInput('');
+                              }}
+                            >
+                              Clear
+                            </Button>
+                          </div>
+                        </div>
+                      ) : clearWebhookUrl ? (
+                        <div className="flex flex-1 items-center justify-between gap-2 rounded-md border border-dashed border-input bg-muted/20 px-3 py-2 text-xs text-muted-foreground min-h-10">
+                          <span>Saved webhook URL will be cleared when you save.</span>
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            className="h-7 px-2 text-xs shrink-0"
+                            onClick={() => setClearWebhookUrl(false)}
+                          >
+                            Undo
+                          </Button>
+                        </div>
+                      ) : (
+                        <div className="flex flex-1 gap-2">
+                          <Input
+                            id="notif-webhook-url"
+                            type="url"
+                            placeholder="https://ntfy.sh/my-printers or https://discord.com/api/webhooks/..."
+                            value={webhookUrlInput}
+                            onChange={(e) => {
+                              setWebhookUrlInput(e.target.value);
+                              setWebhookUrlDirty(true);
+                              setClearWebhookUrl(false);
+                            }}
+                            className="flex-1"
+                          />
+                          {hasWebhookUrl && (
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="sm"
+                              className="h-10 px-2.5 text-xs shrink-0"
+                              onClick={() => {
+                                setWebhookUrlDirty(false);
+                                setWebhookUrlInput('');
+                              }}
+                            >
+                              Cancel
+                            </Button>
+                          )}
+                        </div>
+                      )}
                       <select
                         aria-label="Webhook format"
                         value={notificationConfig.webhookFormat}
@@ -2085,8 +2279,13 @@ function SettingsContent() {
                           type="number"
                           min={0}
                           max={50}
-                          value={runoutConfig.safetyMarginPercent}
-                          onChange={(e) => setRunoutConfig((prev) => ({ ...prev, safetyMarginPercent: Math.max(0, Math.min(50, Number(e.target.value) || 0)) }))}
+                          value={runoutMarginInput}
+                          onChange={(e) => setRunoutMarginInput(e.target.value)}
+                          onBlur={() => {
+                            const next = coerceClampedInt(runoutMarginInput, 0, 50, 0);
+                            setRunoutConfig((prev) => ({ ...prev, safetyMarginPercent: next }));
+                            setRunoutMarginInput(String(next));
+                          }}
                           className="w-32"
                         />
                       </div>
@@ -2102,8 +2301,13 @@ function SettingsContent() {
                           type="number"
                           min={0}
                           max={2000}
-                          value={runoutConfig.crealityMinGrams}
-                          onChange={(e) => setRunoutConfig((prev) => ({ ...prev, crealityMinGrams: Math.max(0, Math.min(2000, Number(e.target.value) || 0)) }))}
+                          value={runoutCrealityFloorInput}
+                          onChange={(e) => setRunoutCrealityFloorInput(e.target.value)}
+                          onBlur={() => {
+                            const next = coerceClampedInt(runoutCrealityFloorInput, 0, 2000, 0);
+                            setRunoutConfig((prev) => ({ ...prev, crealityMinGrams: next }));
+                            setRunoutCrealityFloorInput(String(next));
+                          }}
                           className="w-32"
                         />
                       </div>

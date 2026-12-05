@@ -1,6 +1,7 @@
 'use client';
 
-import { ChevronDown, ChevronUp, Droplets, Flame, Square, Thermometer } from 'lucide-react';
+import { useState } from 'react';
+import { ChevronDown, ChevronUp, Droplets, Flame, Loader2, Square, Thermometer } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Card, CardAction, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
@@ -58,9 +59,9 @@ interface PrinterCardProps {
   spools: Spool[];
   onSpoolAssign: (trayId: string, spoolId: number, saveSerial?: boolean) => void;
   onSpoolUnassign: (spoolId: number) => void;
-  onSyncToPrinter?: (trayId: string, spoolId: number, options?: SyncToPrinterOptions) => Promise<void>;
+  onSyncToPrinter?: (trayId: string, spoolId: number, options?: SyncToPrinterOptions) => Promise<boolean>;
   onMarkDried?: (spoolId: number) => Promise<void>;
-  onWeighSpool?: (spoolId: number, grossWeight: number) => Promise<void>;
+  onWeighSpool?: (spoolId: number, grossWeight: number) => Promise<boolean>;
   onStartDrying?: (target: DryingDialogTarget) => void;
   onStopDrying?: (deviceId: string, printerName: string, amsName: string) => Promise<void>;
   runoutWarnings?: RunoutWarning[];
@@ -93,7 +94,18 @@ export function PrinterCard({
   showSpoolLocation,
   reorder,
 }: PrinterCardProps) {
+  const [stoppingDeviceId, setStoppingDeviceId] = useState<string | null>(null);
   const runoutByTray = new Map(runoutWarnings.map((w) => [w.trayKey, w]));
+
+  const handleStopDrying = async (deviceId: string, amsName: string) => {
+    if (!onStopDrying || stoppingDeviceId === deviceId) return;
+    setStoppingDeviceId(deviceId);
+    try {
+      await onStopDrying(deviceId, printer.name, amsName);
+    } finally {
+      setStoppingDeviceId((current) => (current === deviceId ? null : current));
+    }
+  };
 
   return (
     <Card className="w-full">
@@ -185,10 +197,15 @@ export function PrinterCard({
                         variant="outline"
                         size="sm"
                         className="h-6 px-2 text-[11px] gap-1"
-                        onClick={() => onStopDrying(ams.device_id!, printer.name, ams.name)}
+                        disabled={stoppingDeviceId === ams.device_id}
+                        onClick={() => handleStopDrying(ams.device_id!, ams.name)}
                         title={`Stop drying on ${ams.name}`}
                       >
-                        <Square className="h-2.5 w-2.5 fill-current" />
+                        {stoppingDeviceId === ams.device_id ? (
+                          <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                        ) : (
+                          <Square className="h-2.5 w-2.5 fill-current" />
+                        )}
                         Stop drying
                       </Button>
                     )
@@ -206,12 +223,22 @@ export function PrinterCard({
                             amsName: ams.name,
                             model: ams.model,
                             maxHardwareTemp: ams.max_drying_temp ?? 65,
-                            loadedSpools: ams.trays
-                              .filter((t) => t.assigned_spool)
-                              .map((t) => ({
-                                name: t.assigned_spool!.filament.name || t.assigned_spool!.filament.material || `Spool #${t.assigned_spool!.id}`,
-                                material: t.assigned_spool!.filament.material || 'Unknown',
-                              })),
+                            loadedSpools: ams.trays.flatMap((t) => {
+                              if (t.assigned_spool) {
+                                return [{
+                                  name: t.assigned_spool.filament.name || t.assigned_spool.filament.material || `Spool #${t.assigned_spool.id}`,
+                                  material: t.assigned_spool.filament.material || 'Unknown',
+                                }];
+                              }
+                              const trayName = t.name?.trim() || '';
+                              if (trayName && trayName.toLowerCase() !== 'empty') {
+                                return [{
+                                  name: trayName,
+                                  material: t.material || 'Unknown',
+                                }];
+                              }
+                              return [];
+                            }),
                           })
                         }
                         title={`Start filament drying on ${ams.name}`}

@@ -29,11 +29,16 @@ export type TagTapState =
 export function useTagTap(onTarget: (target: NavigableScanTarget) => string | void) {
   const [state, setState] = useState<TagTapState>({ step: 'idle' });
   const scan = useRef<AbortController | null>(null);
+  const onTargetRef = useRef(onTarget);
+
+  useEffect(() => {
+    onTargetRef.current = onTarget;
+  }, [onTarget]);
 
   useEffect(() => () => scan.current?.abort(), []);
 
   const found = (target: NavigableScanTarget) => {
-    const message = onTarget(target);
+    const message = onTargetRef.current(target);
     setState(message ? { step: 'error', message } : { step: 'idle' });
   };
 

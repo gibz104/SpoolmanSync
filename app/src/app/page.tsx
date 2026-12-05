@@ -197,7 +197,9 @@ export default function Dashboard() {
         if (data.type === 'heartbeat') return;
 
         if (data.type === 'usage') {
-          toast.info(`Filament used: ${data.deducted}g from ${data.spoolName || 'spool'}`);
+          if (typeof data.deducted === 'number') {
+            toast.info(`Filament used: ${data.deducted}g from ${data.spoolName || 'spool'}`);
+          }
           fetchData();
         } else if (data.type === 'assign') {
           toast.success(`Auto-assigned ${data.spoolName || 'spool'} to tray`);
@@ -205,7 +207,7 @@ export default function Dashboard() {
         } else if (data.type === 'unassign') {
           toast.info(`Unassigned ${data.spoolName || 'spool'} from tray`);
           fetchData();
-        } else if (data.type === 'tray_change') {
+        } else if (data.type === 'tray_change' || data.type === 'measured' || data.type === 'created') {
           fetchData();
         } else if (data.type === 'alert_update') {
           setLowFilamentAlerts(data.alerts || []);
@@ -292,7 +294,11 @@ export default function Dashboard() {
     }
   };
 
-  const handleSyncToPrinter = async (trayId: string, spoolId: number, options?: SyncToPrinterOptions) => {
+  const handleSyncToPrinter = async (
+    trayId: string,
+    spoolId: number,
+    options?: SyncToPrinterOptions
+  ): Promise<boolean> => {
     try {
       const res = await fetch('/api/printers/sync-filament', {
         method: 'POST',
@@ -302,20 +308,27 @@ export default function Dashboard() {
           spoolId,
           ...(options?.profileOverride ? { profileOverride: options.profileOverride } : {}),
           ...(options?.saveProfile ? { saveProfile: true } : {}),
+          ...(options?.clearProfile ? { clearProfile: true } : {}),
         }),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (!res.ok || !data.ok) {
         toast.warning(data.skippedReason || data.error || 'Could not sync filament to printer');
-        return;
+        return false;
       }
       const targetLabel = data.brand === 'creality' ? 'Creality CFS' : 'Bambu tray';
       const materialLabel = data.payload?.tray_type || data.payload?.type || 'filament';
-      const savedNote = data.profileSaved ? ' and saved profile' : '';
+      const savedNote = data.profileSaved
+        ? ' and saved profile'
+        : data.profileCleared
+          ? ' and cleared saved profile'
+          : '';
       toast.success(`Synced ${materialLabel} to ${targetLabel}${savedNote}`);
       fetchData();
+      return true;
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to sync filament to printer');
+      return false;
     }
   };
 
@@ -326,7 +339,7 @@ export default function Dashboard() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action: 'stop', deviceId }),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         toast.error(data.error || 'Failed to stop drying');
         return;
@@ -353,7 +366,7 @@ export default function Dashboard() {
     }
   };
 
-  const handleWeighSpool = async (spoolId: number, weight: number) => {
+  const handleWeighSpool = async (spoolId: number, weight: number): Promise<boolean> => {
     try {
       const res = await fetch('/api/spools/measure', {
         method: 'POST',
@@ -363,7 +376,7 @@ export default function Dashboard() {
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         toast.error(data.error || 'Failed to update spool weight');
-        return;
+        return false;
       }
       const remaining = typeof data.spool?.remaining_weight === 'number'
         ? Math.round(data.spool.remaining_weight)
@@ -374,8 +387,10 @@ export default function Dashboard() {
           : `Updated weight for spool #${spoolId}`
       );
       fetchData();
+      return true;
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to update spool weight');
+      return false;
     }
   };
 
@@ -603,7 +618,7 @@ export default function Dashboard() {
                         <strong>{w.printerName}, {w.trayLabel}</strong> ({w.spoolName} #{w.spoolId}):{' '}
                         {w.reason === 'insufficient_for_print'
                           ? `${w.remainingGrams}g left${w.backupGrams > 0 ? ` (+${w.backupGrams}g backup)` : ''}, needs ${w.neededGrams}g.${w.backupGrams === 0 ? ' No matching backup spool.' : ''}`
-                          : `${w.remainingGrams}g left (minimum ${w.neededGrams}g). No matching backup spool.`}
+                          : `${w.remainingGrams}g left${w.backupGrams > 0 ? ` (+${w.backupGrams}g backup)` : ''} (minimum ${w.neededGrams}g).${w.backupGrams === 0 ? ' No matching backup spool.' : ''}`}
                       </div>
                     ))}
                   </div>
@@ -629,12 +644,22 @@ export default function Dashboard() {
                               amsName: u.name,
                               model: u.model,
                               maxHardwareTemp: u.max_drying_temp ?? 65,
-                              loadedSpools: u.trays
-                                .filter((t) => t.assigned_spool)
-                                .map((t) => ({
-                                  name: t.assigned_spool!.filament.name || t.assigned_spool!.filament.material || `Spool #${t.assigned_spool!.id}`,
-                                  material: t.assigned_spool!.filament.material || 'Unknown',
-                                })),
+                              loadedSpools: u.trays.flatMap((t) => {
+                                if (t.assigned_spool) {
+                                  return [{
+                                    name: t.assigned_spool.filament.name || t.assigned_spool.filament.material || `Spool #${t.assigned_spool.id}`,
+                                    material: t.assigned_spool.filament.material || 'Unknown',
+                                  }];
+                                }
+                                const trayName = t.name?.trim() || '';
+                                if (trayName && trayName.toLowerCase() !== 'empty') {
+                                  return [{
+                                    name: trayName,
+                                    material: t.material || 'Unknown',
+                                  }];
+                                }
+                                return [];
+                              }),
                             };
                           }
                         }

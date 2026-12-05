@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect, useMemo, useCallback } from 'react';
+import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { ChevronDown, Droplets, Flame, Link2, Loader2, Nfc, PlusCircle, Scale, Send, Tag } from 'lucide-react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
@@ -52,6 +52,7 @@ export interface SyncToPrinterOptions {
     maxTemp?: number;
   };
   saveProfile?: boolean;
+  clearProfile?: boolean;
 }
 
 const bambuProfileCache = new Map<string, BambuFilamentProfile[]>();
@@ -88,11 +89,11 @@ interface TraySlotProps {
   onAssign: (spoolId: number, saveSerial?: boolean) => void;
   onUnassign?: (spoolId: number) => void;
   /** Manual Bambu AMS / Creality CFS write-back for eligible trays. */
-  onSyncToPrinter?: (spoolId: number, options?: SyncToPrinterOptions) => Promise<void>;
+  onSyncToPrinter?: (spoolId: number, options?: SyncToPrinterOptions) => Promise<boolean>;
   /** Mark the currently assigned spool as dried in Spoolman (`extra.last_dried`). */
   onMarkDried?: (spoolId: number) => Promise<void>;
   /** Update the assigned spool's remaining weight from a gross scale reading. */
-  onWeighSpool?: (spoolId: number, grossWeight: number) => Promise<void>;
+  onWeighSpool?: (spoolId: number, grossWeight: number) => Promise<boolean>;
   mismatch?: MismatchInfo;
   runoutWarning?: RunoutWarning;
   moistureWarning?: SpoolMoistureWarning;
@@ -186,6 +187,7 @@ export function TraySlot({
   const [loadingProfiles, setLoadingProfiles] = useState(false);
   const [bambuProfiles, setBambuProfiles] = useState<BambuFilamentProfile[]>([]);
   const [selectedProfile, setSelectedProfile] = useState<BambuFilamentProfile | null>(null);
+  const [clearingSavedProfile, setClearingSavedProfile] = useState(false);
   const [saveSelectedProfile, setSaveSelectedProfile] = useState(true);
   // A suggested spool that was picked, waiting for the user to say whether to save the serial to it
   const [confirming, setConfirming] = useState<Spool | null>(null);
@@ -193,17 +195,46 @@ export function TraySlot({
   const [enabledFields, setEnabledFields] = useState<FilterField[]>([]);
   const [sortBy, setSortBy] = useState<SortBy>('id');
 
+  // Reset per-spool dialog state when the assigned spool changes, and clear cached
+  // profile choices when the target printer device changes (avoiding setState in useEffect).
+  const [prevAssignedSpoolId, setPrevAssignedSpoolId] = useState<number | undefined>(assignedSpool?.id);
+  if (prevAssignedSpoolId !== assignedSpool?.id) {
+    setPrevAssignedSpoolId(assignedSpool?.id);
+    setWeighOpen(false);
+    setWeighInput('');
+    setProfilePickerOpen(false);
+    setSelectedProfile(null);
+    setClearingSavedProfile(false);
+    setSaveSelectedProfile(true);
+    setConfirming(null);
+  }
+
+  const [prevPrinterDeviceId, setPrevPrinterDeviceId] = useState<string | undefined>(printerDeviceId);
+  if (prevPrinterDeviceId !== printerDeviceId) {
+    setPrevPrinterDeviceId(printerDeviceId);
+    setBambuProfiles([]);
+    setProfilePickerOpen(false);
+    setSelectedProfile(null);
+    setClearingSavedProfile(false);
+  }
+
+  const openRef = useRef(open);
+  useEffect(() => {
+    openRef.current = open;
+  }, [open]);
+
   // On a phone that reads NFC, a spool's tag can pick it (#89).
   const canTap = useNfcBlocker() === null;
+  const closeRef = useRef<() => void>(() => {});
   const tap = useTagTap(target => {
     if (target.kind === 'slot') return 'That is a slot\'s tag. Read the tag on a spool.';
     if (!spools.some(s => s.id === target.id)) return `Spool #${target.id} is archived or not in Spoolman.`;
     onAssign(target.id);
-    setOpen(false);
+    closeRef.current();
   });
   const reading = tap.state.step === 'reading' || tap.state.step === 'looking-up';
 
-  // Closing the dialog stops listening for a tag.
+  // Closing the dialog stops listening for a tag and resets transient dialog state.
   const close = () => {
     tap.cancel();
     setConfirming(null);
@@ -211,8 +242,13 @@ export function TraySlot({
     setWeighInput('');
     setProfilePickerOpen(false);
     setSelectedProfile(null);
+    setClearingSavedProfile(false);
+    setFilters({});
     setOpen(false);
   };
+  useEffect(() => {
+    closeRef.current = close;
+  });
 
   // A tag read first that Spoolman didn't know is linked to the spool picked
   // for it, so that reading the tag finds the spool from then on.
@@ -237,13 +273,6 @@ export function TraySlot({
           }
         })
         .catch((err) => console.error('Failed to fetch filter fields:', err));
-    }
-  }, [open]);
-
-  // Reset filters when dialog closes
-  useEffect(() => {
-    if (!open) {
-      setFilters({});
     }
   }, [open]);
 
@@ -312,7 +341,7 @@ export function TraySlot({
           {showLocation && (
             <div className="flex items-baseline gap-1">
               <span className="shrink-0 text-[9px] font-medium text-muted-foreground uppercase">Location:</span>
-              <span className="min-w-0 text-xs font-medium truncate">{spool.location || '—'}</span>
+              <span className="min-w-0 text-xs font-medium truncate">{spool.location || '-'}</span>
             </div>
           )}
         </div>
@@ -346,7 +375,8 @@ export function TraySlot({
           {spool.filament.name || spool.filament.material}
         </p>
         <p className="text-xs text-muted-foreground">
-          {spool.filament.vendor?.name ? `${spool.filament.vendor.name} • ` : ''}{spool.filament.material} • {Math.round(spool.remaining_weight)}g
+          {spool.filament.vendor?.name ? `${spool.filament.vendor.name} • ` : ''}{spool.filament.material}
+          {typeof spool.remaining_weight === 'number' ? ` • ${Math.round(spool.remaining_weight)}g` : ''}
         </p>
       </div>
       <span className="text-xs text-muted-foreground">
@@ -396,12 +426,17 @@ export function TraySlot({
     try {
       const qs = printerDeviceId ? `?deviceId=${encodeURIComponent(printerDeviceId)}` : '';
       const res = await fetch(`/api/printers/bambu-profiles${qs}`);
-      if (res.ok) {
-        const data = await res.json();
-        const list = (data.profiles || []) as BambuFilamentProfile[];
-        bambuProfileCache.set(cacheKey, list);
-        setBambuProfiles(list);
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        toast.error(errData.error || 'Could not load Bambu filament profiles');
+        return;
       }
+      const data = await res.json().catch(() => ({}));
+      const list = (data.profiles || []) as BambuFilamentProfile[];
+      if (data.source === 'printer') {
+        bambuProfileCache.set(cacheKey, list);
+      }
+      setBambuProfiles(list);
     } catch {
       toast.error('Could not load Bambu filament profiles');
     } finally {
@@ -423,10 +458,18 @@ export function TraySlot({
             },
             saveProfile: saveSelectedProfile,
           }
-        : undefined;
-      await onSyncToPrinter(assignedSpool.id, options);
-      if (selectedProfile && saveSelectedProfile) {
-        setProfilePickerOpen(false);
+        : clearingSavedProfile
+          ? { clearProfile: true }
+          : undefined;
+      const ok = await onSyncToPrinter(assignedSpool.id, options);
+      if (ok) {
+        if (selectedProfile && saveSelectedProfile) {
+          setSelectedProfile(null);
+          setProfilePickerOpen(false);
+        } else if (clearingSavedProfile) {
+          setClearingSavedProfile(false);
+          setProfilePickerOpen(false);
+        }
       }
     } finally {
       setSyncingPrinter(false);
@@ -453,9 +496,11 @@ export function TraySlot({
     }
     setWeighing(true);
     try {
-      await onWeighSpool(assignedSpool.id, gross);
-      setWeighOpen(false);
-      setWeighInput('');
+      const ok = await onWeighSpool(assignedSpool.id, gross);
+      if (ok) {
+        setWeighOpen(false);
+        setWeighInput('');
+      }
     } finally {
       setWeighing(false);
     }
@@ -465,7 +510,13 @@ export function TraySlot({
   const hasFilterOptions = enabledFields.some(f => f.values.length > 0);
 
   return (
-    <Dialog open={open} onOpenChange={next => (next ? setOpen(true) : close())}>
+    <Dialog
+      open={open}
+      onOpenChange={next => {
+        if (next) setOpen(true);
+        else if (!creatingFromTag) close();
+      }}
+    >
       {/* h-full on both: the grid stretches this wrapper to the row's tallest
           card, and the button fills it, so every card in a row is one height. */}
       <div className="relative h-full">
@@ -487,7 +538,11 @@ export function TraySlot({
             {runoutWarning && assignedSpool ? (
               <span
                 className="flex min-w-0 items-center gap-1 px-1.5 py-px rounded bg-red-100 dark:bg-red-900/30 border border-red-300 dark:border-red-700"
-                title={`Low for print: ${runoutWarning.remainingGrams}g left, needs ${runoutWarning.neededGrams}g`}
+                title={
+                  runoutWarning.reason === 'insufficient_for_print'
+                    ? `Low for print: ${runoutWarning.remainingGrams}g left${runoutWarning.backupGrams > 0 ? ` (+${runoutWarning.backupGrams}g backup)` : ''}, needs ${runoutWarning.neededGrams}g`
+                    : `Low filament: ${runoutWarning.remainingGrams}g left${runoutWarning.backupGrams > 0 ? ` (+${runoutWarning.backupGrams}g backup)` : ''} (minimum ${runoutWarning.neededGrams}g)`
+                }
               >
                 <span aria-hidden className="text-red-600 dark:text-red-400 text-[10px]">!</span>
                 <span className="sr-only">Low filament for print</span>
@@ -562,7 +617,16 @@ export function TraySlot({
         </span>
       )}
       </div>
-      <DialogContent className="max-w-lg">
+      <DialogContent
+        className="max-w-lg"
+        showCloseButton={!creatingFromTag}
+        onEscapeKeyDown={(e) => {
+          if (creatingFromTag) e.preventDefault();
+        }}
+        onPointerDownOutside={(e) => {
+          if (creatingFromTag) e.preventDefault();
+        }}
+      >
         <DialogHeader>
           <DialogTitle>
             Assign Spool to {tray.is_external ? (tray.slot_name?.trim() || 'External Slot') : `Tray ${tray.tray_number}`}
@@ -683,9 +747,11 @@ export function TraySlot({
                     <span className="font-medium text-foreground">
                       {selectedProfile
                         ? `${selectedProfile.name} (${selectedProfile.id})`
-                        : savedBambuProfileId
-                          ? savedBambuProfileId
-                          : `Auto (Generic ${assignedSpool.filament.material || 'PLA'})`}
+                        : clearingSavedProfile
+                          ? `Auto (Generic ${assignedSpool.filament.material || 'PLA'})`
+                          : savedBambuProfileId
+                            ? savedBambuProfileId
+                            : `Auto (Generic ${assignedSpool.filament.material || 'PLA'})`}
                     </span>
                   </span>
                   <Button
@@ -699,6 +765,12 @@ export function TraySlot({
                     <ChevronDown className={`h-3 w-3 transition-transform ${profilePickerOpen ? 'rotate-180' : ''}`} />
                   </Button>
                 </div>
+
+                {clearingSavedProfile && (
+                  <p className="text-[11px] text-muted-foreground">
+                    Saved profile will be cleared when you click Sync to printer.
+                  </p>
+                )}
 
                 {selectedProfile && (
                   <div className="flex items-center space-x-2">
@@ -730,6 +802,7 @@ export function TraySlot({
                               value="auto generic default"
                               onSelect={() => {
                                 setSelectedProfile(null);
+                                setClearingSavedProfile(Boolean(savedBambuProfileId));
                                 setProfilePickerOpen(false);
                               }}
                               className="text-xs"
@@ -742,6 +815,7 @@ export function TraySlot({
                                 value={`${p.name} ${p.vendor} ${p.type} ${p.id}`}
                                 onSelect={() => {
                                   setSelectedProfile(p);
+                                  setClearingSavedProfile(false);
                                   setProfilePickerOpen(false);
                                 }}
                                 className="flex items-center justify-between gap-2 text-xs"
@@ -767,9 +841,10 @@ export function TraySlot({
         {/* Runout warning in dialog */}
         {runoutWarning && (
           <div className="rounded-lg bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-800 p-3 text-xs text-red-700 dark:text-red-300">
-            <strong>Low filament for print:</strong> {runoutWarning.remainingGrams}g left
-            {runoutWarning.backupGrams > 0 ? ` (+${runoutWarning.backupGrams}g backup)` : ''}, needs {runoutWarning.neededGrams}g.
-            {runoutWarning.backupGrams === 0 ? ' No matching backup spool loaded.' : ''}
+            <strong>Low filament for print:</strong>{' '}
+            {runoutWarning.reason === 'insufficient_for_print'
+              ? `${runoutWarning.remainingGrams}g left${runoutWarning.backupGrams > 0 ? ` (+${runoutWarning.backupGrams}g backup)` : ''}, needs ${runoutWarning.neededGrams}g.${runoutWarning.backupGrams === 0 ? ' No matching backup spool loaded.' : ''}`
+              : `${runoutWarning.remainingGrams}g left${runoutWarning.backupGrams > 0 ? ` (+${runoutWarning.backupGrams}g backup)` : ''} (minimum ${runoutWarning.neededGrams}g).${runoutWarning.backupGrams === 0 ? ' No matching backup spool loaded.' : ''}`}
           </div>
         )}
 
@@ -930,14 +1005,23 @@ export function TraySlot({
                   onClick={async () => {
                     if (tap.state.step !== 'unlinked' || !tap.state.openPrintTagPayloadB64) return;
                     setCreatingFromTag(true);
-                    const result = await scanOpenPrintTag(tap.state.uid, tap.state.openPrintTagPayloadB64, true);
-                    setCreatingFromTag(false);
-                    if (result.scan?.matched_spool_id) {
-                      toast.success(`Created spool #${result.scan.matched_spool_id} in Spoolman`);
-                      onAssign(result.scan.matched_spool_id);
-                      close();
-                    } else {
-                      toast.error(result.error || 'Could not create spool from OpenPrintTag');
+                    try {
+                      const result = await scanOpenPrintTag(tap.state.uid, tap.state.openPrintTagPayloadB64, true);
+                      if (result.scan?.matched_spool_id) {
+                        toast.success(
+                          result.scan.created === false
+                            ? `Matched spool #${result.scan.matched_spool_id}`
+                            : `Created spool #${result.scan.matched_spool_id} in Spoolman`
+                        );
+                        if (openRef.current) {
+                          onAssign(result.scan.matched_spool_id);
+                          close();
+                        }
+                      } else {
+                        toast.error(result.error || 'Could not create spool from OpenPrintTag');
+                      }
+                    } finally {
+                      setCreatingFromTag(false);
                     }
                   }}
                 >
@@ -954,7 +1038,8 @@ export function TraySlot({
               <button
                 type="button"
                 onClick={tap.cancel}
-                className="shrink-0 text-xs text-muted-foreground hover:text-foreground hover:underline"
+                disabled={creatingFromTag}
+                className="shrink-0 text-xs text-muted-foreground hover:text-foreground hover:underline disabled:opacity-50"
               >
                 Don&apos;t link
               </button>
@@ -969,14 +1054,14 @@ export function TraySlot({
         )}
         <div className="flex items-center gap-2">
           {canTap && (
-            <Button variant="ghost" size="sm" onClick={tap.start} disabled={reading} className="text-muted-foreground">
+            <Button variant="ghost" size="sm" onClick={tap.start} disabled={reading || creatingFromTag} className="text-muted-foreground">
               {reading ? <Loader2 className="animate-spin" /> : <Nfc />}
               {tap.state.step === 'reading' ? 'Waiting for a tag...'
                 : tap.state.step === 'looking-up' ? 'Looking it up...'
                 : 'Read NFC tag'}
             </Button>
           )}
-          <Button variant="ghost" onClick={close} className="ml-auto">
+          <Button variant="ghost" onClick={close} disabled={creatingFromTag} className="ml-auto">
             Cancel
           </Button>
         </div>

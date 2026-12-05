@@ -45,6 +45,20 @@ const FILTER_OPTIONS: { value: FilterType; label: string; description: string }[
 
 const PAGE_SIZE_OPTIONS = [10, 20, 50, 100];
 
+function shouldShowLog(type: string, filterType: FilterType): boolean {
+  if (filterType === 'all') return true;
+  if (filterType === 'actions') {
+    return ['spool_usage', 'spool_change', 'spool_unassign', 'spool_assign', 'tag_stored'].includes(type);
+  }
+  if (filterType === 'tray_changes') {
+    return ['spool_change', 'spool_unassign', 'tray_change_detected', 'tray_empty_detected'].includes(type);
+  }
+  if (filterType === 'errors') {
+    return type === 'error';
+  }
+  return true;
+}
+
 export default function LogsPage() {
   const [logs, setLogs] = useState<ActivityLog[]>([]);
   const [pagination, setPagination] = useState<Pagination | null>(null);
@@ -68,7 +82,6 @@ export default function LogsPage() {
   /** Load a page of logs; false, keeping what is shown, if they could not be loaded. */
   const fetchLogs = useCallback(async (pageNum: number = page, filterType: FilterType = filter, limit: number = pageSize): Promise<boolean> => {
     try {
-      setLoading(true);
       const res = await fetch(`/api/logs?page=${pageNum}&limit=${limit}&filter=${filterType}`);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
@@ -97,8 +110,27 @@ export default function LogsPage() {
   };
 
   useEffect(() => {
-    fetchLogs(page, filter, pageSize);
-  }, [page, filter, pageSize, fetchLogs]);
+    let active = true;
+    (async () => {
+      try {
+        const res = await fetch(`/api/logs?page=${page}&limit=${pageSize}&filter=${filter}`);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        if (!active) return;
+        const fetchedLogs = data.logs || [];
+        setLogs(fetchedLogs);
+        setPagination(data.pagination || null);
+        seenLogIdsRef.current = new Set(fetchedLogs.map((log: ActivityLog) => log.id));
+      } catch (err) {
+        console.error('Failed to fetch logs:', err);
+      } finally {
+        if (active) setLoading(false);
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [page, filter, pageSize]);
 
   useEffect(() => {
     // Try SSE for real-time updates, fall back to polling if SSE doesn't work
@@ -221,26 +253,14 @@ export default function LogsPage() {
     };
   }, [filter, page, pageSize, fetchLogs]);
 
-  const shouldShowLog = (type: string, filterType: FilterType): boolean => {
-    if (filterType === 'all') return true;
-    if (filterType === 'actions') {
-      return ['spool_usage', 'spool_change', 'spool_unassign', 'spool_assign', 'tag_stored'].includes(type);
-    }
-    if (filterType === 'tray_changes') {
-      return ['spool_change', 'spool_unassign', 'tray_change_detected', 'tray_empty_detected'].includes(type);
-    }
-    if (filterType === 'errors') {
-      return type === 'error';
-    }
-    return true;
-  };
-
   const handleFilterChange = (newFilter: FilterType) => {
+    setLoading(true);
     setFilter(newFilter);
     setPage(1); // Reset to first page when filter changes
   };
 
   const handlePageSizeChange = (newSize: number) => {
+    setLoading(true);
     setPageSize(newSize);
     setPage(1); // Reset to first page when page size changes
   };
@@ -248,11 +268,19 @@ export default function LogsPage() {
   const getTypeBadgeVariant = (type: string) => {
     switch (type) {
       case 'error':
+      case 'runout_warning':
+      case 'high_humidity_alert':
         return 'destructive';
       case 'spool_change':
       case 'spool_assign':
+      case 'spool_created':
+      case 'bambu_writeback':
+      case 'creality_writeback':
         return 'default';
       case 'spool_usage':
+      case 'spool_measured':
+      case 'spool_dried':
+      case 'ams_drying':
         return 'secondary';
       case 'spool_unassign':
         return 'outline';
@@ -282,6 +310,22 @@ export default function LogsPage() {
         return 'Assigned';
       case 'spool_unassign':
         return 'Unassigned';
+      case 'spool_created':
+        return 'Spool Created';
+      case 'spool_measured':
+        return 'Weighed';
+      case 'spool_dried':
+        return 'Spool Dried';
+      case 'ams_drying':
+        return 'AMS Drying';
+      case 'bambu_writeback':
+        return 'Bambu Sync';
+      case 'creality_writeback':
+        return 'Creality Sync';
+      case 'high_humidity_alert':
+        return 'High Humidity';
+      case 'runout_warning':
+        return 'Runout Warning';
       case 'tray_change_detected':
         return 'Tray Change';
       case 'tray_empty_detected':

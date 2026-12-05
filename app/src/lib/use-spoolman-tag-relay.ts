@@ -9,6 +9,10 @@ const STORAGE_KEY = 'spoolmansync_tag_reader';
 /** '' = disabled, 'any' = listen to all Spoolman readers, otherwise a specific reader_id. */
 export type TagReaderSelection = '' | 'any' | string;
 
+export type TagRelayStatus = 'idle' | 'connecting' | 'connected' | 'error';
+
+const CONNECT_TIMEOUT_MS = 12_000;
+
 function readSavedSelection(): TagReaderSelection {
   try {
     return window.localStorage.getItem(STORAGE_KEY) || '';
@@ -22,7 +26,11 @@ export function useSpoolmanTagRelay(onScan: (scan: RelayTagScan) => void) {
   const [readers, setReaders] = useState<SpoolmanTagReader[]>([]);
   const [loadingReaders, setLoadingReaders] = useState(true);
   const [selection, setSelectionState] = useState<TagReaderSelection>('');
-  const [connected, setConnected] = useState(false);
+  const [streamState, setStreamState] = useState<{
+    key: string;
+    status: Exclude<TagRelayStatus, 'idle'>;
+    errorMessage: string | null;
+  } | null>(null);
 
   const onScanRef = useRef(onScan);
   useEffect(() => {
@@ -31,7 +39,7 @@ export function useSpoolmanTagRelay(onScan: (scan: RelayTagScan) => void) {
 
   const setSelection = useCallback((next: TagReaderSelection) => {
     setSelectionState(next);
-    if (!next) setConnected(false);
+    setStreamState(null);
     try {
       if (next) window.localStorage.setItem(STORAGE_KEY, next);
       else window.localStorage.removeItem(STORAGE_KEY);
@@ -81,20 +89,69 @@ export function useSpoolmanTagRelay(onScan: (scan: RelayTagScan) => void) {
     };
   }, []);
 
+  const activeKey = supported && selection ? selection : '';
+
   // Subscribe to Spoolman's tag relay via our backend SSE bridge when enabled.
   useEffect(() => {
-    if (!supported || !selection) {
+    if (!activeKey) {
       return;
     }
 
-    const qs = selection === 'any' ? '' : `?readerId=${encodeURIComponent(selection)}`;
+    let closed = false;
+    let connectTimer: ReturnType<typeof setTimeout> | null = null;
+    const qs = activeKey === 'any' ? '' : `?readerId=${encodeURIComponent(activeKey)}`;
     const eventSource = new EventSource(`/api/spools/tag-relay${qs}`);
 
+    const clearConnectTimer = () => {
+      if (connectTimer !== null) {
+        clearTimeout(connectTimer);
+        connectTimer = null;
+      }
+    };
+
+    const armConnectTimer = () => {
+      if (closed || connectTimer !== null) return;
+      connectTimer = setTimeout(() => {
+        connectTimer = null;
+        if (closed) return;
+        setStreamState({
+          key: activeKey,
+          status: 'error',
+          errorMessage: 'Timed out connecting to Spoolman tag relay.',
+        });
+      }, CONNECT_TIMEOUT_MS);
+    };
+
+    armConnectTimer();
+
     eventSource.onmessage = (event) => {
+      if (closed) return;
       try {
         const data = JSON.parse(event.data);
         if (data.type === 'status') {
-          setConnected(data.connected === true);
+          if (typeof data.error === 'string' && data.error.trim()) {
+            closed = true;
+            clearConnectTimer();
+            eventSource.close();
+            setStreamState({
+              key: activeKey,
+              status: 'error',
+              errorMessage: data.error.trim(),
+            });
+          } else if (data.connected === true) {
+            clearConnectTimer();
+            setStreamState({
+              key: activeKey,
+              status: 'connected',
+              errorMessage: null,
+            });
+          } else {
+            armConnectTimer();
+            setStreamState((prev) => {
+              if (prev?.key === activeKey && prev.status === 'error') return prev;
+              return { key: activeKey, status: 'connecting', errorMessage: null };
+            });
+          }
         } else if (data.type === 'scan' && data.scan) {
           onScanRef.current(data.scan as RelayTagScan);
         }
@@ -104,14 +161,38 @@ export function useSpoolmanTagRelay(onScan: (scan: RelayTagScan) => void) {
     };
 
     eventSource.onerror = () => {
-      setConnected(false);
+      if (closed) return;
+      if (eventSource.readyState === EventSource.CLOSED) {
+        closed = true;
+        clearConnectTimer();
+        setStreamState({
+          key: activeKey,
+          status: 'error',
+          errorMessage: 'Tag relay connection closed.',
+        });
+      } else {
+        armConnectTimer();
+        setStreamState((prev) => {
+          if (prev?.key === activeKey && prev.status === 'error') return prev;
+          return { key: activeKey, status: 'connecting', errorMessage: null };
+        });
+      }
     };
 
     return () => {
+      closed = true;
+      clearConnectTimer();
       eventSource.close();
-      setConnected(false);
     };
-  }, [supported, selection]);
+  }, [activeKey]);
+
+  const status: TagRelayStatus = !activeKey
+    ? 'idle'
+    : streamState?.key === activeKey
+      ? streamState.status
+      : 'connecting';
+  const errorMessage = activeKey && streamState?.key === activeKey ? streamState.errorMessage : null;
+  const connected = status === 'connected';
 
   return {
     supported,
@@ -120,6 +201,8 @@ export function useSpoolmanTagRelay(onScan: (scan: RelayTagScan) => void) {
     selection,
     setSelection,
     connected,
+    status,
+    errorMessage,
     refreshReaders,
   };
 }

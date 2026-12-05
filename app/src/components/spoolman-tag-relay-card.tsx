@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useState } from 'react';
+import { useCallback, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { toast } from 'sonner';
 import { Link2, Loader2, PlusCircle, Radio, RefreshCw, Tag } from 'lucide-react';
@@ -17,20 +17,43 @@ import { useSpoolmanTagRelay } from '@/lib/use-spoolman-tag-relay';
 
 interface SpoolmanTagRelayCardProps {
   spools: Spool[];
+  spoolsLoading?: boolean;
 }
+
+const RELAY_DEDUPE_WINDOW_MS = 1500;
 
 /**
  * Pair this browser with an ESPHome / Home Assistant / PN532 NFC reader
  * reporting scans to Spoolman 0.27+'s tag scan relay. Works on any browser
  * (including iOS, desktop, and the Home Assistant sidebar).
  */
-export function SpoolmanTagRelayCard({ spools }: SpoolmanTagRelayCardProps) {
+export function SpoolmanTagRelayCard({ spools, spoolsLoading = false }: SpoolmanTagRelayCardProps) {
   const router = useRouter();
   const [pendingScan, setPendingScan] = useState<RelayTagScan | null>(null);
   const [linking, setLinking] = useState(false);
   const [creating, setCreating] = useState(false);
+  const [createError, setCreateError] = useState<string | null>(null);
+  const busyRef = useRef(false);
+  const lastScanRef = useRef<{ uid: string; at: number } | null>(null);
 
   const handleRelayScan = useCallback((scan: RelayTagScan) => {
+    if (busyRef.current) return;
+
+    const uid = scan.uid.trim().toLowerCase();
+    const now = Date.now();
+    if (
+      uid &&
+      lastScanRef.current &&
+      lastScanRef.current.uid === uid &&
+      now - lastScanRef.current.at < RELAY_DEDUPE_WINDOW_MS
+    ) {
+      return;
+    }
+    if (uid) {
+      lastScanRef.current = { uid, at: now };
+    }
+
+    setCreateError(null);
     if (scan.matchedSpoolId) {
       setPendingScan(null);
       router.push(`/scan/spool/${scan.matchedSpoolId}`);
@@ -44,28 +67,47 @@ export function SpoolmanTagRelayCard({ spools }: SpoolmanTagRelayCardProps) {
   if (!relay.supported) return null;
 
   const handleLink = async (spool: Spool, uid: string) => {
+    if (busyRef.current) return;
+    busyRef.current = true;
     setLinking(true);
-    const result = await linkTag(spool.id, uid);
-    if (result.linked) {
-      toast.success(`Tag linked to spool #${spool.id}`);
-      router.push(`/scan/spool/${spool.id}`);
-      return;
+    setCreateError(null);
+    try {
+      const result = await linkTag(spool.id, uid);
+      if (result.linked) {
+        toast.success(`Tag linked to spool #${spool.id}`);
+        router.push(`/scan/spool/${spool.id}`);
+        return;
+      }
+      toast.error(result.error || 'Could not link tag in Spoolman');
+    } finally {
+      busyRef.current = false;
+      setLinking(false);
     }
-    setLinking(false);
-    toast.error(result.error || 'Could not link tag in Spoolman');
   };
 
   const handleCreateOpenPrintTag = async (scan: RelayTagScan) => {
-    if (!scan.payloadB64) return;
+    if (!scan.payloadB64 || busyRef.current) return;
+    busyRef.current = true;
     setCreating(true);
-    const result = await scanOpenPrintTag(scan.uid, scan.payloadB64, true);
-    if (result.scan?.matched_spool_id) {
-      toast.success(`Created spool #${result.scan.matched_spool_id} in Spoolman`);
-      router.push(`/scan/spool/${result.scan.matched_spool_id}`);
-      return;
+    setCreateError(null);
+    try {
+      const result = await scanOpenPrintTag(scan.uid, scan.payloadB64, true);
+      if (result.scan?.matched_spool_id) {
+        toast.success(
+          result.scan.created === false
+            ? `Matched spool #${result.scan.matched_spool_id}`
+            : `Created spool #${result.scan.matched_spool_id} in Spoolman`
+        );
+        router.push(`/scan/spool/${result.scan.matched_spool_id}`);
+        return;
+      }
+      const message = result.error || 'Spoolman could not create a spool from this OpenPrintTag';
+      setCreateError(message);
+      toast.error(message);
+    } finally {
+      busyRef.current = false;
+      setCreating(false);
     }
-    setCreating(false);
-    toast.error(result.error || 'Spoolman could not create a spool from this OpenPrintTag');
   };
 
   const selectionInList = !relay.selection
@@ -81,8 +123,22 @@ export function SpoolmanTagRelayCard({ spools }: SpoolmanTagRelayCardProps) {
             Spoolman Hardware Reader
           </CardTitle>
           {relay.selection && (
-            <Badge variant={relay.connected ? 'default' : 'secondary'} className="text-xs">
-              {relay.connected ? 'Listening' : 'Connecting...'}
+            <Badge
+              variant={
+                relay.status === 'connected'
+                  ? 'default'
+                  : relay.status === 'error'
+                    ? 'destructive'
+                    : 'secondary'
+              }
+              className="text-xs"
+              title={relay.errorMessage || undefined}
+            >
+              {relay.status === 'connected'
+                ? 'Listening'
+                : relay.status === 'error'
+                  ? 'Unavailable'
+                  : 'Connecting...'}
             </Badge>
           )}
         </div>
@@ -97,6 +153,7 @@ export function SpoolmanTagRelayCard({ spools }: SpoolmanTagRelayCardProps) {
             value={relay.selection}
             onChange={(e) => {
               setPendingScan(null);
+              setCreateError(null);
               relay.setSelection(e.target.value);
             }}
             className="flex h-9 flex-1 rounded-md border border-input bg-background px-3 py-1 text-sm"
@@ -125,6 +182,10 @@ export function SpoolmanTagRelayCard({ spools }: SpoolmanTagRelayCardProps) {
           </Button>
         </div>
 
+        {relay.status === 'error' && relay.errorMessage && (
+          <p className="text-xs text-destructive">{relay.errorMessage}</p>
+        )}
+
         {pendingScan && pendingScan.matchedFilamentId !== null && (() => {
           const matchingSpools = spools.filter(s => s.filament.id === pendingScan.matchedFilamentId);
           return (
@@ -135,12 +196,18 @@ export function SpoolmanTagRelayCard({ spools }: SpoolmanTagRelayCardProps) {
                   Tag linked to filament {pendingScan.filamentName ? `"${pendingScan.filamentName}"` : `#${pendingScan.matchedFilamentId}`}
                 </AlertTitle>
                 <AlertDescription>
-                  {matchingSpools.length > 0
-                    ? 'Pick one of its active spools to assign.'
-                    : 'No active spools were found for this filament in Spoolman.'}
+                  {spoolsLoading
+                    ? 'Loading active spools from Spoolman...'
+                    : matchingSpools.length > 0
+                      ? 'Pick one of its active spools to assign.'
+                      : 'No active spools were found for this filament in Spoolman.'}
                 </AlertDescription>
               </Alert>
-              {matchingSpools.length > 0 && (
+              {spoolsLoading ? (
+                <div className="flex items-center justify-center py-6">
+                  <Loader2 className="h-5 w-5 animate-spin text-muted-foreground" />
+                </div>
+              ) : matchingSpools.length > 0 && (
                 <SpoolPickList
                   spools={matchingSpools}
                   onPick={spool => router.push(`/scan/spool/${spool.id}`)}
@@ -171,6 +238,9 @@ export function SpoolmanTagRelayCard({ spools }: SpoolmanTagRelayCardProps) {
                     </p>
                   </div>
                 </div>
+                {createError && (
+                  <p className="text-xs text-destructive">{createError}</p>
+                )}
                 <Button
                   type="button"
                   className="w-full"
@@ -190,12 +260,26 @@ export function SpoolmanTagRelayCard({ spools }: SpoolmanTagRelayCardProps) {
                 <span className="block font-mono text-xs text-muted-foreground mt-1">{pendingScan.uid}</span>
               </AlertDescription>
             </Alert>
-            <SpoolPickList
-              spools={spools}
-              onPick={spool => handleLink(spool, pendingScan.uid)}
+            {spoolsLoading ? (
+              <div className="flex items-center justify-center py-6">
+                <Loader2 className="h-5 w-5 animate-spin text-muted-foreground" />
+              </div>
+            ) : (
+              <SpoolPickList
+                spools={spools}
+                onPick={spool => handleLink(spool, pendingScan.uid)}
+                disabled={linking || creating}
+              />
+            )}
+            <Button
+              variant="outline"
+              onClick={() => {
+                setPendingScan(null);
+                setCreateError(null);
+              }}
+              className="w-full"
               disabled={linking || creating}
-            />
-            <Button variant="outline" onClick={() => setPendingScan(null)} className="w-full" disabled={linking || creating}>
+            >
               Dismiss
             </Button>
           </div>

@@ -5,7 +5,7 @@ Automatic filament tracking for Bambu Lab and Creality printers with Spoolman.
 ## Installation
 
 1. Add this repository to your Home Assistant add-on store:
-   - Go to **Settings** → **Add-ons** → **Add-on Store**
+   - Go to **Settings** → **Apps** → **Install app** (before HA 2026.2: **Settings** → **Add-ons** → **Add-on Store**)
    - Click **⋮** (top right) → **Repositories**
    - Add: `https://github.com/gibz104/SpoolmanSync`
 2. Find **SpoolmanSync** and click **Install**

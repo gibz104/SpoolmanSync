@@ -37,12 +37,23 @@ interface AmsDryingDialogProps {
   onStarted: () => void;
 }
 
+function parseStrictInt(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const n = Number(trimmed);
+  return Number.isSafeInteger(n) ? n : null;
+}
+
 function AmsDryingForm({
   target,
+  submitting,
+  setSubmitting,
   onClose,
   onStarted,
 }: {
   target: DryingDialogTarget;
+  submitting: boolean;
+  setSubmitting: (next: boolean) => void;
   onClose: () => void;
   onStarted: () => void;
 }) {
@@ -50,14 +61,25 @@ function AmsDryingForm({
     target.loadedSpools.map((s) => s.material),
     target.maxHardwareTemp
   );
-  const [temp, setTemp] = useState(recommendation.temp);
-  const [duration, setDuration] = useState(recommendation.duration);
+  const [tempInput, setTempInput] = useState(String(recommendation.temp));
+  const [durationInput, setDurationInput] = useState(String(recommendation.duration));
   const [rotateTray, setRotateTray] = useState(false);
-  const [submitting, setSubmitting] = useState(false);
 
-  const aboveSafeLimit = temp > recommendation.safeMaxTemp;
+  const parsedTemp = parseStrictInt(tempInput);
+  const parsedDuration = parseStrictInt(durationInput);
+  const tempValid =
+    parsedTemp !== null &&
+    parsedTemp >= DRYING_MIN_TEMP &&
+    parsedTemp <= recommendation.maxHardwareTemp;
+  const durationValid =
+    parsedDuration !== null &&
+    parsedDuration >= DRYING_MIN_HOURS &&
+    parsedDuration <= DRYING_MAX_HOURS;
+  const formValid = tempValid && durationValid;
+  const aboveSafeLimit = parsedTemp !== null && tempValid && parsedTemp > recommendation.safeMaxTemp;
 
   const handleStart = async () => {
+    if (!formValid || parsedTemp === null || parsedDuration === null) return;
     setSubmitting(true);
     try {
       const res = await fetch('/api/printers/drying', {
@@ -66,17 +88,17 @@ function AmsDryingForm({
         body: JSON.stringify({
           action: 'start',
           deviceId: target.deviceId,
-          temp,
-          duration,
+          temp: parsedTemp,
+          duration: parsedDuration,
           rotateTray,
         }),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         toast.error(data.error || 'Failed to start filament drying');
         return;
       }
-      toast.success(`Started drying on ${target.amsName} (${temp}°C for ${duration}h)`);
+      toast.success(`Started drying on ${target.amsName} (${parsedTemp}°C for ${parsedDuration}h)`);
       onStarted();
       onClose();
     } catch (err) {
@@ -87,7 +109,16 @@ function AmsDryingForm({
   };
 
   return (
-    <DialogContent className="max-w-md">
+    <DialogContent
+      className="max-w-md"
+      showCloseButton={!submitting}
+      onEscapeKeyDown={(e) => {
+        if (submitting) e.preventDefault();
+      }}
+      onPointerDownOutside={(e) => {
+        if (submitting) e.preventDefault();
+      }}
+    >
       <DialogHeader>
         <DialogTitle className="flex items-center gap-2">
           <Flame className="h-4 w-4 text-orange-500" />
@@ -127,14 +158,15 @@ function AmsDryingForm({
               type="number"
               min={DRYING_MIN_TEMP}
               max={recommendation.maxHardwareTemp}
-              value={temp}
-              onChange={(e) => {
-                const n = Number(e.target.value);
-                setTemp(Number.isFinite(n) ? n : DRYING_MIN_TEMP);
-              }}
+              step={1}
+              value={tempInput}
+              disabled={submitting}
+              onChange={(e) => setTempInput(e.target.value)}
             />
-            <p className="text-[11px] text-muted-foreground">
-              {DRYING_MIN_TEMP} to {recommendation.maxHardwareTemp}°C
+            <p className={`text-[11px] ${tempValid ? 'text-muted-foreground' : 'text-destructive'}`}>
+              {tempValid
+                ? `${DRYING_MIN_TEMP} to ${recommendation.maxHardwareTemp}°C`
+                : `Enter a whole number from ${DRYING_MIN_TEMP} to ${recommendation.maxHardwareTemp}°C`}
             </p>
           </div>
 
@@ -145,21 +177,22 @@ function AmsDryingForm({
               type="number"
               min={DRYING_MIN_HOURS}
               max={DRYING_MAX_HOURS}
-              value={duration}
-              onChange={(e) => {
-                const n = Number(e.target.value);
-                setDuration(Number.isFinite(n) ? n : DRYING_MIN_HOURS);
-              }}
+              step={1}
+              value={durationInput}
+              disabled={submitting}
+              onChange={(e) => setDurationInput(e.target.value)}
             />
-            <p className="text-[11px] text-muted-foreground">
-              {DRYING_MIN_HOURS} to {DRYING_MAX_HOURS} hours
+            <p className={`text-[11px] ${durationValid ? 'text-muted-foreground' : 'text-destructive'}`}>
+              {durationValid
+                ? `${DRYING_MIN_HOURS} to ${DRYING_MAX_HOURS} hours`
+                : `Enter a whole number from ${DRYING_MIN_HOURS} to ${DRYING_MAX_HOURS} hours`}
             </p>
           </div>
         </div>
 
         {aboveSafeLimit && (
           <div className="rounded-lg border border-red-300 bg-red-50 px-3 py-2 text-xs text-red-700 dark:border-red-800 dark:bg-red-900/20 dark:text-red-300">
-            {temp}°C exceeds the {recommendation.safeMaxTemp}°C safe limit for loaded filament and may soften spools.
+            {parsedTemp}°C exceeds the {recommendation.safeMaxTemp}°C safe limit for loaded filament and may soften spools.
           </div>
         )}
 
@@ -167,6 +200,7 @@ function AmsDryingForm({
           <Checkbox
             id="drying-rotate"
             checked={rotateTray}
+            disabled={submitting}
             onCheckedChange={(checked) => setRotateTray(checked === true)}
           />
           <Label htmlFor="drying-rotate" className="cursor-pointer text-sm">
@@ -179,7 +213,7 @@ function AmsDryingForm({
         <Button type="button" variant="ghost" onClick={onClose} disabled={submitting}>
           Cancel
         </Button>
-        <Button type="button" onClick={handleStart} disabled={submitting}>
+        <Button type="button" onClick={handleStart} disabled={submitting || !formValid}>
           {submitting && <Loader2 className="h-4 w-4 animate-spin" />}
           Start Drying
         </Button>
@@ -189,12 +223,21 @@ function AmsDryingForm({
 }
 
 export function AmsDryingDialog({ target, onClose, onStarted }: AmsDryingDialogProps) {
+  const [submitting, setSubmitting] = useState(false);
+
   return (
-    <Dialog open={target !== null} onOpenChange={(open) => { if (!open) onClose(); }}>
+    <Dialog
+      open={target !== null}
+      onOpenChange={(open) => {
+        if (!open && !submitting) onClose();
+      }}
+    >
       {target && (
         <AmsDryingForm
           key={target.deviceId}
           target={target}
+          submitting={submitting}
+          setSubmitting={setSubmitting}
           onClose={onClose}
           onStarted={onStarted}
         />

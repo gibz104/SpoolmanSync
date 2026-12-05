@@ -19,15 +19,27 @@ import { useTagTap } from '@/lib/use-tag-tap';
  * UID linked to, or an OpenPrintTag payload decoded by Spoolman 0.27.1+.
  * Only rendered where Web NFC works (see web-nfc.ts).
  */
-export function NFCReader({ spools }: { spools: Spool[] }) {
+export function NFCReader({ spools, spoolsLoading = false }: { spools: Spool[]; spoolsLoading?: boolean }) {
   const router = useRouter();
   const tap = useTagTap(target => router.push(scanTargetPath(target)));
   const { state } = tap;
   const [linking, setLinking] = useState(false);
   const [creating, setCreating] = useState(false);
+  const [createError, setCreateError] = useState<string | null>(null);
+
+  const handleStart = () => {
+    setCreateError(null);
+    void tap.start();
+  };
+
+  const handleCancel = () => {
+    setCreateError(null);
+    tap.cancel();
+  };
 
   const handleLink = async (spool: Spool, uid: string) => {
     setLinking(true);
+    setCreateError(null);
     const result = await linkTag(spool.id, uid);
     if (result.linked) {
       toast.success(`Tag linked to spool #${spool.id}`);
@@ -42,24 +54,28 @@ export function NFCReader({ spools }: { spools: Spool[] }) {
 
   const handleCreateOpenPrintTag = async (uid: string, payloadB64: string) => {
     setCreating(true);
-    const result = await scanOpenPrintTag(uid, payloadB64, true);
-    if (result.scan?.matched_spool_id) {
-      toast.success(
-        result.scan.created
-          ? `Created spool #${result.scan.matched_spool_id} in Spoolman`
-          : `Matched spool #${result.scan.matched_spool_id}`
-      );
-      router.push(`/scan/spool/${result.scan.matched_spool_id}`);
-      return;
+    setCreateError(null);
+    try {
+      const result = await scanOpenPrintTag(uid, payloadB64, true);
+      if (result.scan?.matched_spool_id) {
+        toast.success(
+          result.scan.created === false
+            ? `Matched spool #${result.scan.matched_spool_id}`
+            : `Created spool #${result.scan.matched_spool_id} in Spoolman`
+        );
+        router.push(`/scan/spool/${result.scan.matched_spool_id}`);
+        return;
+      }
+      setCreateError(result.error || 'Spoolman could not create a spool from this OpenPrintTag.');
+    } finally {
+      setCreating(false);
     }
-    setCreating(false);
-    tap.fail(result.error || 'Spoolman could not create a spool from this OpenPrintTag.');
   };
 
   return (
     <div className="space-y-4">
       {(state.step === 'idle' || state.step === 'error') && (
-        <Button onClick={tap.start} className="w-full">
+        <Button onClick={handleStart} className="w-full">
           <Nfc className="h-4 w-4 mr-2" />
           Read NFC Tag
         </Button>
@@ -71,7 +87,7 @@ export function NFCReader({ spools }: { spools: Spool[] }) {
             <Loader2 className="h-4 w-4 mr-2 animate-spin" />
             {state.step === 'reading' ? 'Hold a tag near your phone...' : 'Looking the tag up...'}
           </Button>
-          <Button variant="outline" onClick={tap.cancel}>Cancel</Button>
+          <Button variant="outline" onClick={handleCancel}>Cancel</Button>
         </div>
       )}
 
@@ -95,18 +111,24 @@ export function NFCReader({ spools }: { spools: Spool[] }) {
                 Tag linked to filament {state.filamentName ? `"${state.filamentName}"` : `#${state.filamentId}`}
               </AlertTitle>
               <AlertDescription>
-                {matchingSpools.length > 0
-                  ? 'Pick one of its active spools to assign.'
-                  : 'No active spools were found for this filament in Spoolman.'}
+                {spoolsLoading
+                  ? 'Loading active spools from Spoolman...'
+                  : matchingSpools.length > 0
+                    ? 'Pick one of its active spools to assign.'
+                    : 'No active spools were found for this filament in Spoolman.'}
               </AlertDescription>
             </Alert>
-            {matchingSpools.length > 0 && (
+            {spoolsLoading ? (
+              <div className="flex items-center justify-center py-6">
+                <Loader2 className="h-5 w-5 animate-spin text-muted-foreground" />
+              </div>
+            ) : matchingSpools.length > 0 && (
               <SpoolPickList
                 spools={matchingSpools}
                 onPick={spool => router.push(`/scan/spool/${spool.id}`)}
               />
             )}
-            <Button variant="outline" onClick={tap.cancel} className="w-full">
+            <Button variant="outline" onClick={handleCancel} className="w-full">
               Cancel
             </Button>
           </div>
@@ -133,6 +155,9 @@ export function NFCReader({ spools }: { spools: Spool[] }) {
                   </p>
                 </div>
               </div>
+              {createError && (
+                <p className="text-xs text-destructive">{createError}</p>
+              )}
               <Button
                 type="button"
                 className="w-full"
@@ -152,8 +177,14 @@ export function NFCReader({ spools }: { spools: Spool[] }) {
               <span className="block font-mono text-xs text-muted-foreground mt-1">{state.uid}</span>
             </AlertDescription>
           </Alert>
-          <SpoolPickList spools={spools} onPick={spool => handleLink(spool, state.uid)} disabled={linking || creating} />
-          <Button variant="outline" onClick={tap.cancel} className="w-full" disabled={linking || creating}>
+          {spoolsLoading ? (
+            <div className="flex items-center justify-center py-6">
+              <Loader2 className="h-5 w-5 animate-spin text-muted-foreground" />
+            </div>
+          ) : (
+            <SpoolPickList spools={spools} onPick={spool => handleLink(spool, state.uid)} disabled={linking || creating} />
+          )}
+          <Button variant="outline" onClick={handleCancel} className="w-full" disabled={linking || creating}>
             Cancel
           </Button>
         </div>
