@@ -644,7 +644,7 @@ export function TraySlot({
 
         {/* Currently assigned spool actions (Weigh, Mark dried, Sync to printer, Bambu profile picker) */}
         {assignedSpool && (onSyncToPrinter || onMarkDried || onWeighSpool) && (
-          <div className="space-y-2 rounded-lg border bg-muted/40 px-3 py-2 text-xs">
+          <div className="min-w-0 space-y-2 rounded-lg border bg-muted/40 px-3 py-2 text-xs">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2 min-w-0">
                 <SpoolColorSwatch filament={assignedSpool.filament} size="h-4 w-4" />
@@ -657,7 +657,7 @@ export function TraySlot({
                   </Badge>
                 )}
               </div>
-              <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+              <div className="flex flex-wrap items-center gap-1.5 min-w-0">
                 {onWeighSpool && (
                   <Button
                     type="button"
@@ -715,8 +715,8 @@ export function TraySlot({
                     step="0.1"
                     value={weighInput}
                     onChange={(e) => setWeighInput(e.target.value)}
-                    placeholder="Gross weight on scale (g)"
-                    className="h-7 text-xs flex-1"
+                    placeholder="Gross weight (g)"
+                    className="h-7 min-w-0 flex-1 text-xs"
                     autoFocus
                   />
                   <Button type="submit" size="sm" className="h-7 px-2.5 text-xs" disabled={weighing || !weighInput.trim()}>
@@ -746,7 +746,7 @@ export function TraySlot({
             {showBambuProfilePicker && (
               <div className="pt-1.5 border-t border-border/60 space-y-2">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-muted-foreground">
+                  <span className="min-w-0 break-words text-muted-foreground">
                     Bambu profile:{' '}
                     <span className="font-medium text-foreground">
                       {selectedProfile
@@ -926,7 +926,7 @@ export function TraySlot({
             </div>
           </div>
         ) : (
-          <Command className="rounded-lg border shadow-md">
+          <Command className="min-w-0 rounded-lg border shadow-md">
             {/* Filter bar with sort */}
             {hasFilterOptions ? (
               <SpoolFilterBar
@@ -995,7 +995,7 @@ export function TraySlot({
         {tap.state.step === 'unlinked' && (
           <div className="space-y-2 rounded-lg border p-3 text-sm">
             {tap.state.decoded && tap.state.openPrintTagPayloadB64 && tap.state.decoded.material_class === 'FFF' && (
-              <div className="flex items-center justify-between gap-2 pb-2 border-b">
+              <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b">
                 <div className="min-w-0">
                   <p className="font-medium text-xs">OpenPrintTag detected</p>
                   <p className="text-xs text-muted-foreground truncate">
