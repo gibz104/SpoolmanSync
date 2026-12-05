@@ -1,5 +1,14 @@
 import { describe, it, expect } from 'vitest';
-import { trimTrailingSlashes, parseServiceUrl, isPathSegment, pathSegment, positiveId } from './url-safety';
+import {
+  trimTrailingSlashes,
+  parseServiceUrl,
+  parseWebhookUrl,
+  maskWebhookUrl,
+  isPositiveSafeInt,
+  isPathSegment,
+  pathSegment,
+  positiveId,
+} from './url-safety';
 
 describe('trimTrailingSlashes', () => {
   it('removes every trailing slash and nothing else', () => {
@@ -29,10 +38,52 @@ describe('parseServiceUrl', () => {
 
   it('refuses anything else', () => {
     for (const input of ['homeassistant.local:8123', '192.168.1.5:7912', 'javascript:alert(1)', 'file:///etc/passwd',
-      'ftp://spoolman', 'data:text/plain,x', 'http://', '', '   ', 'http://' + 'a'.repeat(2050)]) {
+      'ftp://spoolman', 'data:text/plain,x', 'http://', '', '   ', 'http://' + 'a'.repeat(2050),
+      'http://spoolman:7912/foo?bar=1', 'http://spoolman:7912/foo#frag', 'http://spoolman:7912/foo?']) {
       expect(parseServiceUrl(input), input.slice(0, 40)).toBeNull();
     }
     for (const input of [null, undefined, 42, { url: 'http://x' }]) expect(parseServiceUrl(input)).toBeNull();
+  });
+});
+
+describe('parseWebhookUrl and maskWebhookUrl', () => {
+  it('allows public and LAN http(s) webhook URLs including query parameters', () => {
+    expect(parseWebhookUrl('https://discord.com/api/webhooks/123/secret?thread_id=9')).toBe(
+      'https://discord.com/api/webhooks/123/secret?thread_id=9'
+    );
+    expect(parseWebhookUrl('http://192.168.1.20:8080/spoolman?auth=tok')).toBe(
+      'http://192.168.1.20:8080/spoolman?auth=tok'
+    );
+  });
+
+  it('blocks loopback, link-local, supervisor, fragments, and embedded credentials', () => {
+    for (const input of [
+      'http://127.0.0.1:8123/api',
+      'http://localhost:3000/api/settings',
+      'http://[::1]:3000/test',
+      'http://169.254.169.254/latest/meta-data/',
+      'http://supervisor/core/api',
+      'https://user:pass@ntfy.sh/topic',
+      'https://discord.com/api/webhooks/1/2#frag',
+      'file:///etc/passwd',
+    ]) {
+      expect(parseWebhookUrl(input), input).toBeNull();
+    }
+  });
+
+  it('masks secret webhook path and query segments', () => {
+    expect(maskWebhookUrl('https://discord.com/api/webhooks/123/supersecret')).toBe('https://discord.com/...');
+    expect(maskWebhookUrl('https://ntfy.sh/secret-topic?auth=tk_123')).toBe('https://ntfy.sh/...');
+    expect(maskWebhookUrl('')).toBe('');
+  });
+
+  it('validates positive safe integers', () => {
+    expect(isPositiveSafeInt(1)).toBe(true);
+    expect(isPositiveSafeInt(0)).toBe(false);
+    expect(isPositiveSafeInt(-5)).toBe(false);
+    expect(isPositiveSafeInt(1.5)).toBe(false);
+    expect(isPositiveSafeInt(1e20)).toBe(false);
+    expect(isPositiveSafeInt('1')).toBe(false);
   });
 });
 
