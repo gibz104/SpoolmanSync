@@ -2,8 +2,19 @@ import { NextRequest, NextResponse } from 'next/server';
 import { HomeAssistantClient } from '@/lib/api/homeassistant';
 import { validateStartDrying } from '@/lib/ams-drying';
 import { createActivityLog } from '@/lib/activity-log';
+import { isPathSegment, parseJsonObject } from '@/lib/url-safety';
 
-const BUSY_PRINTER_STATES = new Set(['running', 'printing', 'prepare', 'preparing', 'pause', 'paused']);
+const BUSY_PRINTER_STATES = new Set([
+  'running',
+  'printing',
+  'prepare',
+  'preparing',
+  'pause',
+  'paused',
+  'slicing',
+  'init',
+]);
+const OFFLINE_PRINTER_STATES = new Set(['unavailable', 'unknown', 'offline']);
 
 /**
  * POST /api/printers/drying
@@ -12,15 +23,19 @@ const BUSY_PRINTER_STATES = new Set(['running', 'printing', 'prepare', 'preparin
  */
 export async function POST(request: NextRequest) {
   try {
-    const body = await request.json();
-    const { action, deviceId, temp, duration, rotateTray } = body;
+    const parsed = await parseJsonObject(request);
+    if (!parsed.ok) {
+      return NextResponse.json({ error: parsed.error }, { status: 400 });
+    }
+    const { action, deviceId, temp, duration, rotateTray } = parsed.data;
 
     if (action !== 'start' && action !== 'stop') {
       return NextResponse.json({ error: 'action must be "start" or "stop"' }, { status: 400 });
     }
-    if (typeof deviceId !== 'string' || !deviceId.trim()) {
-      return NextResponse.json({ error: 'deviceId is required' }, { status: 400 });
+    if (typeof deviceId !== 'string' || !deviceId.trim() || !isPathSegment(deviceId.trim())) {
+      return NextResponse.json({ error: 'A valid deviceId is required' }, { status: 400 });
     }
+    const cleanDeviceId = deviceId.trim();
 
     const haClient = await HomeAssistantClient.fromConnection();
     if (!haClient) {
@@ -33,7 +48,7 @@ export async function POST(request: NextRequest) {
 
     for (const printer of printers) {
       if (printer.brand !== 'bambu_lab') continue;
-      const found = printer.ams_units.find((a) => a.device_id === deviceId.trim());
+      const found = printer.ams_units.find((a) => a.device_id === cleanDeviceId);
       if (found) {
         matchedPrinter = printer;
         matchedAms = found;
@@ -61,6 +76,9 @@ export async function POST(request: NextRequest) {
     }
 
     const printerState = (matchedPrinter.state || '').trim().toLowerCase();
+    if (OFFLINE_PRINTER_STATES.has(printerState)) {
+      return NextResponse.json({ error: 'Printer is offline or unavailable. Start drying when connected.' }, { status: 400 });
+    }
     if (BUSY_PRINTER_STATES.has(printerState)) {
       return NextResponse.json({ error: 'Printer is busy. Start drying when idle.' }, { status: 400 });
     }
@@ -90,10 +108,10 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ success: true, action: 'start', payload: validated.payload });
   } catch (error) {
     console.error('Error controlling AMS drying:', error);
-    const raw = error instanceof Error ? error.message : 'Failed to send drying command';
-    const msg = raw.includes('400') || raw.includes('500')
+    const raw = error instanceof Error ? error.message : '';
+    const msg = raw.includes('HA API error: 400') || raw.includes('HA API error: 500')
       ? 'Printer rejected the drying command. Check ha-bambulab version and LAN/Developer Mode.'
-      : raw;
+      : 'Failed to send drying command';
     return NextResponse.json({ error: msg }, { status: 500 });
   }
 }

@@ -62,6 +62,19 @@ export async function GET() {
       }
     }
 
+    // Prune stale hidden entries against the raw HA config entries BEFORE filtering
+    // non-printer Bambu entries, so a transiently misclassified or unloaded printer is never lost.
+    const rawEntryIds = new Set(allEntries.map(e => e.entry_id));
+    const hidden = await getHiddenPrinters();
+    const staleHidden = hidden.filter(h => !rawEntryIds.has(h.entryId));
+    const activeHidden = staleHidden.length > 0
+      ? hidden.filter(h => rawEntryIds.has(h.entryId))
+      : hidden;
+    if (staleHidden.length > 0) {
+      await saveHiddenPrinters(activeHidden);
+      console.log(`[Printers] Cleaned up ${staleHidden.length} stale hidden entry(ies)`);
+    }
+
     // Exclude non-printer bambu_lab config entries (standalone MakerWorld / Filament Inventory)
     if (allEntries.some(e => e.domain === 'bambu_lab')) {
       try {
@@ -74,19 +87,9 @@ export async function GET() {
     }
 
     // Filter out printers the user has hidden from SpoolmanSync
-    const hidden = await getHiddenPrinters();
-    const hiddenIds = new Set(hidden.map(h => h.entryId));
-    const currentEntryIds = new Set(allEntries.map(e => e.entry_id));
+    const hiddenIds = new Set(activeHidden.map(h => h.entryId));
     const visibleEntries = allEntries.filter(e => !hiddenIds.has(e.entry_id));
     const hiddenEntries = allEntries.filter(e => hiddenIds.has(e.entry_id));
-
-    // Clean up stale hidden entries for printers no longer in HA
-    const staleHidden = hidden.filter(h => !currentEntryIds.has(h.entryId));
-    if (staleHidden.length > 0) {
-      const cleaned = hidden.filter(h => currentEntryIds.has(h.entryId));
-      await saveHiddenPrinters(cleaned);
-      console.log(`[Printers] Cleaned up ${staleHidden.length} stale hidden entry(ies)`);
-    }
 
     console.log('[Printers] Found', allEntries.length, 'entries,', visibleEntries.length, 'visible,', hiddenEntries.length, 'hidden');
     return NextResponse.json({ entries: visibleEntries, hiddenEntries });

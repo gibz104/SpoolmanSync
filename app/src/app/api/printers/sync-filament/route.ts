@@ -5,6 +5,7 @@ import { SpoolmanClient } from '@/lib/api/spoolman';
 import { syncSpoolToBambuTray, type BambuProfileOverride } from '@/lib/bambu-writeback';
 import { syncSpoolToCrealitySlot } from '@/lib/creality-writeback';
 import { createActivityLog } from '@/lib/activity-log';
+import { isPositiveSafeInt, parseJsonObject } from '@/lib/url-safety';
 
 const VALID_PROFILE_ID = /^[A-Za-z0-9_-]{2,32}$/;
 
@@ -13,19 +14,48 @@ const VALID_PROFILE_ID = /^[A-Za-z0-9_-]{2,32}$/;
  * to a Bambu Lab tray (`bambu_lab.set_filament`) or Creality CFS slot
  * (`ha_creality_ws.set_cfs_material`).
  *
- * For Bambu Lab, accepts an optional `profileOverride` (from the Profile Picker)
- * and `saveProfile: true` to persist `bambu_profile_id` on the filament in Spoolman.
+ * For Bambu Lab, accepts an optional `profileOverride` (from the Profile Picker),
+ * `saveProfile: true` to persist `bambu_profile_id` on the filament in Spoolman,
+ * or `clearProfile: true` to clear any saved `bambu_profile_id` back to Auto.
  */
 export async function POST(request: NextRequest) {
   try {
-    const body = await request.json();
-    const { spoolId, trayId, profileOverride, saveProfile } = body;
+    const parsed = await parseJsonObject(request);
+    if (!parsed.ok) {
+      return NextResponse.json({ error: parsed.error }, { status: 400 });
+    }
+    const { spoolId, trayId, profileOverride, saveProfile, clearProfile } = parsed.data;
 
-    if (typeof spoolId !== 'number' || !Number.isFinite(spoolId)) {
-      return NextResponse.json({ error: 'spoolId must be a number' }, { status: 400 });
+    if (!isPositiveSafeInt(spoolId)) {
+      return NextResponse.json({ error: 'spoolId must be a positive integer' }, { status: 400 });
     }
     if (typeof trayId !== 'string' || !trayId.trim()) {
       return NextResponse.json({ error: 'trayId is required' }, { status: 400 });
+    }
+    const normalizedTrayId = trayId.trim();
+
+    let validatedOverride: BambuProfileOverride | undefined;
+    if (profileOverride !== undefined && profileOverride !== null) {
+      if (typeof profileOverride !== 'object' || Array.isArray(profileOverride)) {
+        return NextResponse.json({ error: 'profileOverride must be an object' }, { status: 400 });
+      }
+      const overrideObj = profileOverride as Record<string, unknown>;
+      const rawId = typeof overrideObj.id === 'string' ? overrideObj.id.trim() : '';
+      if (!VALID_PROFILE_ID.test(rawId)) {
+        return NextResponse.json({ error: 'Invalid Bambu profile ID' }, { status: 400 });
+      }
+      validatedOverride = {
+        id: rawId,
+        type: typeof overrideObj.type === 'string' ? overrideObj.type : undefined,
+        minTemp:
+          typeof overrideObj.minTemp === 'number' && Number.isFinite(overrideObj.minTemp)
+            ? overrideObj.minTemp
+            : undefined,
+        maxTemp:
+          typeof overrideObj.maxTemp === 'number' && Number.isFinite(overrideObj.maxTemp)
+            ? overrideObj.maxTemp
+            : undefined,
+      };
     }
 
     const [haClient, spoolmanConn] = await Promise.all([
@@ -47,42 +77,49 @@ export async function POST(request: NextRequest) {
 
     for (const printer of printers) {
       const trays = [...printer.ams_units.flatMap((a) => a.trays), ...printer.external_spools];
-      const tray = trays.find((t) => (t.unique_id || t.entity_id) === trayId || t.entity_id === trayId);
+      const tray = trays.find((t) => (t.unique_id || t.entity_id) === normalizedTrayId || t.entity_id === normalizedTrayId);
       if (!tray) continue;
 
       if (printer.brand === 'bambu_lab') {
-        let override: BambuProfileOverride | undefined;
-        if (profileOverride && typeof profileOverride === 'object' && typeof profileOverride.id === 'string') {
-          const id = profileOverride.id.trim();
-          if (VALID_PROFILE_ID.test(id)) {
-            override = {
-              id,
-              type: typeof profileOverride.type === 'string' ? profileOverride.type : undefined,
-              minTemp: typeof profileOverride.minTemp === 'number' ? profileOverride.minTemp : undefined,
-              maxTemp: typeof profileOverride.maxTemp === 'number' ? profileOverride.maxTemp : undefined,
-            };
-          }
-        }
+        const shouldClear = clearProfile === true;
+        const result = await syncSpoolToBambuTray(
+          haClient,
+          printer,
+          tray,
+          spool,
+          shouldClear ? undefined : validatedOverride,
+          shouldClear ? { ignoreSavedProfile: true } : undefined
+        );
 
         let profileSaved = false;
-        if (saveProfile === true && override?.id && spool.filament.id) {
-          try {
-            await spoolman.setFilamentBambuProfile(spool.filament.id, override.id);
-            profileSaved = true;
-          } catch (err) {
-            console.warn(`Could not save bambu_profile_id on filament #${spool.filament.id}:`, err);
-          }
-        }
-
-        const result = await syncSpoolToBambuTray(haClient, printer, tray, spool, override);
+        let profileCleared = false;
         if (result.ok) {
+          if (shouldClear && spool.filament.id) {
+            try {
+              await spoolman.setFilamentBambuProfile(spool.filament.id, '');
+              profileCleared = true;
+            } catch (err) {
+              console.warn(`Could not clear bambu_profile_id on filament #${spool.filament.id}:`, err);
+            }
+          } else if (saveProfile === true && validatedOverride?.id && spool.filament.id) {
+            try {
+              await spoolman.setFilamentBambuProfile(spool.filament.id, validatedOverride.id);
+              profileSaved = true;
+            } catch (err) {
+              console.warn(`Could not save bambu_profile_id on filament #${spool.filament.id}:`, err);
+            }
+          }
+
           await createActivityLog({
             type: 'bambu_writeback',
             message: `Synced spool #${spoolId} (${result.payload?.tray_type || spool.filament.material}) to ${printer.name} (${tray.entity_id})`,
-            details: { spoolId, trayId, payload: result.payload, profileSaved },
+            details: { spoolId, trayId: normalizedTrayId, payload: result.payload, profileSaved, profileCleared },
           });
         }
-        return NextResponse.json({ ...result, brand: 'bambu_lab', profileSaved }, { status: result.ok ? 200 : 400 });
+        return NextResponse.json(
+          { ...result, brand: 'bambu_lab', profileSaved, ...(profileCleared ? { profileCleared } : {}) },
+          { status: result.ok ? 200 : 400 }
+        );
       }
 
       if (printer.brand === 'creality') {
@@ -91,7 +128,7 @@ export async function POST(request: NextRequest) {
           await createActivityLog({
             type: 'creality_writeback',
             message: `Synced spool #${spoolId} (${spool.filament.material}) to ${printer.name} CFS box ${result.payload?.box_id} slot ${(result.payload?.slot_id ?? 0) + 1}`,
-            details: { spoolId, trayId, payload: result.payload },
+            details: { spoolId, trayId: normalizedTrayId, payload: result.payload },
           });
         }
         return NextResponse.json({ ...result, brand: 'creality' }, { status: result.ok ? 200 : 400 });

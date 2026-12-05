@@ -1,6 +1,18 @@
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, vi, afterEach } from 'vitest';
 
-vi.mock('@/lib/db', () => ({ default: {} }));
+const mockSettingsFindUnique = vi.fn();
+const mockSettingsUpsert = vi.fn();
+vi.mock('@/lib/db', () => ({
+  default: {
+    settings: {
+      findUnique: (...args: unknown[]) => mockSettingsFindUnique(...args),
+      upsert: (...args: unknown[]) => mockSettingsUpsert(...args),
+    },
+  },
+}));
+vi.mock('@/lib/usage/tracker', () => ({
+  refreshUsagePrinters: vi.fn(),
+}));
 
 const {
   HomeAssistantClient,
@@ -12,6 +24,7 @@ const {
 } = await import('./api/homeassistant');
 const { watchFor } = await import('./usage/printers');
 const { legacyTraySuffixes } = await import('./spool-location');
+const { GET: printerSetupGet } = await import('@/app/api/printers/setup/route');
 import type { HAPrinter } from './api/homeassistant';
 
 /**
@@ -412,5 +425,356 @@ describe('AMS 3P, zone sensors, drying capabilities, and non-printer entry filte
 
     const filtered = filterNonPrinterBambuEntries(entries, entities, devices);
     expect(filtered.map((e) => e.entry_id)).toEqual(['e_x1c', 'e_new', 'e_k2']);
+  });
+
+  it('handles null unique_id, case-insensitive helper models, broader printer entities, and never hides real printers missing print_status', () => {
+    const entries = [
+      { entry_id: 'e_no_status', domain: 'bambu_lab', title: 'P1S Workshop' },
+      { entry_id: 'e_stage_only', domain: 'bambu_lab', title: 'MakerWorld Named Printer' },
+      { entry_id: 'e_renamed_mw', domain: 'bambu_lab', title: 'My Cloud Account' },
+      { entry_id: 'e_mixed_devs', domain: 'bambu_lab', title: 'Mixed Entry' },
+      { entry_id: 'e_fi_case', domain: 'bambu_lab', title: 'Spools Helper' },
+    ];
+    const devices = [
+      { id: 'd_p1s', model: 'P1S', config_entry_id: 'e_no_status' },
+      { id: 'd_stage', model: 'X1C', config_entry_id: 'e_stage_only' },
+      { id: 'd_mw', model: 'MAKERWORLD', config_entry_id: 'e_renamed_mw' },
+      { id: 'd_mix_p', model: 'A1', config_entry_id: 'e_mixed_devs' },
+      { id: 'd_mix_mw', model: 'MakerWorld', config_entry_id: 'e_mixed_devs' },
+      { id: 'd_fi', model: 'FILAMENT INVENTORY', config_entry_id: 'e_fi_case' },
+    ];
+    const entities = [
+      // Real printer with missing print_status and null unique_id
+      { platform: 'bambu_lab', device_id: 'd_p1s', translation_key: null, unique_id: null },
+      // Printer with stage entity (no print_status) even though title starts with MakerWorld
+      { platform: 'bambu_lab', device_id: 'd_stage', translation_key: 'current_stage', unique_id: undefined },
+      // Helper device with null unique_id
+      { platform: 'bambu_lab', device_id: 'd_mw', translation_key: 'points', unique_id: null },
+      { platform: 'bambu_lab', device_id: 'd_fi', translation_key: 'spools', unique_id: null },
+    ];
+
+    const filtered = filterNonPrinterBambuEntries(entries, entities, devices);
+    expect(filtered.map((e) => e.entry_id)).toEqual(['e_no_status', 'e_stage_only', 'e_mixed_devs']);
+  });
+
+  it('prunes hidden_printers against raw HA config entries before filterNonPrinterBambuEntries', async () => {
+    vi.restoreAllMocks();
+    mockSettingsFindUnique.mockResolvedValue({
+      key: 'hidden_printers',
+      value: JSON.stringify([
+        { entryId: 'e_mw', title: 'MakerWorld' },
+        { entryId: 'e_deleted', title: 'Old Deleted Printer' },
+      ]),
+    });
+    mockSettingsUpsert.mockResolvedValue({});
+
+    const mockClient = {
+      getConfigEntries: vi.fn(async (domain: string) => {
+        if (domain === 'bambu_lab') {
+          return [
+            { entry_id: 'e_x1c', title: 'Bambu X1C' },
+            { entry_id: 'e_mw', title: 'MakerWorld' },
+          ];
+        }
+        return [];
+      }),
+      getEntityAndDeviceRegistry: vi.fn().mockResolvedValue({
+        devices: [
+          { id: 'd_x1c', model: 'X1C', config_entry_id: 'e_x1c' },
+          { id: 'd_mw', model: 'MakerWorld', config_entry_id: 'e_mw' },
+        ],
+        entities: [
+          { platform: 'bambu_lab', device_id: 'd_x1c', translation_key: 'print_status', unique_id: 'x1c_print_status' },
+        ],
+      }),
+    };
+    vi.spyOn(HomeAssistantClient, 'fromConnection').mockResolvedValue(mockClient as unknown as InstanceType<typeof HomeAssistantClient>);
+
+    const res = await printerSetupGet();
+    expect(res.status).toBe(200);
+    // Only e_deleted (missing from raw HA entries) should be pruned; e_mw still exists in HA so it stays saved
+    expect(mockSettingsUpsert).toHaveBeenCalledTimes(1);
+    const saved = JSON.parse(mockSettingsUpsert.mock.calls[0][0].update.value);
+    expect(saved).toEqual([{ entryId: 'e_mw', title: 'MakerWorld' }]);
+  });
+
+  it('excludes drying_temperature from cabinet temperature, converts drying time units, and falls back to zone sensors when cabinet is unavailable', async () => {
+    const registry = amsRegistry({
+      ams: { model: 'AMS 2 Pro', name: `X1C_${SERIAL}_AMS_1`, trays: [{ n: 1, mode: 'placeholder' }] },
+    });
+    registry.entities.push(
+      {
+        entity_id: 'sensor.x1c_ams_1_drying_temperature',
+        unique_id: `X1C_${SERIAL}_AMS_${AMS_SERIAL}_drying_temperature`,
+        device_id: 'devAMS',
+        platform: 'bambu_lab',
+        translation_key: 'drying_temperature',
+        translation_placeholders: null,
+        disabled_by: null,
+      },
+      {
+        entity_id: 'sensor.x1c_ams_1_temp',
+        unique_id: `X1C_${SERIAL}_AMS_${AMS_SERIAL}_ams_temp`,
+        device_id: 'devAMS',
+        platform: 'bambu_lab',
+        translation_key: 'ams_temp',
+        translation_placeholders: null,
+        disabled_by: null,
+      },
+      {
+        entity_id: 'sensor.x1c_ams_1_remaining_drying_time',
+        unique_id: `X1C_${SERIAL}_AMS_${AMS_SERIAL}_remaining_drying_time`,
+        device_id: 'devAMS',
+        platform: 'bambu_lab',
+        translation_key: 'remaining_drying_time',
+        translation_placeholders: null,
+        disabled_by: null,
+      },
+    );
+
+    const client = new HomeAssistantClient('http://ha.test', 'token');
+    const stub = client as unknown as {
+      getEntityAndDeviceRegistry: () => Promise<unknown>;
+      getStates: () => Promise<unknown>;
+    };
+    stub.getEntityAndDeviceRegistry = async () => registry;
+    stub.getStates = async () => [
+      ...registry.entities.map(e => ({ entity_id: e.entity_id, state: 'idle', attributes: {} })),
+      { entity_id: 'sensor.x1c_ams_1_drying_temperature', state: '65', attributes: { device_class: 'temperature', unit_of_measurement: '°C' } },
+      { entity_id: 'sensor.x1c_ams_1_temp', state: '28.5', attributes: { device_class: 'temperature', unit_of_measurement: '°C' } },
+      { entity_id: 'sensor.x1c_ams_1_remaining_drying_time', state: '2.5', attributes: { unit_of_measurement: 'h' } },
+    ];
+
+    const [printer] = await client.discoverPrinters();
+    const ams = printer.ams_units[0];
+    expect(ams.environment?.temperature).toBe(28.5);
+    expect(ams.environment?.temperature_entity_id).toBe('sensor.x1c_ams_1_temp');
+    expect(ams.environment?.drying_active).toBe(true);
+    expect(ams.environment?.drying_remaining_minutes).toBe(150);
+
+    // If ONLY drying_temperature exists (no ams_temp), cabinet temperature must NOT pick drying_temperature
+    const onlyDryingTempReg = amsRegistry({
+      ams: { model: 'AMS 2 Pro', name: `X1C_${SERIAL}_AMS_1`, trays: [{ n: 1, mode: 'placeholder' }] },
+    });
+    onlyDryingTempReg.entities.push({
+      entity_id: 'sensor.x1c_ams_1_drying_temperature',
+      unique_id: `X1C_${SERIAL}_AMS_${AMS_SERIAL}_drying_temperature`,
+      device_id: 'devAMS',
+      platform: 'bambu_lab',
+      translation_key: 'drying_temperature',
+      translation_placeholders: null,
+      disabled_by: null,
+    });
+    stub.getEntityAndDeviceRegistry = async () => onlyDryingTempReg;
+    stub.getStates = async () => [
+      ...onlyDryingTempReg.entities.map(e => ({ entity_id: e.entity_id, state: 'idle', attributes: {} })),
+      { entity_id: 'sensor.x1c_ams_1_drying_temperature', state: '65', attributes: { device_class: 'temperature', unit_of_measurement: '°C' } },
+    ];
+    const [pNoCabinet] = await client.discoverPrinters();
+    expect(pNoCabinet.ams_units[0].environment?.temperature).toBeUndefined();
+
+    // Unavailable cabinet sensors fall back to zone_* entities (including unique_id suffix fallback when translation_key is null)
+    // and multiple zone drying timers take the max active reading with unit conversion
+    const zoneFallbackReg = amsRegistry({
+      ams: { model: AMS_3H_NAME, name: `H3C_${SERIAL}_AMS_3H`, trays: [{ n: 1, mode: 'placeholder' }] },
+    });
+    zoneFallbackReg.entities.push(
+      {
+        entity_id: 'sensor.h3c_ams_humidity',
+        unique_id: `H3C_${SERIAL}_AMS_${AMS_SERIAL}_humidity`,
+        device_id: 'devAMS',
+        platform: 'bambu_lab',
+        translation_key: 'humidity',
+        translation_placeholders: null,
+        disabled_by: null,
+      },
+      {
+        entity_id: 'sensor.h3c_ams_temp',
+        unique_id: `H3C_${SERIAL}_AMS_${AMS_SERIAL}_ams_temp`,
+        device_id: 'devAMS',
+        platform: 'bambu_lab',
+        translation_key: 'ams_temp',
+        translation_placeholders: null,
+        disabled_by: null,
+      },
+      {
+        entity_id: 'sensor.h3c_ams_zone_1_humidity',
+        unique_id: `H3C_${SERIAL}_AMS_${AMS_SERIAL}_zone_1_humidity_raw`,
+        device_id: 'devAMS',
+        platform: 'bambu_lab',
+        translation_key: null,
+        translation_placeholders: null,
+        disabled_by: null,
+      },
+      {
+        entity_id: 'sensor.h3c_ams_zone_1_temp',
+        unique_id: `H3C_${SERIAL}_AMS_${AMS_SERIAL}_zone_1_temp`,
+        device_id: 'devAMS',
+        platform: 'bambu_lab',
+        translation_key: null,
+        translation_placeholders: null,
+        disabled_by: null,
+      },
+      {
+        entity_id: 'sensor.h3c_ams_zone_1_dry_time',
+        unique_id: `H3C_${SERIAL}_AMS_${AMS_SERIAL}_zone_1_dry_time`,
+        device_id: 'devAMS',
+        platform: 'bambu_lab',
+        translation_key: 'zone_dry_time',
+        translation_placeholders: null,
+        disabled_by: null,
+      },
+      {
+        entity_id: 'sensor.h3c_ams_zone_2_remaining_drying_time',
+        unique_id: `H3C_${SERIAL}_AMS_${AMS_SERIAL}_zone_2_remaining_drying_time`,
+        device_id: 'devAMS',
+        platform: 'bambu_lab',
+        translation_key: 'zone_remaining_drying_time',
+        translation_placeholders: null,
+        disabled_by: null,
+      },
+    );
+    stub.getEntityAndDeviceRegistry = async () => zoneFallbackReg;
+    stub.getStates = async () => [
+      ...zoneFallbackReg.entities.map(e => ({ entity_id: e.entity_id, state: 'idle', attributes: {} })),
+      { entity_id: 'sensor.h3c_ams_humidity', state: 'unavailable', attributes: { device_class: 'humidity' } },
+      { entity_id: 'sensor.h3c_ams_temp', state: 'unknown', attributes: { device_class: 'temperature' } },
+      { entity_id: 'sensor.h3c_ams_zone_1_humidity', state: '44', attributes: { device_class: 'humidity' } },
+      { entity_id: 'sensor.h3c_ams_zone_1_temp', state: '31.2', attributes: { device_class: 'temperature', unit_of_measurement: '°C' } },
+      { entity_id: 'sensor.h3c_ams_zone_1_dry_time', state: '120', attributes: { unit_of_measurement: 's' } },
+      { entity_id: 'sensor.h3c_ams_zone_2_remaining_drying_time', state: '3', attributes: { unit_of_measurement: 'hours' } },
+    ];
+    const [pZone] = await client.discoverPrinters();
+    expect(pZone.ams_units[0].environment?.humidity_percent).toBe(44);
+    expect(pZone.ams_units[0].environment?.temperature).toBe(31.2);
+    expect(pZone.ams_units[0].environment?.drying_active).toBe(true);
+    expect(pZone.ams_units[0].environment?.drying_remaining_minutes).toBe(180);
+    expect(pZone.ams_units[0].environment?.drying_entity_id).toBe('sensor.h3c_ams_zone_2_remaining_drying_time');
+  });
+
+  it('never marks AMS 3P, classic AMS, or AMS Lite as can_dry even with drying entities, and detects AMS HT by bus number', async () => {
+    const withStrayDryer = (model: string | null, name: string) => {
+      const reg = amsRegistry({ ams: { model, name, trays: [{ n: 1, mode: 'placeholder' }] } });
+      reg.entities.push({
+        entity_id: 'sensor.stray_dry_time',
+        unique_id: `X1C_${SERIAL}_AMS_1_remaining_drying_time`,
+        device_id: 'devAMS',
+        platform: 'bambu_lab',
+        translation_key: 'remaining_drying_time',
+        translation_placeholders: null,
+        disabled_by: null,
+      });
+      return reg;
+    };
+
+    expect((await discover(withStrayDryer('AMS', `X1C_${SERIAL}_AMS_1`)))[0].ams_units[0].can_dry).toBeUndefined();
+    expect((await discover(withStrayDryer('AMS Lite', `A1_${SERIAL}_AMS_1`)))[0].ams_units[0].can_dry).toBeUndefined();
+    expect((await discover(withStrayDryer(AMS_3P_NAME, `P3C_${SERIAL}_AMS_3P`)))[0].ams_units[0].can_dry).toBeUndefined();
+
+    // AMS HT with null model is still detected via amsNumber >= 128 with 85C max
+    const htNoModel = await discover(amsRegistry({
+      ams: { model: null, name: `X1C_${SERIAL}_AMS_128`, trays: [{ n: 1, mode: 'placeholder' }] },
+    }));
+    expect(htNoModel[0].ams_units[0].can_dry).toBe(true);
+    expect(htNoModel[0].ams_units[0].max_drying_temp).toBe(85);
+  });
+});
+
+describe('HomeAssistantClient HTTP timeouts and Creality _2 deduplication', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it('applies default 15s timeout in fetch() and 10s timeout in callServiceWithResponse()', async () => {
+    const timeoutSpy = vi.spyOn(AbortSignal, 'timeout');
+    const fetchMock = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({}),
+      text: async () => '{}',
+    }) as unknown as Response);
+    vi.stubGlobal('fetch', fetchMock);
+
+    const client = new HomeAssistantClient('http://ha.test:8123', 'token');
+    await client.getStates();
+    expect(timeoutSpy).toHaveBeenCalledWith(15_000);
+    expect((fetchMock.mock.calls[0] as unknown as [string, RequestInit])[1]?.signal).toBeInstanceOf(AbortSignal);
+
+    timeoutSpy.mockClear();
+    await client.callServiceWithResponse('bambu_lab', 'get_filament_data', { device_id: 'dev1' });
+    expect(timeoutSpy).toHaveBeenCalledWith(10_000);
+    expect(timeoutSpy).not.toHaveBeenCalledWith(15_000);
+  });
+
+  it('deduplicates Creality CFS slots and sensors so active _2 entities beat stale unavailable ones', async () => {
+    const entities = [
+      'sensor.k2_print_status',
+      'sensor.k2_print_status_2',
+      'sensor.k2_cfs_box_1_slot_1_filament',
+      'sensor.k2_cfs_box_1_slot_1_filament_2',
+      'sensor.k2_cfs_box_1_humidity',
+      'sensor.k2_cfs_box_1_humidity_2',
+      'sensor.k2_cfs_box_1_temp',
+      'sensor.k2_cfs_box_1_temp_2',
+      'sensor.k2_cfs_external_filament',
+      'sensor.k2_cfs_external_filament_2',
+      'sensor.k2_used_material_length',
+      'sensor.k2_used_material_length_2',
+      'sensor.k2_print_progress',
+      'sensor.k2_print_progress_2',
+    ].map((entity_id) => ({
+      entity_id,
+      platform: 'ha_creality_ws',
+      device_id: 'dev_k2',
+      translation_key: null,
+      translation_placeholders: null,
+      disabled_by: null,
+      unique_id: `uid_${entity_id}`,
+    }));
+
+    const devices = [
+      { id: 'dev_k2', identifiers: [], via_device_id: null, manufacturer: 'Creality', model: 'K2 Plus', name: 'K2 Plus', name_by_user: null },
+    ];
+
+    const states = [
+      { entity_id: 'sensor.k2_print_status', state: 'unavailable', attributes: {} },
+      { entity_id: 'sensor.k2_print_status_2', state: 'idle', attributes: {} },
+      { entity_id: 'sensor.k2_cfs_box_1_slot_1_filament', state: 'unavailable', attributes: {} },
+      { entity_id: 'sensor.k2_cfs_box_1_slot_1_filament_2', state: 'PLA', attributes: { name: 'Hyper PLA', type: 'PLA', color_hex: '#0ff0000', box_id: 1, slot_id: 0 } },
+      { entity_id: 'sensor.k2_cfs_box_1_humidity', state: 'unavailable', attributes: {} },
+      { entity_id: 'sensor.k2_cfs_box_1_humidity_2', state: '24', attributes: {} },
+      { entity_id: 'sensor.k2_cfs_box_1_temp', state: 'unavailable', attributes: {} },
+      { entity_id: 'sensor.k2_cfs_box_1_temp_2', state: '27.5', attributes: { unit_of_measurement: '°C' } },
+      { entity_id: 'sensor.k2_cfs_external_filament', state: 'unavailable', attributes: {} },
+      { entity_id: 'sensor.k2_cfs_external_filament_2', state: 'PETG', attributes: { name: 'Ext PETG', type: 'PETG' } },
+      { entity_id: 'sensor.k2_used_material_length', state: 'unavailable', attributes: {} },
+      { entity_id: 'sensor.k2_used_material_length_2', state: '12.5', attributes: {} },
+      { entity_id: 'sensor.k2_print_progress', state: 'unavailable', attributes: {} },
+      { entity_id: 'sensor.k2_print_progress_2', state: '42', attributes: {} },
+    ];
+
+    const client = new HomeAssistantClient('http://ha.test', 'token');
+    Object.assign(client, {
+      getEntityAndDeviceRegistry: async () => ({ entities, devices }),
+      getStates: async () => states,
+    });
+
+    const printers = await client.discoverPrinters();
+    expect(printers).toHaveLength(1);
+    const k2 = printers[0];
+    expect(k2.entity_id).toBe('sensor.k2_print_status_2');
+    expect(k2.state).toBe('idle');
+    expect(k2.ams_units).toHaveLength(1);
+    expect(k2.ams_units[0].trays).toHaveLength(1);
+    expect(k2.ams_units[0].trays[0].entity_id).toBe('sensor.k2_cfs_box_1_slot_1_filament_2');
+    expect(k2.ams_units[0].environment?.humidity_percent).toBe(24);
+    expect(k2.ams_units[0].environment?.humidity_entity_id).toBe('sensor.k2_cfs_box_1_humidity_2');
+    expect(k2.ams_units[0].environment?.temperature).toBe(27.5);
+    expect(k2.ams_units[0].environment?.temperature_entity_id).toBe('sensor.k2_cfs_box_1_temp_2');
+    expect(k2.external_spools).toHaveLength(1);
+    expect(k2.external_spools[0].entity_id).toBe('sensor.k2_cfs_external_filament_2');
+    expect(k2.used_material_entity).toBe('sensor.k2_used_material_length_2');
+    expect(k2.print_progress_entity).toBe('sensor.k2_print_progress_2');
   });
 });

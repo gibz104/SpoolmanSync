@@ -3,6 +3,7 @@ import prisma from '@/lib/db';
 import { HomeAssistantClient } from '@/lib/api/homeassistant';
 import { SpoolmanClient } from '@/lib/api/spoolman';
 import { FALLBACK_BAMBU_PROFILES, parseBambuFilamentData } from '@/lib/bambu-profiles';
+import { isPathSegment, isPositiveSafeInt, parseJsonObject } from '@/lib/url-safety';
 
 const VALID_PROFILE_ID = /^[A-Za-z0-9_-]{2,32}$/;
 
@@ -14,7 +15,11 @@ const VALID_PROFILE_ID = /^[A-Za-z0-9_-]{2,32}$/;
  */
 export async function GET(request: NextRequest) {
   try {
-    const deviceId = request.nextUrl.searchParams.get('deviceId')?.trim() || '';
+    const rawDeviceId = request.nextUrl.searchParams.get('deviceId');
+    const deviceId = rawDeviceId?.trim() || '';
+    if (deviceId && !isPathSegment(deviceId)) {
+      return NextResponse.json({ error: 'Invalid deviceId' }, { status: 400 });
+    }
     const haClient = await HomeAssistantClient.fromConnection();
     if (!haClient) {
       return NextResponse.json({ profiles: FALLBACK_BAMBU_PROFILES, source: 'fallback' });
@@ -57,10 +62,13 @@ export async function GET(request: NextRequest) {
  */
 export async function POST(request: NextRequest) {
   try {
-    const body = await request.json();
-    const { filamentId, profileId } = body;
+    const parsed = await parseJsonObject(request);
+    if (!parsed.ok) {
+      return NextResponse.json({ error: parsed.error }, { status: 400 });
+    }
+    const { filamentId, profileId } = parsed.data;
 
-    if (typeof filamentId !== 'number' || !Number.isInteger(filamentId) || filamentId <= 0) {
+    if (!isPositiveSafeInt(filamentId)) {
       return NextResponse.json({ error: 'filamentId must be a positive integer' }, { status: 400 });
     }
     if (typeof profileId !== 'string') {

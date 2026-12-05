@@ -68,7 +68,17 @@ const GENERIC_PRESETS: Record<string, GenericPreset> = {
   'PPS-CF': { tray_info_idx: 'GFT98', tray_type: 'PPS-CF', minTemp: 280, maxTemp: 300 },
 };
 
-const BUSY_PRINTER_STATES = new Set(['running', 'printing', 'prepare', 'preparing', 'pause', 'paused']);
+const BUSY_PRINTER_STATES = new Set([
+  'running',
+  'printing',
+  'prepare',
+  'preparing',
+  'pause',
+  'paused',
+  'slicing',
+  'init',
+]);
+const OFFLINE_PRINTER_STATES = new Set(['unavailable', 'unknown', 'offline']);
 const VALID_PROFILE_ID = /^[A-Za-z0-9_-]{2,32}$/;
 const BAMBU_MIN_NOZZLE_TEMP = 160;
 const BAMBU_MAX_NOZZLE_TEMP = 300;
@@ -80,8 +90,26 @@ export interface BambuProfileOverride {
   maxTemp?: number;
 }
 
+export interface BambuWritebackOptions {
+  ignoreSavedProfile?: boolean;
+}
+
 function clampBambuTemp(temp: number): number {
   return Math.min(BAMBU_MAX_NOZZLE_TEMP, Math.max(BAMBU_MIN_NOZZLE_TEMP, Math.round(temp)));
+}
+
+function lookupGenericPreset(material: string | null | undefined): GenericPreset | undefined {
+  const token = baseMaterialToken(material);
+  if (!token) return undefined;
+  if (GENERIC_PRESETS[token]) return GENERIC_PRESETS[token];
+  if (/^PA\d*(?:HT)?-(?:CF|GF)$/.test(token)) return GENERIC_PRESETS['PA-CF'];
+  if (/^PA\d+$/.test(token)) return GENERIC_PRESETS.PA;
+  if (/^TPU\d+[A-Z]?$/.test(token)) return GENERIC_PRESETS.TPU;
+  if (token.includes('-')) {
+    const prefix = token.split('-')[0];
+    if (GENERIC_PRESETS[prefix]) return GENERIC_PRESETS[prefix];
+  }
+  return undefined;
 }
 
 /** Whether a tray is structurally eligible for Bambu filament write-back (UI button visibility). */
@@ -107,6 +135,9 @@ export function writebackSkipReason(
     return 'Bambu RFID spools are managed by the printer';
   }
   const state = (printer.state || '').trim().toLowerCase();
+  if (OFFLINE_PRINTER_STATES.has(state)) {
+    return 'Printer is offline or unavailable. Try again when connected.';
+  }
   if (BUSY_PRINTER_STATES.has(state)) {
     return 'Printer is busy. Try again when idle.';
   }
@@ -131,10 +162,11 @@ export function resolveBambuTrayColor(spool: Spool): string {
 export function buildBambuFilamentPayload(
   entityId: string,
   spool: Spool,
-  profileOverride?: BambuProfileOverride
+  profileOverride?: BambuProfileOverride,
+  options?: BambuWritebackOptions
 ): BambuFilamentPayload {
   const materialToken = baseMaterialToken(spool.filament.material);
-  const preset = GENERIC_PRESETS[materialToken] ?? {
+  const spoolPreset = lookupGenericPreset(spool.filament.material) ?? {
     tray_info_idx: 'GFL99',
     tray_type: materialToken || 'PLA',
     minTemp: 190,
@@ -142,38 +174,61 @@ export function buildBambuFilamentPayload(
   };
 
   // Explicit profile selection (from Profile Picker) takes priority over Spoolman's saved
-  // `bambu_profile_id` extra field, which in turn overrides the generic material preset.
+  // `bambu_profile_id` extra field (unless ignored/cleared), which overrides the generic preset.
   const explicitId = profileOverride?.id?.trim() ?? '';
-  const customProfile = parseExtraValue(spool.filament.extra?.['bambu_profile_id']).trim();
+  const customProfile = options?.ignoreSavedProfile
+    ? ''
+    : parseExtraValue(spool.filament.extra?.['bambu_profile_id']).trim();
   const trayInfoIdx = VALID_PROFILE_ID.test(explicitId)
     ? explicitId
     : VALID_PROFILE_ID.test(customProfile)
       ? customProfile
-      : preset.tray_info_idx;
+      : spoolPreset.tray_info_idx;
 
-  const trayType = (profileOverride?.type?.trim() || preset.tray_type).slice(0, 32);
+  const overrideType = profileOverride?.type?.trim() || '';
+  const overridePreset = overrideType ? lookupGenericPreset(overrideType) : undefined;
+  const trayType = (overrideType || spoolPreset.tray_type).slice(0, 32);
 
-  // Use profile temp range when explicitly supplied, else Spoolman's configured extruder temp,
-  // else generic preset bounds. Always clamp strictly to ha-bambulab's 160-300C schema.
-  let nozzleTempMin = clampBambuTemp(preset.minTemp);
-  let nozzleTempMax = clampBambuTemp(preset.maxTemp);
+  // When a profile override provides a material type without temps, derive default temps
+  // from that profile's material preset rather than the spool's original material.
+  const tempPreset = overridePreset ?? spoolPreset;
+  let rawMin = tempPreset.minTemp;
+  let rawMax = tempPreset.maxTemp;
 
-  if (
-    typeof profileOverride?.minTemp === 'number' && Number.isFinite(profileOverride.minTemp)
-    && typeof profileOverride?.maxTemp === 'number' && Number.isFinite(profileOverride.maxTemp)
-  ) {
-    nozzleTempMin = clampBambuTemp(profileOverride.minTemp);
-    nozzleTempMax = clampBambuTemp(profileOverride.maxTemp);
+  const hasOverrideMin = typeof profileOverride?.minTemp === 'number' && Number.isFinite(profileOverride.minTemp);
+  const hasOverrideMax = typeof profileOverride?.maxTemp === 'number' && Number.isFinite(profileOverride.maxTemp);
+
+  if (hasOverrideMin && hasOverrideMax) {
+    rawMin = profileOverride!.minTemp!;
+    rawMax = profileOverride!.maxTemp!;
+  } else if (hasOverrideMin) {
+    rawMin = profileOverride!.minTemp!;
+    rawMax = Math.max(rawMin, tempPreset.maxTemp);
+  } else if (hasOverrideMax) {
+    rawMax = profileOverride!.maxTemp!;
+    rawMin = Math.min(tempPreset.minTemp, rawMax);
   } else {
+    const switchedMaterial = Boolean(overridePreset && overridePreset.tray_type !== spoolPreset.tray_type);
     const configuredTemp = spool.filament.settings_extruder_temp;
-    if (typeof configuredTemp === 'number' && Number.isFinite(configuredTemp) && configuredTemp >= 150 && configuredTemp <= 350) {
-      nozzleTempMin = clampBambuTemp(configuredTemp - 15);
-      nozzleTempMax = clampBambuTemp(configuredTemp + 15);
+    if (
+      !switchedMaterial &&
+      typeof configuredTemp === 'number' &&
+      Number.isFinite(configuredTemp) &&
+      configuredTemp >= 150 &&
+      configuredTemp <= 350
+    ) {
+      rawMin = configuredTemp - 15;
+      rawMax = configuredTemp + 15;
     }
   }
-  if (nozzleTempMin > nozzleTempMax) {
-    nozzleTempMin = nozzleTempMax;
+
+  // Swap inverted bounds before clamping to ha-bambulab's 160-300C schema.
+  if (rawMin > rawMax) {
+    [rawMin, rawMax] = [rawMax, rawMin];
   }
+
+  const nozzleTempMin = clampBambuTemp(rawMin);
+  const nozzleTempMax = clampBambuTemp(rawMax);
 
   return {
     entity_id: entityId,
@@ -195,14 +250,15 @@ export async function syncSpoolToBambuTray(
   printer: Pick<HAPrinter, 'brand' | 'state' | 'is_virtual'>,
   tray: Pick<HATray, 'entity_id' | 'tray_uuid'>,
   spool: Spool,
-  profileOverride?: BambuProfileOverride
+  profileOverride?: BambuProfileOverride,
+  options?: BambuWritebackOptions
 ): Promise<WritebackResult> {
   const skippedReason = writebackSkipReason(printer, tray);
   if (skippedReason) {
     return { attempted: false, ok: false, skippedReason };
   }
 
-  const payload = buildBambuFilamentPayload(tray.entity_id, spool, profileOverride);
+  const payload = buildBambuFilamentPayload(tray.entity_id, spool, profileOverride, options);
   try {
     await haClient.callService('bambu_lab', 'set_filament', payload as unknown as Record<string, unknown>);
     return { attempted: true, ok: true, payload };

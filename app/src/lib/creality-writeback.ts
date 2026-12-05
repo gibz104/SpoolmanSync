@@ -20,7 +20,7 @@ export interface CrealityMaterialPayload {
   box_id: number;
   slot_id: number;
   type: string;
-  name?: string;
+  name: string;
   vendor?: string;
   color?: string;
   min_temp?: number;
@@ -44,6 +44,17 @@ const BUSY_CREALITY_STATES = new Set([
   'prepare',
   'calibrating',
   'heating',
+  'processing',
+  'self_testing',
+  'self-testing',
+  'homing',
+  'leveling',
+]);
+
+const OFFLINE_CREALITY_STATES = new Set([
+  'unavailable',
+  'unknown',
+  'offline',
 ]);
 
 const DEFAULT_TEMP_BY_MATERIAL: Record<string, { min: number; max: number }> = {
@@ -70,6 +81,20 @@ const DEFAULT_TEMP_BY_MATERIAL: Record<string, { min: number; max: number }> = {
   'PET-CF': { min: 260, max: 300 },
   'PPS-CF': { min: 280, max: 320 },
 };
+
+function lookupCrealityDefaultTemps(material: string | null | undefined): { min: number; max: number } | undefined {
+  const token = baseMaterialToken(material);
+  if (!token) return undefined;
+  if (DEFAULT_TEMP_BY_MATERIAL[token]) return DEFAULT_TEMP_BY_MATERIAL[token];
+  if (/^PA\d*(?:HT)?-(?:CF|GF)$/.test(token)) return DEFAULT_TEMP_BY_MATERIAL['PA-CF'];
+  if (/^PA\d+$/.test(token)) return DEFAULT_TEMP_BY_MATERIAL.PA;
+  if (/^TPU\d+[A-Z]?$/.test(token)) return DEFAULT_TEMP_BY_MATERIAL.TPU;
+  if (token.includes('-')) {
+    const prefix = token.split('-')[0];
+    if (DEFAULT_TEMP_BY_MATERIAL[prefix]) return DEFAULT_TEMP_BY_MATERIAL[prefix];
+  }
+  return undefined;
+}
 
 /** Whether a Creality tray has the required HA device, box_id, and slot_id for write-back. */
 export function isCrealityTrayWritebackEligible(
@@ -107,6 +132,9 @@ export function crealityWritebackSkipReason(
     return 'This slot does not support CFS material write-back';
   }
   const state = (printer.state || '').trim().toLowerCase();
+  if (OFFLINE_CREALITY_STATES.has(state)) {
+    return 'Printer is offline or unavailable. Try again when connected.';
+  }
   if (BUSY_CREALITY_STATES.has(state)) {
     return 'Printer is busy. Try again when idle.';
   }
@@ -134,9 +162,9 @@ export function buildCrealityMaterialPayload(
   spool: Spool
 ): CrealityMaterialPayload {
   const materialRaw = (spool.filament.material || '').trim();
-  const materialToken = baseMaterialToken(materialRaw);
   const type = materialRaw || 'PLA';
-  const name = (spool.filament.name || '').trim();
+  const rawName = (spool.filament.name || '').trim();
+  const name = (!rawName || rawName.toLowerCase() === 'empty') ? type : rawName;
   const vendor = (spool.filament.vendor?.name || '').trim();
   const color = resolveCrealityColor(spool);
 
@@ -148,7 +176,7 @@ export function buildCrealityMaterialPayload(
     minTemp = Math.min(300, Math.max(150, Math.round(configured - 15)));
     maxTemp = Math.min(350, Math.max(minTemp, Math.round(configured + 15)));
   } else {
-    const preset = DEFAULT_TEMP_BY_MATERIAL[materialToken];
+    const preset = lookupCrealityDefaultTemps(materialRaw);
     if (preset) {
       minTemp = preset.min;
       maxTemp = preset.max;
@@ -160,7 +188,7 @@ export function buildCrealityMaterialPayload(
     box_id: boxId,
     slot_id: slotId,
     type,
-    ...(name ? { name } : {}),
+    name,
     ...(vendor ? { vendor } : {}),
     ...(color ? { color } : {}),
     ...(minTemp !== undefined ? { min_temp: minTemp } : {}),

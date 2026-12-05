@@ -47,12 +47,22 @@ describe('isCrealityTrayWritebackEligible & crealityWritebackSkipReason', () => 
     expect(isCrealityTrayWritebackEligible({ brand: 'creality', device_id: 'd1' }, { creality_box_id: 1, creality_slot_id: 4 })).toBe(false);
   });
 
-  it('skips write-back while printer is busy', () => {
+  it.each([
+    'printing',
+    'processing',
+    'self_testing',
+    'self-testing',
+    'homing',
+    'leveling',
+    'unavailable',
+    'unknown',
+    'offline',
+  ])('skips write-back while printer state is %s', (state) => {
     const reason = crealityWritebackSkipReason(
-      { brand: 'creality', state: 'printing', device_id: 'dev_k2' },
+      { brand: 'creality', state, device_id: 'dev_k2' },
       { creality_box_id: 1, creality_slot_id: 0 }
     );
-    expect(reason).toMatch(/busy|idle/i);
+    expect(reason).toBeTruthy();
   });
 });
 
@@ -71,6 +81,36 @@ describe('buildCrealityMaterialPayload & resolveCrealityColor', () => {
       max_temp: 230,
     });
     expect('rfid' in payload).toBe(false);
+  });
+
+  it('always sends a non-empty name falling back to type when filament name is empty or "Empty"', () => {
+    const blankName = buildCrealityMaterialPayload('dev_k2', 1, 0, makeSpool({ name: '   ', material: 'PETG' }));
+    expect(blankName.name).toBe('PETG');
+
+    const emptyName = buildCrealityMaterialPayload('dev_k2', 1, 0, makeSpool({ name: 'Empty', material: 'ABS' }));
+    expect(emptyName.name).toBe('ABS');
+
+    const lowerEmptyName = buildCrealityMaterialPayload('dev_k2', 1, 0, makeSpool({ name: 'empty', material: 'TPU' }));
+    expect(lowerEmptyName.name).toBe('TPU');
+  });
+
+  it('resolves hyphenated material prefix fallbacks for default nozzle temps', () => {
+    expect(buildCrealityMaterialPayload('dev_k2', 1, 0, makeSpool({ material: 'ABS-Plus' }))).toMatchObject({
+      min_temp: 240,
+      max_temp: 280,
+    });
+    expect(buildCrealityMaterialPayload('dev_k2', 1, 0, makeSpool({ material: 'PETG-Pro' }))).toMatchObject({
+      min_temp: 220,
+      max_temp: 260,
+    });
+    expect(buildCrealityMaterialPayload('dev_k2', 1, 0, makeSpool({ material: 'PA12-CF' }))).toMatchObject({
+      min_temp: 260,
+      max_temp: 300,
+    });
+    expect(buildCrealityMaterialPayload('dev_k2', 1, 0, makeSpool({ material: 'TPU-95A' }))).toMatchObject({
+      min_temp: 200,
+      max_temp: 240,
+    });
   });
 
   it('omits color for multi-color or missing color filaments instead of sending invalid hex', () => {

@@ -680,6 +680,7 @@ export class HomeAssistantClient {
     const response = await fetch(`${this.baseUrl}/api${endpoint}`, {
       ...options,
       headers,
+      signal: options.signal ?? AbortSignal.timeout(15_000),
     });
 
     if (!response.ok) {
@@ -914,37 +915,63 @@ export class HomeAssistantClient {
             childEntities.filter(e => getEffectiveTranslationKey(e) === 'humidity_index'),
             stateMap
           );
-          const humidityPctEntity = pickBestEntity(
-            childEntities.filter(e => {
-              const key = getEffectiveTranslationKey(e);
-              if (key === 'humidity') return true;
-              if (key === 'zone_humidity') return false;
-              const st = stateMap.get(e.entity_id);
-              return st?.attributes.device_class === 'humidity' && key !== 'humidity_index';
-            }),
-            stateMap
-          );
-          const tempEntity = pickBestEntity(
-            childEntities.filter(e => {
-              const key = getEffectiveTranslationKey(e);
-              if (key === 'ams_temp' || key === 'temperature') return true;
-              if (key === 'zone_temperature') return false;
-              const st = stateMap.get(e.entity_id);
-              return st?.attributes.device_class === 'temperature';
-            }),
-            stateMap
-          );
           // Rack AMS units (AMS 3H / AMS 3P) report per-zone humidity and temperature
           // rather than a single cabinet reading. Pick the highest (worst-case) reading.
           const zoneHumidityEntities = childEntities.filter(e => getEffectiveTranslationKey(e) === 'zone_humidity');
           const zoneTempEntities = childEntities.filter(e => getEffectiveTranslationKey(e) === 'zone_temperature');
-          const dryingEntity = pickBestEntity(
-            childEntities.filter(e => {
-              const key = getEffectiveTranslationKey(e);
-              return key === 'dry_time' || key === 'remaining_drying_time' || key === 'ams_drying_time' || key === 'drying_time';
-            }),
-            stateMap
-          );
+
+          // Match explicit translation_key first; only fall back to device_class when
+          // no explicit key matched AND no zone_* entities exist. Explicitly exclude
+          // drying_temperature so AMS 2 Pro / AMS HT heater sensors never pollute cabinet temp.
+          const explicitHumidityEntities = childEntities.filter(e => {
+            const key = getEffectiveTranslationKey(e);
+            return key === 'humidity' || key === 'ams_humidity';
+          });
+          const humidityPctEntity = explicitHumidityEntities.length > 0
+            ? pickBestEntity(explicitHumidityEntities, stateMap)
+            : zoneHumidityEntities.length === 0
+              ? pickBestEntity(
+                  childEntities.filter(e => {
+                    const key = getEffectiveTranslationKey(e);
+                    if (key === 'humidity_index' || key === 'zone_humidity') return false;
+                    const st = stateMap.get(e.entity_id);
+                    return st?.attributes.device_class === 'humidity';
+                  }),
+                  stateMap
+                )
+              : undefined;
+
+          const explicitTempEntities = childEntities.filter(e => {
+            const key = getEffectiveTranslationKey(e);
+            return key === 'ams_temp' || key === 'temperature';
+          });
+          const tempEntity = explicitTempEntities.length > 0
+            ? pickBestEntity(explicitTempEntities, stateMap)
+            : zoneTempEntities.length === 0
+              ? pickBestEntity(
+                  childEntities.filter(e => {
+                    const key = getEffectiveTranslationKey(e);
+                    if (key === 'zone_temperature' || key === 'drying_temperature' || key === 'drying_temp') {
+                      return false;
+                    }
+                    if (
+                      /(?:^|_)drying_temp(?:erature)?(?:_\d+)?$/i.test(e.entity_id) ||
+                      /_drying_temp(?:erature)?$/i.test(e.unique_id || '')
+                    ) {
+                      return false;
+                    }
+                    const st = stateMap.get(e.entity_id);
+                    return st?.attributes.device_class === 'temperature';
+                  }),
+                  stateMap
+                )
+              : undefined;
+
+          const dryingEntities = childEntities.filter(e => {
+            const key = getEffectiveTranslationKey(e);
+            return key !== null && DRYING_TRANSLATION_KEYS.has(key);
+          });
+          const dryingEntity = pickBestEntity(dryingEntities, stateMap);
 
           const environment: HAAMSEnvironment = {};
           if (humidityPctEntity) {
@@ -954,7 +981,8 @@ export class HomeAssistantClient {
               environment.humidity_percent = Math.round(val);
               environment.humidity_entity_id = humidityPctEntity.entity_id;
             }
-          } else if (zoneHumidityEntities.length > 0) {
+          }
+          if (environment.humidity_percent === undefined && zoneHumidityEntities.length > 0) {
             let maxHum = -1;
             let maxId: string | undefined;
             for (const ze of zoneHumidityEntities) {
@@ -988,7 +1016,8 @@ export class HomeAssistantClient {
                 : '°C';
               environment.temperature_entity_id = tempEntity.entity_id;
             }
-          } else if (zoneTempEntities.length > 0) {
+          }
+          if (environment.temperature === undefined && zoneTempEntities.length > 0) {
             let maxTemp = -Infinity;
             let bestZone: { entityId: string; unit: string } | undefined;
             for (const ze of zoneTempEntities) {
@@ -1008,26 +1037,48 @@ export class HomeAssistantClient {
               environment.temperature_entity_id = bestZone.entityId;
             }
           }
-          if (dryingEntity) {
-            environment.drying_entity_id = dryingEntity.entity_id;
-            const st = stateMap.get(dryingEntity.entity_id);
-            const val = parseFloat(st?.state ?? '');
-            if (Number.isFinite(val) && val > 0) {
+          if (dryingEntities.length > 0) {
+            let maxActiveMinutes = 0;
+            let maxActiveEntityId: string | undefined;
+            let inactiveEntityId: string | undefined;
+
+            for (const de of dryingEntities) {
+              const mins = parseDryingRemainingMinutes(stateMap.get(de.entity_id));
+              if (mins === null) continue;
+              if (mins > 0) {
+                if (mins > maxActiveMinutes) {
+                  maxActiveMinutes = mins;
+                  maxActiveEntityId = de.entity_id;
+                }
+              } else if (!inactiveEntityId) {
+                inactiveEntityId = de.entity_id;
+              }
+            }
+
+            if (maxActiveEntityId) {
+              environment.drying_entity_id = maxActiveEntityId;
               environment.drying_active = true;
-              environment.drying_remaining_minutes = Math.round(val);
-            } else if (st && st.state !== 'unavailable' && st.state !== 'unknown') {
+              environment.drying_remaining_minutes = maxActiveMinutes;
+            } else if (inactiveEntityId) {
+              const bestDryingMins = dryingEntity ? parseDryingRemainingMinutes(stateMap.get(dryingEntity.entity_id)) : null;
+              environment.drying_entity_id = bestDryingMins === 0 ? dryingEntity!.entity_id : inactiveEntityId;
               environment.drying_active = false;
               environment.drying_remaining_minutes = 0;
+            } else if (dryingEntity) {
+              environment.drying_entity_id = dryingEntity.entity_id;
             }
           }
 
           const hasEnv = Object.keys(environment).length > 0;
           const amsModel = childDevice.model?.trim() || undefined;
+          const isAmsHt = amsNumber >= 128 || /ams[- ]?ht/i.test(amsModel ?? '');
+          const isAms2 = /^ams\s*2(\s+pro)?$/i.test(amsModel ?? '');
           const canDry = Boolean(
             childDevice.id &&
-            (isBambuDryingModel(amsModel) || Boolean(dryingEntity))
+            !isAms3p &&
+            (isAms2 || isAmsHt || isAms3h || (!amsModel && Boolean(dryingEntity) && !/^ams(\s+lite)?$/i.test(amsModel ?? '')))
           );
-          const maxDryingTemp = canDry ? (amsModel === 'AMS HT' ? 85 : 65) : undefined;
+          const maxDryingTemp = canDry ? (isAmsHt ? 85 : 65) : undefined;
           const ams: HAAMS = {
             entity_id: humidityIndexEntity?.entity_id || humidityPctEntity?.entity_id || zoneHumidityEntities[0]?.entity_id || trayEntities[0].entity_id,
             name: isAms3h
@@ -1213,12 +1264,16 @@ export class HomeAssistantClient {
       if (!printerEntity.device_id || seenDevices.has(printerEntity.device_id)) continue;
       seenDevices.add(printerEntity.device_id);
 
-      const printerState = stateMap.get(printerEntity.entity_id);
-      const printerDevice = devices.find(d => d.id === printerEntity.device_id);
+      const printStatusCandidates = printerEntities.filter(e => e.device_id === printerEntity.device_id);
+      const bestPrinterEntity = pickBestEntity(printStatusCandidates, stateMap);
+      if (!bestPrinterEntity) continue;
+
+      const printerState = stateMap.get(bestPrinterEntity.entity_id);
+      const printerDevice = devices.find(d => d.id === bestPrinterEntity.device_id);
 
       // Derive prefix from entity_id: remove "sensor." prefix and "_print_status"
       // suffix. A collision suffix is kept: it is what tells two such printers apart.
-      const prefix = printerEntity.entity_id
+      const prefix = bestPrinterEntity.entity_id
         .replace(/^sensor\./, '')
         .replace(/_print_status(_\d+)?$/, '$1');
 
@@ -1226,65 +1281,87 @@ export class HomeAssistantClient {
 
       // Gather all entities for this printer — include device entities and child device entities
       const allPrinterEntities: EntityRegistryEntry[] = [
-        ...(deviceEntityMap.get(printerEntity.device_id) || []),
+        ...(deviceEntityMap.get(bestPrinterEntity.device_id!) || []),
       ];
 
       // Also check child devices (CFS boxes may be child devices)
-      const childDevices = devices.filter(d => d.via_device_id === printerEntity.device_id);
+      const childDevices = devices.filter(d => d.via_device_id === bestPrinterEntity.device_id);
       for (const childDevice of childDevices) {
         allPrinterEntities.push(...(deviceEntityMap.get(childDevice.id) || []));
       }
 
-      // Find CFS slot entities by pattern matching
+      // Find CFS slot entities by pattern matching and deduplicate by (boxNum, slotNum)
+      // using pickBestEntity so stale unavailable entities never duplicate slots or beat active _2 entities.
       const cfsSlotPattern = /cfs_box_(\d+)_slot_(\d+)_filament(?:_\d+)?$/;
       const slotFilamentEntities = allPrinterEntities.filter(e =>
         cfsSlotPattern.test(e.entity_id)
       );
 
-      // Group slots by box number
-      const boxMap = new Map<number, HATray[]>();
+      const slotCandidatesByBox = new Map<number, Map<number, EntityRegistryEntry[]>>();
       for (const slotEntity of slotFilamentEntities) {
         const match = slotEntity.entity_id.match(cfsSlotPattern)!;
         const boxNum = parseInt(match[1], 10);
         const slotNum = parseInt(match[2], 10);
 
-        const slotState = stateMap.get(slotEntity.entity_id);
-        const attrs = slotState?.attributes || {};
-
-        if (!boxMap.has(boxNum)) {
-          boxMap.set(boxNum, []);
+        let boxSlots = slotCandidatesByBox.get(boxNum);
+        if (!boxSlots) {
+          boxSlots = new Map<number, EntityRegistryEntry[]>();
+          slotCandidatesByBox.set(boxNum, boxSlots);
         }
+        const candidates = boxSlots.get(slotNum) ?? [];
+        candidates.push(slotEntity);
+        boxSlots.set(slotNum, candidates);
+      }
 
-        const attrBoxId = typeof attrs.box_id === 'number' && Number.isInteger(attrs.box_id) && attrs.box_id >= 0
-          ? attrs.box_id
-          : boxNum;
-        const attrSlotId = typeof attrs.slot_id === 'number' && Number.isInteger(attrs.slot_id) && attrs.slot_id >= 0 && attrs.slot_id <= 3
-          ? attrs.slot_id
-          : slotNum - 1;
+      // Group deduplicated slots by box number
+      const boxMap = new Map<number, HATray[]>();
+      for (const [boxNum, slotMap] of slotCandidatesByBox) {
+        const trays: HATray[] = [];
+        for (const [slotNum, candidates] of slotMap) {
+          const bestSlotEntity = pickBestEntity(candidates, stateMap);
+          if (!bestSlotEntity) continue;
 
-        boxMap.get(boxNum)!.push({
-          entity_id: slotEntity.entity_id,
-          unique_id: slotEntity.unique_id,
-          tray_number: slotNum,
-          name: attrs.name as string,
-          color: normalizeCrealityColorHex(attrs.color_hex),
-          material: attrs.type as string,
-          creality_box_id: attrBoxId,
-          creality_slot_id: attrSlotId,
-          // Deliberately NO tray_uuid: the slot's `rfid` attribute is Creality's
-          // material-type code, not a per-spool serial. See src/lib/creality.ts.
-        });
+          const slotState = stateMap.get(bestSlotEntity.entity_id);
+          const attrs = slotState?.attributes || {};
+
+          const attrBoxId = typeof attrs.box_id === 'number' && Number.isInteger(attrs.box_id) && attrs.box_id >= 0
+            ? attrs.box_id
+            : boxNum;
+          const attrSlotId = typeof attrs.slot_id === 'number' && Number.isInteger(attrs.slot_id) && attrs.slot_id >= 0 && attrs.slot_id <= 3
+            ? attrs.slot_id
+            : slotNum - 1;
+
+          trays.push({
+            entity_id: bestSlotEntity.entity_id,
+            unique_id: bestSlotEntity.unique_id,
+            tray_number: slotNum,
+            name: attrs.name as string,
+            color: normalizeCrealityColorHex(attrs.color_hex),
+            material: attrs.type as string,
+            creality_box_id: attrBoxId,
+            creality_slot_id: attrSlotId,
+            // Deliberately NO tray_uuid: the slot's `rfid` attribute is Creality's
+            // material-type code, not a per-spool serial. See src/lib/creality.ts.
+          });
+        }
+        if (trays.length > 0) {
+          boxMap.set(boxNum, trays);
+        }
       }
 
       // Build HAAMS units from box map
       const amsUnits: HAAMS[] = [];
       for (const [boxNum, trays] of boxMap) {
         // Find humidity and temperature entities for this CFS box
-        const humidityEntity = allPrinterEntities.find(e =>
-          e.entity_id.includes(`cfs_box_${boxNum}_humidity`)
+        const humidityPattern = new RegExp(`[._]cfs_box_${boxNum}_humidity(?:_\\d+)?$`);
+        const tempPattern = new RegExp(`[._]cfs_box_${boxNum}_temp(?:erature)?(?:_\\d+)?$`);
+        const humidityEntity = pickBestEntity(
+          allPrinterEntities.filter(e => humidityPattern.test(e.entity_id)),
+          stateMap
         );
-        const tempEntity = allPrinterEntities.find(e =>
-          e.entity_id.includes(`cfs_box_${boxNum}_temp`)
+        const tempEntity = pickBestEntity(
+          allPrinterEntities.filter(e => tempPattern.test(e.entity_id)),
+          stateMap
         );
 
         const environment: HAAMSEnvironment = {};
@@ -1322,8 +1399,9 @@ export class HomeAssistantClient {
 
       // Find external filament entity
       const externalSpools: HATray[] = [];
-      const extFilamentEntity = allPrinterEntities.find(e =>
-        e.entity_id.includes('cfs_external_filament')
+      const extFilamentEntity = pickBestEntity(
+        allPrinterEntities.filter(e => crealityKey('cfs_external_filament').test(e.entity_id)),
+        stateMap
       );
       if (extFilamentEntity) {
         const extState = stateMap.get(extFilamentEntity.entity_id);
@@ -1351,21 +1429,23 @@ export class HomeAssistantClient {
       }
 
       // Find print-related entities
-      const usedMaterialEntity = allPrinterEntities.find(e =>
-        crealityKey('used_material_length').test(e.entity_id)
+      const usedMaterialEntity = pickBestEntity(
+        allPrinterEntities.filter(e => crealityKey('used_material_length').test(e.entity_id)),
+        stateMap
       );
-      const printProgressEntity = allPrinterEntities.find(e =>
-        crealityKey('print_progress').test(e.entity_id)
+      const printProgressEntity = pickBestEntity(
+        allPrinterEntities.filter(e => crealityKey('print_progress').test(e.entity_id)),
+        stateMap
       );
 
       printers.push({
         brand: 'creality',
-        entity_id: printerEntity.entity_id,
+        entity_id: bestPrinterEntity.entity_id,
         name,
         state: printerState?.state || 'unknown',
         prefix,
         entry_id: deviceConfigEntryId(printerDevice),
-        device_id: printerEntity.device_id,
+        device_id: bestPrinterEntity.device_id ?? undefined,
         ams_units: amsUnits,
         external_spools: externalSpools,
         print_progress_entity: printProgressEntity?.entity_id,
@@ -1478,6 +1558,7 @@ export class HomeAssistantClient {
       {
         method: 'POST',
         body: JSON.stringify(serviceData),
+        signal: AbortSignal.timeout(10_000),
       }
     );
   }
@@ -1758,12 +1839,47 @@ export interface HAUser {
 // Helper functions for translation_key-based discovery
 // =============================================================================
 
+const DRYING_TRANSLATION_KEYS = new Set([
+  'dry_time',
+  'remaining_drying_time',
+  'ams_drying_time',
+  'drying_time',
+  'zone_remaining_drying_time',
+  'zone_dry_time',
+  'zone_drying_time',
+]);
+
+/**
+ * Convert an AMS remaining drying time sensor state into minutes, honoring
+ * Home Assistant's `unit_of_measurement` (ha-bambulab v3.0+ uses hours `h`).
+ * Returns `null` when unavailable/unknown/non-numeric, `0` when inactive, or
+ * a positive integer number of minutes when active.
+ */
+function parseDryingRemainingMinutes(st: HAState | undefined): number | null {
+  if (!st || st.state === 'unavailable' || st.state === 'unknown') return null;
+  const val = parseFloat(st.state);
+  if (!Number.isFinite(val) || val < 0) return null;
+  if (val === 0) return 0;
+
+  const unit = typeof st.attributes.unit_of_measurement === 'string'
+    ? st.attributes.unit_of_measurement.trim().toLowerCase()
+    : '';
+  let minutes = val;
+  if (unit === 'h' || unit === 'hr' || unit === 'hrs' || unit === 'hour' || unit === 'hours') {
+    minutes = val * 60;
+  } else if (unit === 's' || unit === 'sec' || unit === 'secs' || unit === 'second' || unit === 'seconds') {
+    minutes = val / 60;
+  }
+  return Math.max(1, Math.round(minutes));
+}
+
 /**
  * Get the effective translation_key for an entity.
  * Falls back to parsing the unique_id suffix for very old ha-bambulab versions
  * that don't set translation_key.
  */
 function getEffectiveTranslationKey(entity: EntityRegistryEntry): string | null {
+  const uid = entity.unique_id || '';
   if (entity.translation_key) {
     // ha-bambulab v2.2.21+ uses translation_key="tray" with translation_placeholders
     // instead of per-tray keys like "tray_1". Try placeholders first, then unique_id fallback.
@@ -1772,21 +1888,36 @@ function getEffectiveTranslationKey(entity: EntityRegistryEntry): string | null 
         return `tray_${entity.translation_placeholders.tray_number}`;
       }
       // Placeholders not in WS response — extract tray number from unique_id
-      const trayMatch = entity.unique_id.match(/_tray_(\d+)$/);
+      const trayMatch = uid.match(/_tray_(\d+)$/);
       if (trayMatch) return `tray_${trayMatch[1]}`;
     }
     return entity.translation_key;
   }
 
-  // Fallback: extract known key from unique_id suffix (old ha-bambulab without translation_key)
+  // Zone sensors have numbered unique_ids (e.g. "..._zone_1_humidity_raw", "..._zone_1_temp",
+  // "..._zone_1_remaining_drying_time"). Check before generic suffixes like `_humidity` or `_dry_time`.
+  if (/(?:_zone_\d+_humidity(?:_raw)?|_zone_humidity(?:_raw)?)$/i.test(uid)) {
+    return 'zone_humidity';
+  }
+  if (/(?:_zone_\d+_temp(?:erature)?|_zone_temp(?:erature)?)$/i.test(uid)) {
+    return 'zone_temperature';
+  }
+  if (/(?:_zone_\d+_(?:remaining_drying_time|drying_time|dry_time)|_zone_(?:remaining_drying_time|drying_time|dry_time))$/i.test(uid)) {
+    return 'zone_remaining_drying_time';
+  }
+
+  // Fallback: extract known key from unique_id suffix (old ha-bambulab without translation_key).
+  // More specific suffixes precede shorter ones so e.g. `drying_temperature` is never matched as `temperature`.
   const knownKeys = [
     'print_status', 'print_weight', 'print_progress', 'print_length', 'subtask_name', 'gcode_file',
     'tray_1', 'tray_2', 'tray_3', 'tray_4', 'tray_5', 'tray_6', 'tray_7', 'tray_8', 'tray_9',
-    'external_spool', 'humidity_index', 'humidity', 'ams_temp', 'dry_time', 'remaining_drying_time',
+    'external_spool', 'humidity_index', 'ams_humidity', 'humidity',
+    'drying_temperature', 'ams_temp', 'temperature',
+    'remaining_drying_time', 'ams_drying_time', 'drying_time', 'dry_time',
     'active_tray', 'stage',
   ];
   for (const key of knownKeys) {
-    if (entity.unique_id.endsWith(`_${key}`)) return key;
+    if (uid.endsWith(`_${key}`)) return key;
   }
   return null;
 }
@@ -1835,12 +1966,6 @@ export const AMS_3H_NAME = 'AMS 3H';
 export const AMS_3P_NUMBER = 34;
 export const AMS_3P_NAME = 'AMS 3P';
 
-const BAMBU_DRYING_MODELS = new Set(['AMS 2 Pro', 'AMS HT', 'AMS 3H']);
-
-function isBambuDryingModel(model: string | undefined): boolean {
-  return Boolean(model && BAMBU_DRYING_MODELS.has(model));
-}
-
 /**
  * Detect the AMS 3H from the device registry. The upstream merged parser keys
  * off both the HA device model and the original device name suffix ha-bambulab
@@ -1865,16 +1990,73 @@ function isAms3pDevice(device: DeviceRegistryEntry): boolean {
 
 const NON_PRINTER_BAMBU_MODELS = new Set(['makerworld', 'filament inventory']);
 
+const PRINTER_LIKE_BAMBU_KEYS = new Set([
+  'print_status',
+  'stage',
+  'current_stage',
+  'print_progress',
+  'print_weight',
+  'tray',
+  'external_spool',
+]);
+
+function isNonPrinterBambuModel(model: string | null | undefined): boolean {
+  const normalized = (model || '').trim().toLowerCase();
+  if (!normalized) return false;
+  return (
+    NON_PRINTER_BAMBU_MODELS.has(normalized) ||
+    normalized.startsWith('makerworld') ||
+    normalized.startsWith('filament inventory')
+  );
+}
+
+function isNonPrinterBambuTitle(title: string | undefined): boolean {
+  const normalized = (title || '').trim().toLowerCase();
+  if (!normalized) return false;
+  return (
+    NON_PRINTER_BAMBU_MODELS.has(normalized) ||
+    normalized.startsWith('makerworld') ||
+    normalized.startsWith('filament inventory')
+  );
+}
+
+function isPrinterLikeBambuEntity(
+  ent: Pick<EntityRegistryEntry, 'platform' | 'device_id' | 'translation_key'> & { unique_id?: string | null }
+): boolean {
+  if (ent.platform !== 'bambu_lab' || !ent.device_id) return false;
+  const key = (ent.translation_key || '').trim().toLowerCase();
+  if (
+    PRINTER_LIKE_BAMBU_KEYS.has(key) ||
+    /^tray_[1-9]$/.test(key) ||
+    key.startsWith('ams_')
+  ) {
+    return true;
+  }
+  const uid = ent.unique_id?.trim().toLowerCase();
+  if (!uid) return false;
+  return (
+    uid.endsWith('_print_status') ||
+    uid.endsWith('_stage') ||
+    uid.endsWith('_current_stage') ||
+    uid.endsWith('_print_progress') ||
+    uid.endsWith('_print_weight') ||
+    uid.endsWith('_external_spool') ||
+    /_tray(?:_\d+)?$/.test(uid) ||
+    /(?:^|_)ams_/.test(uid)
+  );
+}
+
 /**
  * Filter out non-printer `bambu_lab` config entries introduced in ha-bambulab
  * v2.4.1 (standalone MakerWorld profile) and v3.0.0 (Filament Inventory).
  *
- * Keeps any entry that owns a `print_status` entity, or has no devices yet
- * (still initializing), or belongs to another integration domain.
+ * Keeps any entry that owns a printer-like entity, has any non-helper device
+ * (so a real printer missing `print_status` is never hidden), has no devices
+ * yet with a non-helper title, or belongs to another integration domain.
  */
 export function filterNonPrinterBambuEntries<T extends { entry_id: string; domain: string; title?: string }>(
   entries: T[],
-  entities: Array<Pick<EntityRegistryEntry, 'platform' | 'device_id' | 'translation_key' | 'unique_id'>>,
+  entities: Array<Pick<EntityRegistryEntry, 'platform' | 'device_id' | 'translation_key'> & { unique_id?: string | null }>,
   devices: Array<Pick<DeviceRegistryEntry, 'id' | 'model' | 'config_entry_id' | 'primary_config_entry' | 'config_entries'>>
 ): T[] {
   // Build map: config_entry_id -> devices belonging to that entry
@@ -1893,11 +2075,10 @@ export function filterNonPrinterBambuEntries<T extends { entry_id: string; domai
     }
   }
 
-  // Devices that own a Bambu `print_status` entity
+  // Devices that own a printer-like Bambu entity
   const printerDeviceIds = new Set<string>();
   for (const ent of entities) {
-    if (ent.platform !== 'bambu_lab' || !ent.device_id) continue;
-    if (ent.translation_key === 'print_status' || ent.unique_id.endsWith('_print_status')) {
+    if (isPrinterLikeBambuEntity(ent) && ent.device_id) {
       printerDeviceIds.add(ent.device_id);
     }
   }
@@ -1906,13 +2087,10 @@ export function filterNonPrinterBambuEntries<T extends { entry_id: string; domai
     if (entry.domain !== 'bambu_lab') return true;
     const entryDevices = devicesByEntry.get(entry.entry_id) ?? [];
     if (entryDevices.some((d) => printerDeviceIds.has(d.id))) return true;
-    if (entryDevices.length > 0) {
-      // Has devices registered in HA, none of which is a printer (e.g. MakerWorld or Filament Inventory)
+    if (entryDevices.length > 0 && entryDevices.every((d) => isNonPrinterBambuModel(d.model))) {
       return false;
     }
-    // No devices registered yet (newly added or disabled): exclude only if title clearly names a non-printer helper
-    const title = (entry.title || '').trim().toLowerCase();
-    if (NON_PRINTER_BAMBU_MODELS.has(title) || title.startsWith('makerworld') || title.startsWith('filament inventory')) {
+    if (isNonPrinterBambuTitle(entry.title)) {
       return false;
     }
     return true;

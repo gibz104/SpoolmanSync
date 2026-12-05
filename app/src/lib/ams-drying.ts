@@ -56,6 +56,71 @@ const MATERIAL_DRYING_PRESETS: Record<string, MaterialDryingPreset> = {
 };
 
 const DEFAULT_PRESET: MaterialDryingPreset = { temp: 55, duration: 8, maxSafeTemp: 65 };
+const UNKNOWN_MATERIAL_PRESET: MaterialDryingPreset = { temp: 50, duration: 6, maxSafeTemp: 55 };
+
+interface ResolvedDryingMaterial {
+  label: string;
+  preset: MaterialDryingPreset;
+  recognized: boolean;
+}
+
+function resolveDryingMaterial(raw: string | null | undefined): ResolvedDryingMaterial | null {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return null;
+
+  const upper = trimmed.toUpperCase();
+
+  // Support filaments such as "Support for PLA" or "Bambu Support for PLA/PETG"
+  if (/\bSUPPORT\b/.test(upper)) {
+    if (/\bPLA\b/.test(upper)) {
+      return { label: 'PLA', preset: MATERIAL_DRYING_PRESETS.PLA, recognized: true };
+    }
+    if (/\bPVA\b/.test(upper)) {
+      return { label: 'PVA', preset: MATERIAL_DRYING_PRESETS.PVA, recognized: true };
+    }
+    if (/\bPETG\b/.test(upper)) {
+      return { label: 'PETG', preset: MATERIAL_DRYING_PRESETS.PETG, recognized: true };
+    }
+  }
+
+  const token = baseMaterialToken(trimmed);
+  if (token) {
+    const exact = MATERIAL_DRYING_PRESETS[token];
+    if (exact) {
+      return { label: token, preset: exact, recognized: true };
+    }
+
+    // Nylon / PA numbered variants (e.g. PA12-CF, PA11-CF, PA6-GF, PA12)
+    if (/^PA\d*(?:HT)?-(?:CF|GF)$/.test(token)) {
+      return { label: 'PA-CF', preset: MATERIAL_DRYING_PRESETS['PA-CF'], recognized: true };
+    }
+    if (/^PA\d+$/.test(token)) {
+      return { label: 'PA', preset: MATERIAL_DRYING_PRESETS.PA, recognized: true };
+    }
+
+    // TPU shore-hardness without hyphen (e.g. TPU95A)
+    if (/^TPU\d+[A-Z]?$/.test(token)) {
+      return { label: 'TPU', preset: MATERIAL_DRYING_PRESETS.TPU, recognized: true };
+    }
+
+    // Hyphenated material prefixes (e.g. PLA-Silk, PLA-Matte, PLA-Wood, TPU-95A, PETG-Pro, ABS-Plus)
+    if (token.includes('-')) {
+      const prefix = token.split('-')[0];
+      const prefixPreset = MATERIAL_DRYING_PRESETS[prefix];
+      if (prefixPreset) {
+        return { label: prefix, preset: prefixPreset, recognized: true };
+      }
+    }
+  }
+
+  // Conservative PLA-safe fallback so an unrecognized spool never gets softened
+  // alongside hotter filaments in a mixed AMS.
+  return {
+    label: trimmed,
+    preset: UNKNOWN_MATERIAL_PRESET,
+    recognized: false,
+  };
+}
 
 /**
  * Pick a safe starting temperature and duration for an AMS holding one or more
@@ -67,18 +132,16 @@ export function recommendDryingSettings(
   maxHardwareTemp: number = 65
 ): DryingRecommendation {
   const hwMax = maxHardwareTemp >= 85 ? 85 : 65;
-  const recognized: Array<{ label: string; preset: MaterialDryingPreset }> = [];
+  const resolved: ResolvedDryingMaterial[] = [];
 
   for (const raw of materials) {
-    const token = baseMaterialToken(raw);
-    if (!token) continue;
-    const preset = MATERIAL_DRYING_PRESETS[token];
-    if (preset) {
-      recognized.push({ label: token, preset });
+    const entry = resolveDryingMaterial(raw);
+    if (entry) {
+      resolved.push(entry);
     }
   }
 
-  if (recognized.length === 0) {
+  if (resolved.length === 0) {
     return {
       temp: Math.min(hwMax, DEFAULT_PRESET.temp),
       duration: DEFAULT_PRESET.duration,
@@ -87,20 +150,35 @@ export function recommendDryingSettings(
     };
   }
 
-  let lowest = recognized[0];
-  let highestWantedTemp = recognized[0].preset.temp;
-  let longestDuration = recognized[0].preset.duration;
+  let lowest = resolved[0];
+  let lowestSafeMax = resolved[0].preset.maxSafeTemp;
+  let highestWantedTemp = resolved[0].preset.temp;
+  let longestDuration = resolved[0].preset.duration;
 
-  for (const item of recognized) {
-    if (item.preset.temp < lowest.preset.temp) lowest = item;
-    if (item.preset.temp > highestWantedTemp) highestWantedTemp = item.preset.temp;
-    if (item.preset.duration > longestDuration) longestDuration = item.preset.duration;
+  for (const item of resolved) {
+    if (
+      item.preset.temp < lowest.preset.temp ||
+      (item.preset.temp === lowest.preset.temp && item.preset.maxSafeTemp < lowest.preset.maxSafeTemp)
+    ) {
+      lowest = item;
+    }
+    if (item.preset.maxSafeTemp < lowestSafeMax) {
+      lowestSafeMax = item.preset.maxSafeTemp;
+    }
+    if (item.preset.temp > highestWantedTemp) {
+      highestWantedTemp = item.preset.temp;
+    }
+    if (item.preset.duration > longestDuration) {
+      longestDuration = item.preset.duration;
+    }
   }
 
   const hardwareLimited = lowest.preset.temp > hwMax;
-  const temp = Math.min(hwMax, Math.max(DRYING_MIN_TEMP, lowest.preset.temp));
-  const safeMaxTemp = Math.min(hwMax, Math.max(DRYING_MIN_TEMP, lowest.preset.maxSafeTemp));
-  const limitedByMaterial = highestWantedTemp > lowest.preset.temp ? lowest.label : undefined;
+  const safeMaxTemp = Math.min(hwMax, Math.max(DRYING_MIN_TEMP, lowestSafeMax));
+  const temp = Math.min(hwMax, safeMaxTemp, Math.max(DRYING_MIN_TEMP, lowest.preset.temp));
+  const limitedByMaterial = highestWantedTemp > lowest.preset.temp
+    ? (lowest.recognized ? lowest.label : `${lowest.label} (unrecognized material)`)
+    : undefined;
 
   return {
     temp,
@@ -131,20 +209,28 @@ export function validateStartDrying(input: {
     return { ok: false, error: 'AMS device ID is required' };
   }
   const hwMax = input.maxHardwareTemp >= 85 ? 85 : 65;
-  const temp = Number(input.temp);
-  if (!Number.isFinite(temp) || temp < DRYING_MIN_TEMP || temp > hwMax) {
+  if (
+    typeof input.temp !== 'number' ||
+    !Number.isFinite(input.temp) ||
+    input.temp < DRYING_MIN_TEMP ||
+    input.temp > hwMax
+  ) {
     return { ok: false, error: `Temperature must be between ${DRYING_MIN_TEMP}C and ${hwMax}C for this AMS` };
   }
-  const duration = Number(input.duration);
-  if (!Number.isFinite(duration) || duration < DRYING_MIN_HOURS || duration > DRYING_MAX_HOURS) {
+  if (
+    typeof input.duration !== 'number' ||
+    !Number.isFinite(input.duration) ||
+    input.duration < DRYING_MIN_HOURS ||
+    input.duration > DRYING_MAX_HOURS
+  ) {
     return { ok: false, error: `Duration must be between ${DRYING_MIN_HOURS} and ${DRYING_MAX_HOURS} hours` };
   }
   return {
     ok: true,
     payload: {
       device_id: input.deviceId.trim(),
-      temp: Math.round(temp),
-      duration: Math.round(duration),
+      temp: Math.round(input.temp),
+      duration: Math.round(input.duration),
       rotate_tray: input.rotateTray === true,
     },
   };
