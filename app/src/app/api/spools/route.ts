@@ -6,6 +6,7 @@ import { createActivityLog } from '@/lib/activity-log';
 import { applyLocationSync } from '@/lib/spool-location';
 import { SUGGEST_SPOOLS_KEY, serialSaveRefusal } from '@/lib/spool-suggestions';
 import { BAMBU_WRITEBACK_KEY, syncSpoolToBambuTray, type WritebackResult } from '@/lib/bambu-writeback';
+import { CREALITY_WRITEBACK_KEY, syncSpoolToCrealitySlot, type CrealityWritebackResult } from '@/lib/creality-writeback';
 import { findVirtualDryerForKey, getVirtualPrinters } from '@/lib/virtual-printers';
 import { parseExtraValue } from '@/lib/api/spoolman';
 
@@ -145,18 +146,32 @@ export async function POST(request: NextRequest) {
       details: { spoolId, trayId },
     });
 
-    // Optional Bambu Lab AMS / external spool write-back (best-effort; never fails assignment).
-    let writeback: WritebackResult | undefined;
-    const writebackSetting = await prisma.settings.findUnique({ where: { key: BAMBU_WRITEBACK_KEY } });
-    if (writebackSetting?.value === 'true') {
+    // Optional Bambu Lab AMS / Creality CFS write-back (best-effort; never fails assignment).
+    let writeback: (WritebackResult | CrealityWritebackResult) & { brand?: 'bambu_lab' | 'creality' } | undefined;
+    const [bambuWritebackSetting, crealityWritebackSetting] = await Promise.all([
+      prisma.settings.findUnique({ where: { key: BAMBU_WRITEBACK_KEY } }),
+      prisma.settings.findUnique({ where: { key: CREALITY_WRITEBACK_KEY } }),
+    ]);
+    if (bambuWritebackSetting?.value === 'true' || crealityWritebackSetting?.value === 'true') {
       const resolved = foundTray ?? await findTray(trayId);
-      if (resolved && resolved.printer.brand === 'bambu_lab') {
-        writeback = await syncSpoolToBambuTray(resolved.haClient, resolved.printer, resolved.tray, updatedSpool);
-        if (writeback.ok) {
+      if (resolved && resolved.printer.brand === 'bambu_lab' && bambuWritebackSetting?.value === 'true') {
+        const res = await syncSpoolToBambuTray(resolved.haClient, resolved.printer, resolved.tray, updatedSpool);
+        writeback = { ...res, brand: 'bambu_lab' };
+        if (res.ok) {
           await createActivityLog({
             type: 'bambu_writeback',
             message: `Synced spool #${spoolId} (${updatedSpool.filament.material}) to ${resolved.printer.name} (${resolved.tray.entity_id})`,
-            details: { spoolId, trayId, payload: writeback.payload },
+            details: { spoolId, trayId, payload: res.payload },
+          });
+        }
+      } else if (resolved && resolved.printer.brand === 'creality' && crealityWritebackSetting?.value === 'true') {
+        const res = await syncSpoolToCrealitySlot(resolved.haClient, resolved.printer, resolved.tray, updatedSpool);
+        writeback = { ...res, brand: 'creality' };
+        if (res.ok) {
+          await createActivityLog({
+            type: 'creality_writeback',
+            message: `Synced spool #${spoolId} (${updatedSpool.filament.material}) to ${resolved.printer.name} CFS box ${res.payload?.box_id} slot ${(res.payload?.slot_id ?? 0) + 1}`,
+            details: { spoolId, trayId, payload: res.payload },
           });
         }
       }

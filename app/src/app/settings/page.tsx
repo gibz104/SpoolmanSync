@@ -113,6 +113,7 @@ function SettingsContent() {
   const [ignoreColorMismatch, setIgnoreColorMismatch] = useState(false);
   const [suggestSpoolsForSerial, setSuggestSpoolsForSerial] = useState(false);
   const [bambuFilamentWriteback, setBambuFilamentWriteback] = useState(false);
+  const [crealityFilamentWriteback, setCrealityFilamentWriteback] = useState(false);
   const [syncSpoolmanLocation, setSyncSpoolmanLocation] = useState(false);
   const [locationGranularity, setLocationGranularity] = useState<'tray' | 'ams'>('tray');
   // Optional "holding pen" for unassigned spools. Empty = clear the location
@@ -288,6 +289,9 @@ function SettingsContent() {
       }
       if (data.bambuFilamentWriteback !== undefined) {
         setBambuFilamentWriteback(data.bambuFilamentWriteback);
+      }
+      if (data.crealityFilamentWriteback !== undefined) {
+        setCrealityFilamentWriteback(data.crealityFilamentWriteback);
       }
       if (data.neverAutoClearTray !== undefined) {
         setNeverAutoClearTray(data.neverAutoClearTray);
@@ -1739,6 +1743,35 @@ function SettingsContent() {
                       hint={'Bambu Lab only. Pushes material, color, and nozzle temperatures to non-RFID slots via ha-bambulab\'s set_filament service. Uses Bambu generic presets, or a filament\'s bambu_profile_id extra field in Spoolman. Never overwrites official Bambu RFID slots.'}
                     >
                       Sync assigned spools to Bambu Lab printer
+                    </LabelWithHint>
+                  </div>
+
+                  <div className="flex items-center space-x-3">
+                    <Checkbox
+                      id="creality-filament-writeback"
+                      checked={crealityFilamentWriteback}
+                      onCheckedChange={async (checked) => {
+                        const enabled = checked === true;
+                        setCrealityFilamentWriteback(enabled);
+                        try {
+                          const res = await fetch('/api/settings', {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ type: 'creality_filament_writeback', enabled }),
+                          });
+                          if (!res.ok) throw new Error();
+                          toast.success(enabled ? 'Creality CFS write-back enabled' : 'Creality CFS write-back disabled');
+                        } catch {
+                          setCrealityFilamentWriteback(!enabled);
+                          toast.error('Failed to save setting');
+                        }
+                      }}
+                    />
+                    <LabelWithHint
+                      htmlFor="creality-filament-writeback"
+                      hint={'Creality CFS only (experimental). Pushes material, name, vendor, color, and nozzle temperatures to CFS slots via ha_creality_ws.set_cfs_material (requires ha_creality_ws 0.9.9+). You can also sync any slot manually from its tray dialog.'}
+                    >
+                      Sync assigned spools to Creality CFS (experimental)
                     </LabelWithHint>
                   </div>
 

@@ -3,16 +3,18 @@
 import { useEffect, useState, useCallback, useMemo } from 'react';
 import { Nav } from '@/components/nav';
 import { PrinterCard } from '@/components/dashboard/printer-card';
+import { AmsDryingDialog, type DryingDialogTarget } from '@/components/dashboard/ams-drying-dialog';
+import type { SyncToPrinterOptions } from '@/components/dashboard/tray-slot';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { toast } from 'sonner';
-import { Droplets, RefreshCw } from 'lucide-react';
+import { Droplets, Flame, RefreshCw } from 'lucide-react';
 import type { HAPrinter } from '@/lib/api/homeassistant';
 import type { Spool } from '@/lib/api/spoolman';
 import type { ActiveAlert } from '@/lib/alerts';
 import type { RunoutWarning } from '@/lib/runout-guard';
-import type { ActiveHumidityAlert } from '@/lib/moisture';
+import type { ActiveHumidityAlert, UnitMoistureSummary } from '@/lib/moisture-format';
 import { movePrinter, sortPrinters } from '@/lib/printer-order';
 import Link from 'next/link';
 
@@ -21,6 +23,12 @@ interface PrinterWithSpools extends HAPrinter {
     entity_id: string;
     name: string;
     ams_number: number;
+    device_id?: string;
+    model?: string;
+    can_dry?: boolean;
+    max_drying_temp?: number;
+    moisture?: UnitMoistureSummary;
+    is_dryer?: boolean;
     trays: Array<{
       entity_id: string;
       tray_number: number;
@@ -58,6 +66,7 @@ export default function Dashboard() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
+  const [dryingTarget, setDryingTarget] = useState<DryingDialogTarget | null>(null);
 
   // Track trays that have filament loaded but no spool assigned
   // Returns list with tray label and AMS-reported filament info
@@ -270,7 +279,8 @@ export default function Dashboard() {
       } else if (data.writeback?.attempted && !data.writeback.ok) {
         toast.warning(`Spool assigned${driedSuffix}, but printer sync failed: ${data.writeback.error}`);
       } else if (data.writeback?.ok) {
-        toast.success(`Spool assigned and synced to Bambu tray${driedSuffix}`);
+        const targetLabel = data.writeback.brand === 'creality' ? 'Creality CFS' : 'Bambu tray';
+        toast.success(`Spool assigned and synced to ${targetLabel}${driedSuffix}`);
       } else if (saveSerial && data.serialSaved) {
         toast.success(`Spool assigned, and its serial saved${driedSuffix}`);
       } else {
@@ -282,22 +292,49 @@ export default function Dashboard() {
     }
   };
 
-  const handleSyncToPrinter = async (trayId: string, spoolId: number) => {
+  const handleSyncToPrinter = async (trayId: string, spoolId: number, options?: SyncToPrinterOptions) => {
     try {
       const res = await fetch('/api/printers/sync-filament', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ trayId, spoolId }),
+        body: JSON.stringify({
+          trayId,
+          spoolId,
+          ...(options?.profileOverride ? { profileOverride: options.profileOverride } : {}),
+          ...(options?.saveProfile ? { saveProfile: true } : {}),
+        }),
       });
       const data = await res.json();
       if (!res.ok || !data.ok) {
         toast.warning(data.skippedReason || data.error || 'Could not sync filament to printer');
         return;
       }
-      toast.success(`Synced ${data.payload?.tray_type || 'filament'} settings to Bambu tray`);
+      const targetLabel = data.brand === 'creality' ? 'Creality CFS' : 'Bambu tray';
+      const materialLabel = data.payload?.tray_type || data.payload?.type || 'filament';
+      const savedNote = data.profileSaved ? ' and saved profile' : '';
+      toast.success(`Synced ${materialLabel} to ${targetLabel}${savedNote}`);
       fetchData();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to sync filament to printer');
+    }
+  };
+
+  const handleStopDrying = async (deviceId: string, printerName: string, amsName: string) => {
+    try {
+      const res = await fetch('/api/printers/drying', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'stop', deviceId }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        toast.error(data.error || 'Failed to stop drying');
+        return;
+      }
+      toast.success(`Stopped drying on ${printerName}, ${amsName}`);
+      fetchData();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to stop drying');
     }
   };
 
@@ -554,14 +591,50 @@ export default function Dashboard() {
                 <Droplets className="h-4 w-4" />
                 <AlertTitle>High Humidity</AlertTitle>
                 <AlertDescription>
-                  <div className="space-y-1">
-                    {humidityAlerts.map((a) => (
-                      <div key={a.unitKey}>
-                        <strong>{a.printerName === a.unitName ? a.unitName : `${a.printerName}, ${a.unitName}`}</strong>{' '}
-                        is at {a.humidityLabel}. Check desiccant for{' '}
-                        {a.affectedSpools.map((s) => `${s.spoolName} (max ${s.maxHumidityPercent}%)`).join(', ')}.
-                      </div>
-                    ))}
+                  <div className="space-y-1.5">
+                    {humidityAlerts.map((a) => {
+                      let dryableTarget: DryingDialogTarget | null = null;
+                      for (const p of printers) {
+                        for (const u of p.ams_units) {
+                          if (`${p.prefix}:${u.entity_id}` === a.unitKey && u.can_dry && u.device_id && !u.moisture?.dryingLabel) {
+                            dryableTarget = {
+                              deviceId: u.device_id,
+                              printerName: p.name,
+                              amsName: u.name,
+                              model: u.model,
+                              maxHardwareTemp: u.max_drying_temp ?? 65,
+                              loadedSpools: u.trays
+                                .filter((t) => t.assigned_spool)
+                                .map((t) => ({
+                                  name: t.assigned_spool!.filament.name || t.assigned_spool!.filament.material || `Spool #${t.assigned_spool!.id}`,
+                                  material: t.assigned_spool!.filament.material || 'Unknown',
+                                })),
+                            };
+                          }
+                        }
+                      }
+                      return (
+                        <div key={a.unitKey} className="flex flex-wrap items-center justify-between gap-2">
+                          <span>
+                            <strong>{a.printerName === a.unitName ? a.unitName : `${a.printerName}, ${a.unitName}`}</strong>{' '}
+                            is at {a.humidityLabel}. Check desiccant for{' '}
+                            {a.affectedSpools.map((s) => `${s.spoolName} (max ${s.maxHumidityPercent}%)`).join(', ')}.
+                          </span>
+                          {dryableTarget && (
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="sm"
+                              className="h-6 px-2 text-xs gap-1 shrink-0 bg-background"
+                              onClick={() => setDryingTarget(dryableTarget)}
+                            >
+                              <Flame className="h-3 w-3 text-orange-500" />
+                              Start drying
+                            </Button>
+                          )}
+                        </div>
+                      );
+                    })}
                   </div>
                 </AlertDescription>
               </Alert>
@@ -623,6 +696,8 @@ export default function Dashboard() {
                 onSpoolUnassign={handleSpoolUnassign}
                 onSyncToPrinter={handleSyncToPrinter}
                 onMarkDried={handleMarkDried}
+                onStartDrying={setDryingTarget}
+                onStopDrying={handleStopDrying}
                 runoutWarnings={runoutWarnings.filter((w) => w.printerPrefix === printer.prefix)}
                 showSpoolLocation={settings?.showSpoolLocation}
                 reorder={printers.length > 1 ? {
@@ -634,6 +709,11 @@ export default function Dashboard() {
           </div>
         )}
       </main>
+      <AmsDryingDialog
+        target={dryingTarget}
+        onClose={() => setDryingTarget(null)}
+        onStarted={fetchData}
+      />
     </div>
   );
 }

@@ -2,7 +2,14 @@ import { describe, expect, it, vi } from 'vitest';
 
 vi.mock('@/lib/db', () => ({ default: {} }));
 
-const { HomeAssistantClient, AMS_3H_NAME, AMS_3H_NUMBER } = await import('./api/homeassistant');
+const {
+  HomeAssistantClient,
+  AMS_3H_NAME,
+  AMS_3H_NUMBER,
+  AMS_3P_NAME,
+  AMS_3P_NUMBER,
+  filterNonPrinterBambuEntries,
+} = await import('./api/homeassistant');
 const { watchFor } = await import('./usage/printers');
 const { legacyTraySuffixes } = await import('./spool-location');
 import type { HAPrinter } from './api/homeassistant';
@@ -300,5 +307,110 @@ describe('AMS 3H location labels', () => {
     expect(legacyTraySuffixes(AMS_3H_NAME, 5, false)).toEqual([]);
     expect(legacyTraySuffixes(AMS_3H_NAME, 9, false, undefined, 'tray', ['tray', 'ams'])).toEqual(['AMS 3H']);
     expect(legacyTraySuffixes('AMS 1', 2, false)).toEqual([]);
+  });
+});
+
+describe('AMS 3P, zone sensors, drying capabilities, and non-printer entry filtering', () => {
+  it('discovers P3C AMS 3P (7 trays) with worst-case zone humidity/temp and no built-in dryer', async () => {
+    const registry = amsRegistry({
+      printer: { model: 'P3C', name: 'P3C' },
+      ams: {
+        model: AMS_3P_NAME,
+        name: `P3C_${SERIAL}_AMS_3P`,
+        trays: [1, 2, 3, 4, 5, 6, 7].map((n) => ({ n, mode: 'placeholder' as TrayMode })),
+      },
+    });
+    registry.entities.push(
+      {
+        entity_id: 'sensor.p3c_ams_3p_zone_1_humidity',
+        unique_id: `P3C_${SERIAL}_AMS_${AMS_SERIAL}_zone_1_humidity_raw`,
+        device_id: 'devAMS',
+        platform: 'bambu_lab',
+        translation_key: 'zone_humidity',
+        translation_placeholders: { zone_number: '1' },
+        disabled_by: null,
+      },
+      {
+        entity_id: 'sensor.p3c_ams_3p_zone_2_humidity',
+        unique_id: `P3C_${SERIAL}_AMS_${AMS_SERIAL}_zone_2_humidity_raw`,
+        device_id: 'devAMS',
+        platform: 'bambu_lab',
+        translation_key: 'zone_humidity',
+        translation_placeholders: { zone_number: '2' },
+        disabled_by: null,
+      },
+      {
+        entity_id: 'sensor.p3c_ams_3p_zone_1_temp',
+        unique_id: `P3C_${SERIAL}_AMS_${AMS_SERIAL}_zone_1_temp`,
+        device_id: 'devAMS',
+        platform: 'bambu_lab',
+        translation_key: 'zone_temperature',
+        translation_placeholders: { zone_number: '1' },
+        disabled_by: null,
+      },
+    );
+
+    const client = new HomeAssistantClient('http://ha.test', 'token');
+    const stub = client as unknown as {
+      getEntityAndDeviceRegistry: () => Promise<unknown>;
+      getStates: () => Promise<unknown>;
+    };
+    stub.getEntityAndDeviceRegistry = async () => registry;
+    stub.getStates = async () => [
+      ...registry.entities.map(e => ({ entity_id: e.entity_id, state: 'idle', attributes: {} })),
+      { entity_id: 'sensor.p3c_ams_3p_zone_1_humidity', state: '22', attributes: { device_class: 'humidity' } },
+      { entity_id: 'sensor.p3c_ams_3p_zone_2_humidity', state: '39', attributes: { device_class: 'humidity' } },
+      { entity_id: 'sensor.p3c_ams_3p_zone_1_temp', state: '26.4', attributes: { device_class: 'temperature', unit_of_measurement: '°C' } },
+    ];
+
+    const printers = await client.discoverPrinters();
+    expect(printers).toHaveLength(1);
+    const ams = printers[0].ams_units[0];
+    expect(ams.name).toBe(AMS_3P_NAME);
+    expect(ams.ams_number).toBe(AMS_3P_NUMBER);
+    expect(ams.trays).toHaveLength(7);
+    expect(ams.can_dry).toBeUndefined();
+    expect(ams.environment?.humidity_percent).toBe(39);
+    expect(ams.environment?.temperature).toBe(26.4);
+  });
+
+  it('marks AMS 2 Pro (65C) and AMS HT (85C) as drying-capable with HA device_id', async () => {
+    const reg2Pro = amsRegistry({
+      ams: { model: 'AMS 2 Pro', name: `X1C_${SERIAL}_AMS_1`, trays: [{ n: 1, mode: 'placeholder' }] },
+    });
+    const p1 = await discover(reg2Pro);
+    expect(p1[0].ams_units[0].device_id).toBe('devAMS');
+    expect(p1[0].ams_units[0].can_dry).toBe(true);
+    expect(p1[0].ams_units[0].max_drying_temp).toBe(65);
+
+    const regHt = amsRegistry({
+      ams: { model: 'AMS HT', name: `X1C_${SERIAL}_AMS_128`, trays: [{ n: 1, mode: 'placeholder' }] },
+    });
+    const p2 = await discover(regHt);
+    expect(p2[0].ams_units[0].can_dry).toBe(true);
+    expect(p2[0].ams_units[0].max_drying_temp).toBe(85);
+  });
+
+  it('filters standalone MakerWorld and Filament Inventory bambu_lab config entries', () => {
+    const entries = [
+      { entry_id: 'e_x1c', domain: 'bambu_lab', title: 'Bambu X1C' },
+      { entry_id: 'e_mw', domain: 'bambu_lab', title: 'MakerWorld (user@example.com)' },
+      { entry_id: 'e_fi', domain: 'bambu_lab', title: 'Filament Inventory' },
+      { entry_id: 'e_new', domain: 'bambu_lab', title: 'New P1S' },
+      { entry_id: 'e_k2', domain: 'ha_creality_ws', title: 'Creality K2 Plus' },
+    ];
+    const devices = [
+      { id: 'd_x1c', model: 'X1C', config_entry_id: 'e_x1c' },
+      { id: 'd_mw', model: 'MakerWorld', config_entry_id: 'e_mw' },
+      { id: 'd_fi', model: 'Filament Inventory', config_entry_id: 'e_fi' },
+    ];
+    const entities = [
+      { platform: 'bambu_lab', device_id: 'd_x1c', translation_key: 'print_status', unique_id: 'x1c_print_status' },
+      { platform: 'bambu_lab', device_id: 'd_mw', translation_key: 'points', unique_id: 'mw_points' },
+      { platform: 'bambu_lab', device_id: 'd_fi', translation_key: 'spools', unique_id: 'fi_spools' },
+    ];
+
+    const filtered = filterNonPrinterBambuEntries(entries, entities, devices);
+    expect(filtered.map((e) => e.entry_id)).toEqual(['e_x1c', 'e_new', 'e_k2']);
   });
 });

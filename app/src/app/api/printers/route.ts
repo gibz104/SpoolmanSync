@@ -11,6 +11,7 @@ import { reconcileSpoolLocations } from '@/lib/spool-location';
 import { filterHiddenPrinters } from '@/lib/hidden-printers';
 import { PRINTER_ORDER_KEY, parsePrinterOrder, sortPrinters } from '@/lib/printer-order';
 import { isTrayWritebackEligible } from '@/lib/bambu-writeback';
+import { isCrealityTrayWritebackEligible } from '@/lib/creality-writeback';
 import { evaluateUnitMoisture, getMoistureConfig, syncHumidityAlerts, type EnrichedPrinterForMoisture } from '@/lib/moisture';
 
 export async function GET() {
@@ -159,7 +160,7 @@ export async function GET() {
             const trayKey = tray.unique_id || tray.entity_id;
             const assignedSpool = tray.unique_id ? traySpoolMap.get(tray.unique_id) : traySpoolMap.get(tray.entity_id);
             const trayRecord = tray as unknown as Record<string, unknown>;
-            if (isTrayWritebackEligible(printer, tray)) {
+            if (isTrayWritebackEligible(printer, tray) || isCrealityTrayWritebackEligible(printer, tray)) {
               trayRecord.can_sync_to_printer = true;
             }
 
@@ -186,7 +187,7 @@ export async function GET() {
         for (const extSpool of printer.external_spools) {
           const assignedSpool = extSpool.unique_id ? traySpoolMap.get(extSpool.unique_id) : traySpoolMap.get(extSpool.entity_id);
           const extRecord = extSpool as unknown as Record<string, unknown>;
-          if (isTrayWritebackEligible(printer, extSpool)) {
+          if (isTrayWritebackEligible(printer, extSpool) || isCrealityTrayWritebackEligible(printer, extSpool)) {
             extRecord.can_sync_to_printer = true;
           }
           if (assignedSpool) {

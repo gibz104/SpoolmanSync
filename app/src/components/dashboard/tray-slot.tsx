@@ -1,9 +1,11 @@
 'use client';
 
 import { useState, useEffect, useMemo, useCallback } from 'react';
-import { Droplets, Flame, Link2, Loader2, Nfc, Send } from 'lucide-react';
+import { ChevronDown, Droplets, Flame, Link2, Loader2, Nfc, Send } from 'lucide-react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
+import { Checkbox } from '@/components/ui/checkbox';
+import { Label } from '@/components/ui/label';
 import {
   Dialog,
   DialogContent,
@@ -38,6 +40,19 @@ import { useNfcBlocker } from '@/lib/use-nfc-blocker';
 import { useTagTap } from '@/lib/use-tag-tap';
 import { formatDriedAgo, parseLastDried, type SpoolMoistureWarning } from '@/lib/moisture-format';
 import type { RunoutWarning } from '@/lib/runout-guard';
+import type { BambuFilamentProfile } from '@/lib/bambu-profiles';
+
+export interface SyncToPrinterOptions {
+  profileOverride?: {
+    id: string;
+    type?: string;
+    minTemp?: number;
+    maxTemp?: number;
+  };
+  saveProfile?: boolean;
+}
+
+const bambuProfileCache = new Map<string, BambuFilamentProfile[]>();
 
 type SortBy = 'id' | 'name' | 'material' | 'vendor';
 
@@ -65,11 +80,13 @@ interface TraySlotProps {
   tray: HATray;
   assignedSpool?: Spool;
   spools: Spool[];
+  printerBrand?: 'bambu_lab' | 'creality' | 'virtual';
+  printerDeviceId?: string;
   /** With `saveSerial`, the tray's Bambu serial is also saved to the spool now (#104). */
   onAssign: (spoolId: number, saveSerial?: boolean) => void;
   onUnassign?: (spoolId: number) => void;
-  /** Manual Bambu AMS write-back for eligible non-RFID trays. */
-  onSyncToPrinter?: (spoolId: number) => Promise<void>;
+  /** Manual Bambu AMS / Creality CFS write-back for eligible trays. */
+  onSyncToPrinter?: (spoolId: number, options?: SyncToPrinterOptions) => Promise<void>;
   /** Mark the currently assigned spool as dried in Spoolman (`extra.last_dried`). */
   onMarkDried?: (spoolId: number) => Promise<void>;
   mismatch?: MismatchInfo;
@@ -141,6 +158,8 @@ export function TraySlot({
   tray,
   assignedSpool,
   spools,
+  printerBrand,
+  printerDeviceId,
   onAssign,
   onUnassign,
   onSyncToPrinter,
@@ -154,6 +173,11 @@ export function TraySlot({
   const [open, setOpen] = useState(false);
   const [syncingPrinter, setSyncingPrinter] = useState(false);
   const [markingDried, setMarkingDried] = useState(false);
+  const [profilePickerOpen, setProfilePickerOpen] = useState(false);
+  const [loadingProfiles, setLoadingProfiles] = useState(false);
+  const [bambuProfiles, setBambuProfiles] = useState<BambuFilamentProfile[]>([]);
+  const [selectedProfile, setSelectedProfile] = useState<BambuFilamentProfile | null>(null);
+  const [saveSelectedProfile, setSaveSelectedProfile] = useState(true);
   // A suggested spool that was picked, waiting for the user to say whether to save the serial to it
   const [confirming, setConfirming] = useState<Spool | null>(null);
   const [filters, setFilters] = useState<Record<string, string | null>>({});
@@ -174,6 +198,8 @@ export function TraySlot({
   const close = () => {
     tap.cancel();
     setConfirming(null);
+    setProfilePickerOpen(false);
+    setSelectedProfile(null);
     setOpen(false);
   };
 
@@ -334,12 +360,59 @@ export function TraySlot({
   const externalLabel = tray.slot_name?.trim() || 'External';
   const trayLabel = tray.is_external ? externalLabel : `Tray ${tray.tray_number}`;
   const lastDriedLabel = assignedSpool ? formatDriedAgo(parseLastDried(assignedSpool)) : null;
+  const savedBambuProfileId = assignedSpool
+    ? parseExtraValue(assignedSpool.filament.extra?.['bambu_profile_id']).trim()
+    : '';
+  const showBambuProfilePicker = Boolean(assignedSpool && onSyncToPrinter && printerBrand === 'bambu_lab');
+
+  const toggleProfilePicker = async () => {
+    if (profilePickerOpen) {
+      setProfilePickerOpen(false);
+      return;
+    }
+    setProfilePickerOpen(true);
+    const cacheKey = printerDeviceId || '_default';
+    const cached = bambuProfileCache.get(cacheKey);
+    if (cached) {
+      setBambuProfiles(cached);
+      return;
+    }
+    setLoadingProfiles(true);
+    try {
+      const qs = printerDeviceId ? `?deviceId=${encodeURIComponent(printerDeviceId)}` : '';
+      const res = await fetch(`/api/printers/bambu-profiles${qs}`);
+      if (res.ok) {
+        const data = await res.json();
+        const list = (data.profiles || []) as BambuFilamentProfile[];
+        bambuProfileCache.set(cacheKey, list);
+        setBambuProfiles(list);
+      }
+    } catch {
+      toast.error('Could not load Bambu filament profiles');
+    } finally {
+      setLoadingProfiles(false);
+    }
+  };
 
   const handleSyncToPrinter = async () => {
     if (!assignedSpool || !onSyncToPrinter) return;
     setSyncingPrinter(true);
     try {
-      await onSyncToPrinter(assignedSpool.id);
+      const options: SyncToPrinterOptions | undefined = selectedProfile
+        ? {
+            profileOverride: {
+              id: selectedProfile.id,
+              type: selectedProfile.type || undefined,
+              minTemp: selectedProfile.minTemp,
+              maxTemp: selectedProfile.maxTemp,
+            },
+            saveProfile: saveSelectedProfile,
+          }
+        : undefined;
+      await onSyncToPrinter(assignedSpool.id, options);
+      if (selectedProfile && saveSelectedProfile) {
+        setProfilePickerOpen(false);
+      }
     } finally {
       setSyncingPrinter(false);
     }
@@ -468,49 +541,142 @@ export function TraySlot({
           </DialogDescription>
         </DialogHeader>
 
-        {/* Currently assigned spool actions (Sync to Bambu printer & Mark as dried) */}
+        {/* Currently assigned spool actions (Sync to printer, Bambu profile picker, & Mark dried) */}
         {assignedSpool && (onSyncToPrinter || onMarkDried) && (
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border bg-muted/40 px-3 py-2 text-xs">
-            <div className="flex items-center gap-2 min-w-0">
-              <SpoolColorSwatch filament={assignedSpool.filament} size="h-4 w-4" />
-              <span className="font-medium truncate">
-                #{assignedSpool.id} {assignedSpool.filament.name || assignedSpool.filament.material}
-              </span>
-              {lastDriedLabel && (
-                <Badge variant="outline" className="text-[10px] font-normal py-0 shrink-0">
-                  {lastDriedLabel}
-                </Badge>
-              )}
+          <div className="space-y-2 rounded-lg border bg-muted/40 px-3 py-2 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <SpoolColorSwatch filament={assignedSpool.filament} size="h-4 w-4" />
+                <span className="font-medium truncate">
+                  #{assignedSpool.id} {assignedSpool.filament.name || assignedSpool.filament.material}
+                </span>
+                {lastDriedLabel && (
+                  <Badge variant="outline" className="text-[10px] font-normal py-0 shrink-0">
+                    {lastDriedLabel}
+                  </Badge>
+                )}
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                {onMarkDried && (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    className="h-7 px-2 text-xs"
+                    onClick={handleMarkDried}
+                    disabled={markingDried}
+                  >
+                    {markingDried ? <Loader2 className="h-3 w-3 animate-spin" /> : <Flame className="h-3 w-3" />}
+                    Mark dried
+                  </Button>
+                )}
+                {onSyncToPrinter && (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    className="h-7 px-2 text-xs"
+                    onClick={handleSyncToPrinter}
+                    disabled={syncingPrinter}
+                    title={
+                      printerBrand === 'creality'
+                        ? 'Push material, name, vendor, color, and nozzle temps to this CFS slot'
+                        : 'Push material, color, and nozzle temps to this Bambu tray'
+                    }
+                  >
+                    {syncingPrinter ? <Loader2 className="h-3 w-3 animate-spin" /> : <Send className="h-3 w-3" />}
+                    Sync to printer
+                  </Button>
+                )}
+              </div>
             </div>
-            <div className="flex items-center gap-1.5 shrink-0">
-              {onMarkDried && (
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  className="h-7 px-2 text-xs"
-                  onClick={handleMarkDried}
-                  disabled={markingDried}
-                >
-                  {markingDried ? <Loader2 className="h-3 w-3 animate-spin" /> : <Flame className="h-3 w-3" />}
-                  Mark dried
-                </Button>
-              )}
-              {onSyncToPrinter && (
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  className="h-7 px-2 text-xs"
-                  onClick={handleSyncToPrinter}
-                  disabled={syncingPrinter}
-                  title="Push material, color, and nozzle temps to this Bambu tray"
-                >
-                  {syncingPrinter ? <Loader2 className="h-3 w-3 animate-spin" /> : <Send className="h-3 w-3" />}
-                  Sync to printer
-                </Button>
-              )}
-            </div>
+
+            {showBambuProfilePicker && (
+              <div className="pt-1.5 border-t border-border/60 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-muted-foreground">
+                    Bambu profile:{' '}
+                    <span className="font-medium text-foreground">
+                      {selectedProfile
+                        ? `${selectedProfile.name} (${selectedProfile.id})`
+                        : savedBambuProfileId
+                          ? savedBambuProfileId
+                          : `Auto (Generic ${assignedSpool.filament.material || 'PLA'})`}
+                    </span>
+                  </span>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    className="h-6 px-2 text-xs"
+                    onClick={toggleProfilePicker}
+                  >
+                    {profilePickerOpen ? 'Hide profiles' : 'Choose profile'}
+                    <ChevronDown className={`h-3 w-3 transition-transform ${profilePickerOpen ? 'rotate-180' : ''}`} />
+                  </Button>
+                </div>
+
+                {selectedProfile && (
+                  <div className="flex items-center space-x-2">
+                    <Checkbox
+                      id={`save-bambu-profile-${assignedSpool.id}`}
+                      checked={saveSelectedProfile}
+                      onCheckedChange={(checked) => setSaveSelectedProfile(checked === true)}
+                    />
+                    <Label htmlFor={`save-bambu-profile-${assignedSpool.id}`} className="cursor-pointer text-xs text-muted-foreground">
+                      Save profile to filament in Spoolman for future assigns
+                    </Label>
+                  </div>
+                )}
+
+                {profilePickerOpen && (
+                  <div className="rounded-md border bg-background">
+                    {loadingProfiles ? (
+                      <div className="flex items-center justify-center gap-2 py-4 text-muted-foreground">
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        Loading profiles from printer...
+                      </div>
+                    ) : (
+                      <Command>
+                        <CommandInput placeholder="Search Bambu profiles by name, brand, or ID..." className="h-8 text-xs" />
+                        <CommandList className="max-h-40">
+                          <CommandEmpty>No matching profiles.</CommandEmpty>
+                          <CommandGroup>
+                            <CommandItem
+                              value="auto generic default"
+                              onSelect={() => {
+                                setSelectedProfile(null);
+                                setProfilePickerOpen(false);
+                              }}
+                              className="text-xs"
+                            >
+                              Auto (Generic {assignedSpool.filament.material || 'PLA'})
+                            </CommandItem>
+                            {bambuProfiles.map((p) => (
+                              <CommandItem
+                                key={p.id}
+                                value={`${p.name} ${p.vendor} ${p.type} ${p.id}`}
+                                onSelect={() => {
+                                  setSelectedProfile(p);
+                                  setProfilePickerOpen(false);
+                                }}
+                                className="flex items-center justify-between gap-2 text-xs"
+                              >
+                                <span className="truncate">
+                                  {p.name}
+                                  {p.minTemp && p.maxTemp ? ` (${p.minTemp}-${p.maxTemp}°C)` : ''}
+                                </span>
+                                <span className="text-[10px] font-mono text-muted-foreground shrink-0">{p.id}</span>
+                              </CommandItem>
+                            ))}
+                          </CommandGroup>
+                        </CommandList>
+                      </Command>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         )}
 

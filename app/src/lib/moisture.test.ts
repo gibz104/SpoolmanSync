@@ -61,15 +61,15 @@ describe('evaluateUnitMoisture', () => {
     expect(summary!.warnings.map((w) => w.spoolId)).toEqual([2, 3]);
   });
 
-  it('maps Bambu classic humidity_index (5 = driest, 1 = wettest) cleanly', () => {
-    const dry = evaluateUnitMoisture({ humidity_index: 5 }, [{ trayKey: 't1', spool: makeSpool(1, 'PA-CF') }]);
+  it('maps Bambu classic humidity_index (1 = driest, 5 = wettest in ha-bambulab) cleanly', () => {
+    const dry = evaluateUnitMoisture({ humidity_index: 1 }, [{ trayKey: 't1', spool: makeSpool(1, 'PA-CF') }]);
     expect(dry!.level).toBe('dry');
-    expect(dry!.humidityLabel).toBe('Dry (5/5)');
+    expect(dry!.humidityLabel).toBe('Dry (1/5)');
     expect(dry!.warnings).toHaveLength(0);
 
-    const wet = evaluateUnitMoisture({ humidity_index: 2 }, [{ trayKey: 't1', spool: makeSpool(1, 'PETG') }]);
+    const wet = evaluateUnitMoisture({ humidity_index: 4 }, [{ trayKey: 't1', spool: makeSpool(1, 'PETG') }]);
     expect(wet!.level).toBe('wet');
-    expect(wet!.humidityLabel).toBe('Humid (2/5)');
+    expect(wet!.humidityLabel).toBe('Humid (4/5)');
     expect(wet!.warnings).toHaveLength(1);
   });
 

@@ -1,0 +1,99 @@
+import { NextRequest, NextResponse } from 'next/server';
+import { HomeAssistantClient } from '@/lib/api/homeassistant';
+import { validateStartDrying } from '@/lib/ams-drying';
+import { createActivityLog } from '@/lib/activity-log';
+
+const BUSY_PRINTER_STATES = new Set(['running', 'printing', 'prepare', 'preparing', 'pause', 'paused']);
+
+/**
+ * POST /api/printers/drying
+ * Start or stop Bambu Lab AMS filament drying via `bambu_lab.start_filament_drying`
+ * or `bambu_lab.stop_filament_drying` (AMS 2 Pro, AMS HT, AMS 3H).
+ */
+export async function POST(request: NextRequest) {
+  try {
+    const body = await request.json();
+    const { action, deviceId, temp, duration, rotateTray } = body;
+
+    if (action !== 'start' && action !== 'stop') {
+      return NextResponse.json({ error: 'action must be "start" or "stop"' }, { status: 400 });
+    }
+    if (typeof deviceId !== 'string' || !deviceId.trim()) {
+      return NextResponse.json({ error: 'deviceId is required' }, { status: 400 });
+    }
+
+    const haClient = await HomeAssistantClient.fromConnection();
+    if (!haClient) {
+      return NextResponse.json({ error: 'Home Assistant not configured' }, { status: 400 });
+    }
+
+    const printers = await haClient.discoverPrinters();
+    let matchedPrinter: (typeof printers)[number] | undefined;
+    let matchedAms: (typeof printers)[number]['ams_units'][number] | undefined;
+
+    for (const printer of printers) {
+      if (printer.brand !== 'bambu_lab') continue;
+      const found = printer.ams_units.find((a) => a.device_id === deviceId.trim());
+      if (found) {
+        matchedPrinter = printer;
+        matchedAms = found;
+        break;
+      }
+    }
+
+    if (!matchedPrinter || !matchedAms) {
+      return NextResponse.json({ error: 'AMS unit not found in Home Assistant' }, { status: 404 });
+    }
+    if (!matchedAms.can_dry) {
+      return NextResponse.json({ error: `${matchedAms.name} does not support built-in filament drying` }, { status: 400 });
+    }
+
+    if (action === 'stop') {
+      await haClient.callService('bambu_lab', 'stop_filament_drying', {
+        device_id: matchedAms.device_id,
+      });
+      await createActivityLog({
+        type: 'ams_drying',
+        message: `Stopped filament drying on ${matchedPrinter.name}, ${matchedAms.name}`,
+        details: { deviceId: matchedAms.device_id, printer: matchedPrinter.name, ams: matchedAms.name, action: 'stop' },
+      });
+      return NextResponse.json({ success: true, action: 'stop' });
+    }
+
+    const printerState = (matchedPrinter.state || '').trim().toLowerCase();
+    if (BUSY_PRINTER_STATES.has(printerState)) {
+      return NextResponse.json({ error: 'Printer is busy. Start drying when idle.' }, { status: 400 });
+    }
+
+    const validated = validateStartDrying({
+      deviceId: matchedAms.device_id,
+      temp,
+      duration,
+      rotateTray,
+      maxHardwareTemp: matchedAms.max_drying_temp ?? 65,
+    });
+    if (!validated.ok) {
+      return NextResponse.json({ error: validated.error }, { status: 400 });
+    }
+
+    await haClient.callService(
+      'bambu_lab',
+      'start_filament_drying',
+      validated.payload as unknown as Record<string, unknown>
+    );
+    await createActivityLog({
+      type: 'ams_drying',
+      message: `Started drying on ${matchedPrinter.name}, ${matchedAms.name} (${validated.payload.temp}C for ${validated.payload.duration}h)`,
+      details: { ...validated.payload, printer: matchedPrinter.name, ams: matchedAms.name, action: 'start' },
+    });
+
+    return NextResponse.json({ success: true, action: 'start', payload: validated.payload });
+  } catch (error) {
+    console.error('Error controlling AMS drying:', error);
+    const raw = error instanceof Error ? error.message : 'Failed to send drying command';
+    const msg = raw.includes('400') || raw.includes('500')
+      ? 'Printer rejected the drying command. Check ha-bambulab version and LAN/Developer Mode.'
+      : raw;
+    return NextResponse.json({ error: msg }, { status: 500 });
+  }
+}

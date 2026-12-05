@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { HomeAssistantClient } from '@/lib/api/homeassistant';
+import { HomeAssistantClient, filterNonPrinterBambuEntries } from '@/lib/api/homeassistant';
 import prisma from '@/lib/db';
 import { refreshUsagePrinters } from '@/lib/usage/tracker';
 import { isPathSegment } from '@/lib/url-safety';
@@ -50,15 +50,26 @@ export async function GET() {
     }
 
     // Fetch config entries for all supported printer domains
-    const allEntries = [];
+    let allEntries = [];
     for (const domain of SUPPORTED_DOMAINS) {
       try {
         const entries = await client.getConfigEntries(domain);
         // Tag each entry with its domain for the frontend
         allEntries.push(...entries.map(e => ({ ...e, domain })));
       } catch (err) {
-        // Domain not installed — skip silently
+        // Domain not installed - skip silently
         console.log(`[Printers] Domain ${domain} not found or error:`, err);
+      }
+    }
+
+    // Exclude non-printer bambu_lab config entries (standalone MakerWorld / Filament Inventory)
+    if (allEntries.some(e => e.domain === 'bambu_lab')) {
+      try {
+        const { entities, devices } = await client.getEntityAndDeviceRegistry();
+        allEntries = filterNonPrinterBambuEntries(allEntries, entities, devices);
+      } catch (err) {
+        console.warn('[Printers] Could not inspect registry to filter non-printer Bambu entries:', err);
+        allEntries = filterNonPrinterBambuEntries(allEntries, [], []);
       }
     }
 

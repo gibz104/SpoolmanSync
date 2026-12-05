@@ -638,6 +638,63 @@ export class SpoolmanClient {
   }
 
   /**
+   * Get a single filament by ID
+   */
+  async getFilament(id: number): Promise<Filament> {
+    return this.fetch(`/filament/${positiveId(id, 'filament ID')}`);
+  }
+
+  /**
+   * Get all extra fields for filaments
+   */
+  async getFilamentExtraFields(): Promise<ExtraField[]> {
+    return this.fetch('/field/filament');
+  }
+
+  /**
+   * Create or update an extra field for filaments
+   */
+  async createFilamentExtraField(key: string, name: string, fieldType: string = 'text'): Promise<ExtraField[]> {
+    return this.fetch(`/field/filament/${pathSegment(key, 'extra field key')}`, {
+      method: 'POST',
+      body: JSON.stringify({
+        name,
+        field_type: fieldType,
+      }),
+    });
+  }
+
+  /**
+   * Ensure the optional `bambu_profile_id` extra field exists on Spoolman filaments.
+   * Called lazily only when a user saves a Bambu filament profile from the picker.
+   */
+  async ensureBambuProfileFieldExist(): Promise<void> {
+    const existingFields = await this.getFilamentExtraFields();
+    if (!existingFields.some((f) => f.key === 'bambu_profile_id')) {
+      await this.createFilamentExtraField('bambu_profile_id', 'Bambu Profile ID', 'text');
+    }
+  }
+
+  /**
+   * Save (or clear when empty) `extra.bambu_profile_id` on a Spoolman filament,
+   * preserving any other extra fields on Spoolman versions prior to 0.22.
+   */
+  async setFilamentBambuProfile(filamentId: number, profileId: string): Promise<Filament> {
+    await this.ensureBambuProfileFieldExist();
+    const id = positiveId(filamentId, 'filament ID');
+    const cleaned = profileId.trim();
+    const merges = await this.isAtLeast(22).catch(() => false);
+    const changes: Record<string, string> = { bambu_profile_id: JSON.stringify(cleaned) };
+    const extra = merges
+      ? changes
+      : { ...(await this.getFilament(id)).extra, ...changes };
+    return this.fetch<Filament>(`/filament/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ extra }),
+    });
+  }
+
+  /**
    * Get all extra fields for spools
    */
   async getSpoolExtraFields(): Promise<ExtraField[]> {

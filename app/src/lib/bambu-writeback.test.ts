@@ -98,6 +98,27 @@ describe('buildBambuFilamentPayload & resolveBambuTrayColor', () => {
     expect(payload.nozzle_temp_max).toBe(230);
   });
 
+  it('clamps high extruder temps and PPS-CF presets strictly to ha-bambulab 160-300C bounds', () => {
+    const pps = buildBambuFilamentPayload('sensor.t1', makeSpool({ material: 'PPS-CF', settings_extruder_temp: 325 }));
+    expect(pps.nozzle_temp_min).toBe(300);
+    expect(pps.nozzle_temp_max).toBe(300);
+
+    const low = buildBambuFilamentPayload('sensor.t1', makeSpool({ material: 'PLA', settings_extruder_temp: 165 }));
+    expect(low.nozzle_temp_min).toBe(160);
+    expect(low.nozzle_temp_max).toBe(180);
+  });
+
+  it('prefers explicit profile override from the profile picker over extra.bambu_profile_id', () => {
+    const payload = buildBambuFilamentPayload(
+      'sensor.x1c_ams_1_tray_1',
+      makeSpool({ material: 'PLA', extra: { bambu_profile_id: JSON.stringify('GFL99') } }),
+      { id: 'GFA01', type: 'PLA', minTemp: 190, maxTemp: 230 }
+    );
+    expect(payload.tray_info_idx).toBe('GFA01');
+    expect(payload.nozzle_temp_min).toBe(190);
+    expect(payload.nozzle_temp_max).toBe(230);
+  });
+
   it('falls back to first multi-color hex and then FFFFFFFF when color_hex is null', () => {
     expect(resolveBambuTrayColor(makeSpool({ color_hex: null, multi_color_hexes: 'ff0088,00ffcc' }))).toBe('FF0088FF');
     expect(resolveBambuTrayColor(makeSpool({ color_hex: null, multi_color_hexes: null }))).toBe('FFFFFFFF');

@@ -1,13 +1,14 @@
 'use client';
 
-import { ChevronDown, ChevronUp, Droplets, Flame, Thermometer } from 'lucide-react';
+import { ChevronDown, ChevronUp, Droplets, Flame, Square, Thermometer } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Card, CardAction, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
-import { TraySlot } from './tray-slot';
+import { TraySlot, type SyncToPrinterOptions } from './tray-slot';
+import type { DryingDialogTarget } from './ams-drying-dialog';
 import type { HATray } from '@/lib/api/homeassistant';
 import type { Spool } from '@/lib/api/spoolman';
-import type { SpoolMoistureWarning, UnitMoistureSummary } from '@/lib/moisture';
+import type { SpoolMoistureWarning, UnitMoistureSummary } from '@/lib/moisture-format';
 import type { RunoutWarning } from '@/lib/runout-guard';
 
 interface MismatchInfo {
@@ -33,12 +34,18 @@ interface TrayWithSpool extends HATray {
 interface AMSWithSpools {
   entity_id: string;
   name: string;
+  device_id?: string;
+  model?: string;
+  can_dry?: boolean;
+  max_drying_temp?: number;
   trays: TrayWithSpool[];
   moisture?: UnitMoistureSummary;
   is_dryer?: boolean;
 }
 
 interface PrinterWithSpools {
+  brand?: 'bambu_lab' | 'creality' | 'virtual';
+  device_id?: string;
   entity_id: string;
   name: string;
   state: string;
@@ -51,8 +58,10 @@ interface PrinterCardProps {
   spools: Spool[];
   onSpoolAssign: (trayId: string, spoolId: number, saveSerial?: boolean) => void;
   onSpoolUnassign: (spoolId: number) => void;
-  onSyncToPrinter?: (trayId: string, spoolId: number) => Promise<void>;
+  onSyncToPrinter?: (trayId: string, spoolId: number, options?: SyncToPrinterOptions) => Promise<void>;
   onMarkDried?: (spoolId: number) => Promise<void>;
+  onStartDrying?: (target: DryingDialogTarget) => void;
+  onStopDrying?: (deviceId: string, printerName: string, amsName: string) => Promise<void>;
   runoutWarnings?: RunoutWarning[];
   showSpoolLocation?: boolean;
   /** Buttons to move the printer up or down the dashboard; a missing handler disables its button. */
@@ -76,6 +85,8 @@ export function PrinterCard({
   onSpoolUnassign,
   onSyncToPrinter,
   onMarkDried,
+  onStartDrying,
+  onStopDrying,
   runoutWarnings = [],
   showSpoolLocation,
   reorder,
@@ -164,6 +175,51 @@ export function PrinterCard({
                     {ams.moisture.dryingLabel}
                   </span>
                 )}
+                {ams.can_dry && ams.device_id && (
+                  ams.moisture?.dryingLabel ? (
+                    onStopDrying && (
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        className="h-6 px-2 text-[11px] gap-1"
+                        onClick={() => onStopDrying(ams.device_id!, printer.name, ams.name)}
+                        title={`Stop drying on ${ams.name}`}
+                      >
+                        <Square className="h-2.5 w-2.5 fill-current" />
+                        Stop drying
+                      </Button>
+                    )
+                  ) : (
+                    onStartDrying && (
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        className="h-6 px-2 text-[11px] gap-1"
+                        onClick={() =>
+                          onStartDrying({
+                            deviceId: ams.device_id!,
+                            printerName: printer.name,
+                            amsName: ams.name,
+                            model: ams.model,
+                            maxHardwareTemp: ams.max_drying_temp ?? 65,
+                            loadedSpools: ams.trays
+                              .filter((t) => t.assigned_spool)
+                              .map((t) => ({
+                                name: t.assigned_spool!.filament.name || t.assigned_spool!.filament.material || `Spool #${t.assigned_spool!.id}`,
+                                material: t.assigned_spool!.filament.material || 'Unknown',
+                              })),
+                          })
+                        }
+                        title={`Start filament drying on ${ams.name}`}
+                      >
+                        <Flame className="h-3 w-3 text-orange-500" />
+                        Dry
+                      </Button>
+                    )
+                  )
+                )}
               </div>
               <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
                 {ams.trays.map((tray) => {
@@ -174,9 +230,11 @@ export function PrinterCard({
                       tray={tray}
                       assignedSpool={tray.assigned_spool}
                       spools={spools}
+                      printerBrand={printer.brand}
+                      printerDeviceId={printer.device_id}
                       onAssign={(spoolId, saveSerial) => onSpoolAssign(trayKey, spoolId, saveSerial)}
                       onUnassign={onSpoolUnassign}
-                      onSyncToPrinter={tray.can_sync_to_printer && onSyncToPrinter ? (spoolId) => onSyncToPrinter(trayKey, spoolId) : undefined}
+                      onSyncToPrinter={tray.can_sync_to_printer && onSyncToPrinter ? (spoolId, opts) => onSyncToPrinter(trayKey, spoolId, opts) : undefined}
                       onMarkDried={onMarkDried}
                       mismatch={tray.mismatch}
                       runoutWarning={runoutByTray.get(trayKey)}
@@ -206,9 +264,11 @@ export function PrinterCard({
                     tray={extSpool}
                     assignedSpool={extSpool.assigned_spool}
                     spools={spools}
+                    printerBrand={printer.brand}
+                    printerDeviceId={printer.device_id}
                     onAssign={(spoolId, saveSerial) => onSpoolAssign(trayKey, spoolId, saveSerial)}
                     onUnassign={onSpoolUnassign}
-                    onSyncToPrinter={extSpool.can_sync_to_printer && onSyncToPrinter ? (spoolId) => onSyncToPrinter(trayKey, spoolId) : undefined}
+                    onSyncToPrinter={extSpool.can_sync_to_printer && onSyncToPrinter ? (spoolId, opts) => onSyncToPrinter(trayKey, spoolId, opts) : undefined}
                     onMarkDried={onMarkDried}
                     runoutWarning={runoutByTray.get(trayKey)}
                     showLocation={showSpoolLocation}

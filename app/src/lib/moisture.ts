@@ -75,15 +75,15 @@ const MATERIAL_MAX_HUMIDITY: Record<string, number> = {
 const DEFAULT_MAX_HUMIDITY = 40;
 
 /**
- * Bambu classic AMS `humidity_index` (1 = wettest .. 5 = driest) mapped to
- * approximate RH% and human-readable label.
+ * Bambu classic AMS `humidity_index` as exposed by ha-bambulab (1 = driest .. 5 = wettest;
+ * ha-bambulab inverts the printer's raw value via `6 - raw` to match Bambu Studio/Handy).
  */
 const BAMBU_INDEX_MAP: Record<number, { approxPercent: number; label: string; level: MoistureLevel }> = {
-  5: { approxPercent: 15, label: 'Dry (5/5)', level: 'dry' },
-  4: { approxPercent: 25, label: 'Dry (4/5)', level: 'dry' },
+  1: { approxPercent: 15, label: 'Dry (1/5)', level: 'dry' },
+  2: { approxPercent: 25, label: 'Dry (2/5)', level: 'dry' },
   3: { approxPercent: 35, label: 'Moderate (3/5)', level: 'moderate' },
-  2: { approxPercent: 45, label: 'Humid (2/5)', level: 'wet' },
-  1: { approxPercent: 60, label: 'Wet (1/5)', level: 'wet' },
+  4: { approxPercent: 45, label: 'Humid (4/5)', level: 'wet' },
+  5: { approxPercent: 60, label: 'Wet (5/5)', level: 'wet' },
 };
 
 export function normalizeMoistureConfig(raw: unknown): MoistureAlertConfig {
