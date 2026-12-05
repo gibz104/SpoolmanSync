@@ -5,6 +5,12 @@ All notable changes to SpoolmanSync will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.3.1] - 2026-12-05
+
+### Security
+- Updated `cross-spawn` from 7.0.6 to 7.1.2 to resolve published Windows command and argument injection advisories (GHSA-ghv9-86vm-4v8m, GHSA-m6qr-m48x-3xhh, GHSA-w3gc-668g-rf8f; #112).
+- Updated `minimatch` from 11.0.7 to 11.0.10 to resolve published matching and cache-key advisories (GHSA-c859-jr93-m5j4, GHSA-3924-r96c-gp9w; #113).
+
 ## [2.3.0] - 2026-12-05
 
 ### Added
