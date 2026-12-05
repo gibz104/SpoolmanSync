@@ -11,6 +11,7 @@ import {
   getRunoutConfig,
   saveRunoutConfig,
   getActiveRunoutWarnings,
+  clearAllRunoutWarnings,
   normalizeRunoutConfig,
 } from '@/lib/runout-guard';
 import {
@@ -18,7 +19,9 @@ import {
   saveMoistureConfig,
   getActiveHumidityAlerts,
   normalizeMoistureConfig,
+  syncHumidityAlerts,
 } from '@/lib/moisture';
+import { parseJsonObject } from '@/lib/url-safety';
 
 export async function GET(request: NextRequest) {
   try {
@@ -52,28 +55,59 @@ export async function GET(request: NextRequest) {
 
 export async function POST(request: NextRequest) {
   try {
-    const body = await request.json();
+    const parsed = await parseJsonObject(request);
+    if (!parsed.ok) {
+      return NextResponse.json({ error: parsed.error }, { status: 400 });
+    }
+    const body = parsed.data;
 
     if (body.type === 'runout_guard') {
       const runoutConfig = normalizeRunoutConfig(body);
       await saveRunoutConfig(runoutConfig);
-      return NextResponse.json({ success: true, runoutConfig });
+      if (!runoutConfig.enabled) {
+        await clearAllRunoutWarnings();
+      }
+      return NextResponse.json({
+        success: true,
+        runoutConfig,
+        ...(runoutConfig.enabled ? {} : { runoutWarnings: [] }),
+      });
     }
 
     if (body.type === 'moisture') {
       const moistureConfig = normalizeMoistureConfig(body);
       await saveMoistureConfig(moistureConfig);
-      return NextResponse.json({ success: true, moistureConfig });
+      if (!moistureConfig.enabled) {
+        await syncHumidityAlerts([]);
+      }
+      return NextResponse.json({
+        success: true,
+        moistureConfig,
+        ...(moistureConfig.enabled ? {} : { humidityAlerts: [] }),
+      });
     }
+
+    if (typeof body.thresholdValue !== 'number' || !Number.isFinite(body.thresholdValue) || body.thresholdValue < 0) {
+      return NextResponse.json(
+        { error: 'thresholdValue must be a non-negative finite number' },
+        { status: 400 }
+      );
+    }
+
+    const groupingStrategy: AlertConfig['groupingStrategy'] =
+      typeof body.groupingStrategy === 'string' &&
+      ['material', 'material_name', 'material_name_vendor'].includes(body.groupingStrategy)
+        ? (body.groupingStrategy as AlertConfig['groupingStrategy'])
+        : 'material';
 
     const config: AlertConfig = {
       enabled: Boolean(body.enabled),
       thresholdType: body.thresholdType === 'grams' ? 'grams' : 'percentage',
-      thresholdValue: Math.max(0, Number(body.thresholdValue) || 0),
-      groupingStrategy: ['material', 'material_name', 'material_name_vendor'].includes(body.groupingStrategy)
-        ? body.groupingStrategy
-        : 'material',
-      monitoredGroups: Array.isArray(body.monitoredGroups) ? body.monitoredGroups.filter((g: unknown) => typeof g === 'string') : undefined,
+      thresholdValue: body.thresholdValue,
+      groupingStrategy,
+      monitoredGroups: Array.isArray(body.monitoredGroups)
+        ? body.monitoredGroups.filter((g: unknown): g is string => typeof g === 'string')
+        : undefined,
     };
 
     await saveAlertConfig(config);

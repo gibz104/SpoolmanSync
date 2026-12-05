@@ -1,11 +1,26 @@
-import { describe, it, expect } from 'vitest';
+import './usage/test-fixtures';
+import { describe, it, expect, beforeEach } from 'vitest';
+import { NextRequest } from 'next/server';
+import prisma from '@/lib/db';
 import {
   evaluateRunoutRisk,
   spoolsMatchForBackup,
   formatRunoutMessage,
+  normalizeRunoutConfig,
+  reportRunoutWarnings,
+  clearRunoutWarnings,
+  clearAllRunoutWarnings,
+  getActiveRunoutWarnings,
   DEFAULT_RUNOUT_CONFIG,
   type RunoutGuardConfig,
+  type RunoutWarning,
 } from './runout-guard';
+import {
+  ACTIVE_HUMIDITY_ALERTS_KEY,
+  getActiveHumidityAlerts,
+  saveMoistureConfig,
+} from './moisture';
+import { POST as postAlertsRoute } from '@/app/api/alerts/route';
 import type { Spool } from './api/spoolman';
 import type { PrinterWatch } from './usage/printers';
 import type { SessionState } from './usage/session';
@@ -183,6 +198,71 @@ describe('evaluateRunoutRisk (Bambu)', () => {
     });
     expect(evaluateRunoutRisk(makeBambuWatch(), session, spools, { ...cfg, enabled: false })).toEqual([]);
   });
+
+  it('does not double-count one backup spool across multiple short trays in the same print', () => {
+    const watch: PrinterWatch = {
+      ...makeBambuWatch(),
+      trays: [
+        { key: 'x1c_ams1_tray_1', entityId: 'sensor.x1c_ams_1_tray_1', label: 'AMS 1 Tray 1', external: false },
+        { key: 'x1c_ams1_tray_2', entityId: 'sensor.x1c_ams_1_tray_2', label: 'AMS 1 Tray 2', external: false },
+        { key: 'x1c_ams1_tray_3', entityId: 'sensor.x1c_ams_1_tray_3', label: 'AMS 1 Tray 3', external: false },
+      ],
+    };
+    // 50 + 50 + 60 = 160g loaded for a 200g print (0% margin) -> 40g guaranteed shortfall.
+    const spools = [
+      makeSpool(1, { tray: 'x1c_ams1_tray_1', remaining: 50, material: 'PLA', color: '222222' }),
+      makeSpool(2, { tray: 'x1c_ams1_tray_2', remaining: 50, material: 'PLA', color: '222222' }),
+      makeSpool(3, { tray: 'x1c_ams1_tray_3', remaining: 60, material: 'PLA', color: '222222' }),
+    ];
+    const session = makeSession({
+      plate: { grams: 200, trays: { x1c_ams1_tray_1: 100, x1c_ams1_tray_2: 100 }, fresh: true },
+    });
+
+    const warnings = evaluateRunoutRisk(watch, session, spools, { ...cfg, safetyMarginPercent: 0 });
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toMatchObject({
+      trayKey: 'x1c_ams1_tray_2',
+      backupGrams: 10,
+      shortfallGrams: 40,
+    });
+  });
+
+  it('scales Bambu slicer grams by remaining share for power-loss resumed prints', () => {
+    // 200g plate resumed at 60% -> only 40% (80g) remains; with 10% margin = 88g.
+    const spools = [makeSpool(1, { tray: 'x1c_ams1_tray_1', remaining: 95, material: 'PLA', color: '222222' })];
+    const resumed = makeSession({
+      resumedFrom: 60,
+      plate: { grams: 200, trays: { x1c_ams1_tray_1: 200 }, fresh: true },
+    });
+    expect(evaluateRunoutRisk(makeBambuWatch(), resumed, spools, cfg)).toHaveLength(0);
+
+    // With warmup printingFrom=20 and resumedFrom=60: resumedShare = 40/80 = 0.5 -> 100g remains (110g w/ margin).
+    const resumedWarmup = makeSession({
+      printingFrom: 20,
+      resumedFrom: 60,
+      plate: { grams: 200, trays: { x1c_ams1_tray_1: 200 }, fresh: true },
+    });
+    const warnings = evaluateRunoutRisk(makeBambuWatch(), resumedWarmup, spools, cfg);
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toMatchObject({
+      slicerGrams: 100,
+      neededGrams: 110,
+      shortfallGrams: 15,
+    });
+  });
+
+  it('matches spools assigned by pre-migration entity_id when unique_id is not set on the spool', () => {
+    const spools = [
+      makeSpool(1, { tray: 'sensor.x1c_ams_1_tray_1', remaining: 40, material: 'PLA', color: '222222' }),
+    ];
+    const session = makeSession({
+      plate: { grams: 100, trays: { x1c_ams1_tray_1: 100 }, fresh: true },
+    });
+    const warnings = evaluateRunoutRisk(makeBambuWatch(), session, spools, cfg);
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0].spoolId).toBe(1);
+    expect(warnings[0].trayKey).toBe('x1c_ams1_tray_1');
+  });
 });
 
 describe('evaluateRunoutRisk (Creality)', () => {
@@ -208,5 +288,166 @@ describe('evaluateRunoutRisk (Creality)', () => {
     const session = makeSession({ lastTray: 'k2_cfs1_slot_1' });
 
     expect(evaluateRunoutRisk(makeCrealityWatch(), session, spools, DEFAULT_RUNOUT_CONFIG)).toHaveLength(0);
+  });
+
+  it('includes partial backup grams in Creality floor message instead of claiming no backup', () => {
+    const spools = [
+      makeSpool(1, { tray: 'k2_cfs1_slot_1', remaining: 20, material: 'PETG', color: '0055ff' }),
+      makeSpool(2, { tray: 'k2_cfs1_slot_2', remaining: 15, material: 'PETG', color: '0055ff' }),
+    ];
+    const session = makeSession({ lastTray: 'k2_cfs1_slot_1' });
+
+    const warnings = evaluateRunoutRisk(makeCrealityWatch(), session, spools, DEFAULT_RUNOUT_CONFIG);
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0].backupGrams).toBe(15);
+    const formatted = formatRunoutMessage(warnings);
+    expect(formatted.message).toContain('(+15g backup)');
+    expect(formatted.message).not.toContain('No matching backup spool.');
+  });
+});
+
+describe('normalizeRunoutConfig', () => {
+  it('requires finite numbers and never coerces null, empty string, false, or [] to 0', () => {
+    for (const bad of [null, '', false, [], NaN, Infinity, '50']) {
+      const cfg = normalizeRunoutConfig({
+        enabled: true,
+        safetyMarginPercent: bad,
+        crealityMinGrams: bad,
+      });
+      expect(cfg.safetyMarginPercent, String(bad)).toBe(DEFAULT_RUNOUT_CONFIG.safetyMarginPercent);
+      expect(cfg.crealityMinGrams, String(bad)).toBe(DEFAULT_RUNOUT_CONFIG.crealityMinGrams);
+    }
+    expect(normalizeRunoutConfig([])).toEqual(DEFAULT_RUNOUT_CONFIG);
+    expect(normalizeRunoutConfig({ enabled: false, safetyMarginPercent: 0, crealityMinGrams: 0 })).toEqual({
+      enabled: false,
+      safetyMarginPercent: 0,
+      crealityMinGrams: 0,
+    });
+  });
+});
+
+describe('reportRunoutWarnings persistence, dedup, serialization & /api/alerts', () => {
+  beforeEach(async () => {
+    await prisma.settings.deleteMany();
+    await prisma.activityLog.deleteMany();
+    await prisma.hAConnection.deleteMany();
+    await prisma.spoolmanConnection.deleteMany();
+  });
+
+  function makeWarning(overrides: Partial<RunoutWarning> = {}): RunoutWarning {
+    return {
+      printerPrefix: 'x1c',
+      printerName: 'X1C',
+      jobName: 'part.3mf',
+      trayKey: 'x1c_ams1_tray_1',
+      trayLabel: 'AMS 1 Tray 1',
+      spoolId: 1,
+      spoolName: 'PLA Black',
+      material: 'PLA',
+      colorHex: '222222',
+      neededGrams: 100,
+      slicerGrams: 95,
+      remainingGrams: 40,
+      shortfallGrams: 60,
+      backupGrams: 0,
+      reason: 'insufficient_for_print',
+      timestamp: Date.now(),
+      ...overrides,
+    };
+  }
+
+  it('deduplicates notifications & activity logs for already-active (printerPrefix, trayKey, spoolId)', async () => {
+    const w = makeWarning();
+    await reportRunoutWarnings('x1c', [w]);
+    await reportRunoutWarnings('x1c', [{ ...w, remainingGrams: 38, timestamp: Date.now() + 1000 }]);
+
+    const logs = await prisma.activityLog.findMany({ where: { type: 'runout_warning' } });
+    expect(logs).toHaveLength(1);
+    const active = await getActiveRunoutWarnings();
+    expect(active).toHaveLength(1);
+    expect(active[0].remainingGrams).toBe(38);
+  });
+
+  it('serializes concurrent printer updates without clobbering each other and clears cleanly', async () => {
+    await Promise.all([
+      reportRunoutWarnings('x1c', [makeWarning({ printerPrefix: 'x1c', printerName: 'X1C' })]),
+      reportRunoutWarnings('k2', [makeWarning({ printerPrefix: 'k2', printerName: 'K2 Plus', trayKey: 'k2_slot_1', spoolId: 2 })]),
+    ]);
+
+    const active = await getActiveRunoutWarnings();
+    expect(active.map((w) => w.printerPrefix).sort()).toEqual(['k2', 'x1c']);
+
+    await clearRunoutWarnings('x1c');
+    expect((await getActiveRunoutWarnings()).map((w) => w.printerPrefix)).toEqual(['k2']);
+
+    await clearAllRunoutWarnings();
+    expect(await getActiveRunoutWarnings()).toEqual([]);
+  });
+
+  it('POST /api/alerts clears active runout & moisture alerts on disable and validates thresholdValue', async () => {
+    await reportRunoutWarnings('x1c', [makeWarning()]);
+    await saveMoistureConfig({ enabled: true, overrideMaxHumidity: null });
+    await prisma.settings.upsert({
+      where: { key: ACTIVE_HUMIDITY_ALERTS_KEY },
+      create: {
+        key: ACTIVE_HUMIDITY_ALERTS_KEY,
+        value: JSON.stringify([{
+          unitKey: 'x1c:ams_1',
+          printerName: 'X1C',
+          unitName: 'AMS 1',
+          humidityLabel: '55%',
+          effectiveHumidityPercent: 55,
+          affectedSpools: [],
+          timestamp: Date.now(),
+        }]),
+      },
+      update: {},
+    });
+
+    const disableRunout = await postAlertsRoute(
+      new NextRequest('http://localhost/api/alerts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ type: 'runout_guard', enabled: false, safetyMarginPercent: 5, crealityMinGrams: 50 }),
+      })
+    );
+    expect(disableRunout.status).toBe(200);
+    expect(await getActiveRunoutWarnings()).toEqual([]);
+
+    const disableMoisture = await postAlertsRoute(
+      new NextRequest('http://localhost/api/alerts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ type: 'moisture', enabled: false, overrideMaxHumidity: null }),
+      })
+    );
+    expect(disableMoisture.status).toBe(200);
+    expect(await getActiveHumidityAlerts()).toEqual([]);
+
+    // Reject malformed JSON, arrays, and non-finite/non-number thresholdValue
+    const badJson = await postAlertsRoute(
+      new NextRequest('http://localhost/api/alerts', { method: 'POST', body: '{bad' })
+    );
+    expect(badJson.status).toBe(400);
+
+    const arrBody = await postAlertsRoute(
+      new NextRequest('http://localhost/api/alerts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '[]',
+      })
+    );
+    expect(arrBody.status).toBe(400);
+
+    for (const badThreshold of [null, '10', -5, true]) {
+      const res = await postAlertsRoute(
+        new NextRequest('http://localhost/api/alerts', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ enabled: true, thresholdType: 'percentage', thresholdValue: badThreshold }),
+        })
+      );
+      expect(res.status, String(badThreshold)).toBe(400);
+    }
   });
 });

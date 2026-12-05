@@ -13,7 +13,14 @@ import { HomeAssistantClient, type HAPrinter } from '@/lib/api/homeassistant';
 import { SpoolmanClient, type Spool } from '@/lib/api/spoolman';
 import { createActivityLog } from '@/lib/activity-log';
 import { checkAndUpdateAlerts } from '@/lib/alerts';
-import { clearRunoutWarnings, evaluateRunoutRisk, getRunoutConfig, reportRunoutWarnings } from '@/lib/runout-guard';
+import {
+  clearRunoutWarnings,
+  evaluateRunoutRisk,
+  getActiveRunoutWarnings,
+  getRunoutConfig,
+  reportRunoutWarnings,
+} from '@/lib/runout-guard';
+import { checkBackgroundHumidityAlerts } from '@/lib/moisture';
 import { spoolEvents, SPOOL_UPDATED, type SpoolUpdateEvent } from '@/lib/events';
 import { filterHiddenPrinters } from '@/lib/hidden-printers';
 import { processGlobal } from '@/lib/process-global';
@@ -21,13 +28,20 @@ import { isValidTrayUuid } from '@/lib/webhook-helpers';
 import { EntitySubscription, type EntityMap } from './entities';
 import { watchFor, watchedEntities, type PrinterWatch } from './printers';
 import { ABANDON_AFTER_MS, advance, missedPrint, plateMark, type Ended, type Job, type Outcome, type PreviousPrint, type SessionState } from './session';
-import { markInterruptedWrites, settle, type SettleResult } from './ledger';
+import { assignedSpools, markInterruptedWrites, settle, type SettleResult } from './ledger';
 import { removeLegacyEntities } from './legacy-cleanup';
 
 const HEARTBEAT_MS = 60_000;
 const REDISCOVER_MS = 10 * 60_000;
+const MOISTURE_CHECK_MS = 5 * 60_000;
 const SAVE_EVERY_MS = 30_000;
 const SPOOL_CACHE_MS = 5_000;
+/**
+ * Maximum prior remaining drying time (minutes) that qualifies as a normal cycle finish
+ * when transitioning to 0. Higher values (e.g. stopping an 8h cycle at 478m -> 0) indicate
+ * a cancelled cycle and must not stamp `last_dried`.
+ */
+const DRYING_FINISH_MAX_PREV_MINUTES = 15;
 /**
  * ha_creality_ws re-reads which CFS slot is feeding only every five minutes
  * unless asked, so a multi-colour print would be charged to whichever slot fed
@@ -46,11 +60,13 @@ export interface TrackerDeps {
   /** Ask ha_creality_ws to re-read which CFS slot is feeding on these printers' devices (all, if none are known). */
   refreshCfs?: (deviceIds: string[]) => Promise<void>;
   /** Evaluate pre-print filament runout risk once a print's plate/feeding tray is known. */
-  runoutCheck?: (watch: PrinterWatch, session: SessionState, spools: Spool[]) => Promise<void>;
+  runoutCheck?: (watch: PrinterWatch, session: SessionState, spools: Spool[], isCurrent?: () => boolean) => Promise<void>;
   /** Clear any active pre-print runout warning once the print ends. */
   runoutClear?: (prefix: string) => Promise<void>;
-  /** Called when an AMS 2 Pro / AMS HT drying cycle finishes (remaining time drops from >0 to 0). */
-  onDryingFinished?: (printerName: string, amsName: string, trayKeys: string[]) => Promise<void>;
+  /** Called when an AMS 2 Pro / AMS HT drying cycle finishes (remaining time counts down to 0). */
+  onDryingFinished?: (printerName: string, amsName: string, trayKeys: string[], trayEntityIds?: Array<string | null>) => Promise<void>;
+  /** Periodic background humidity evaluation for AMS/CFS/dry-box alerts when no dashboard is open. */
+  checkMoisture?: () => Promise<void>;
   source: (onChange: (touched: string[]) => void, onStatus: (connected: boolean, detail?: string) => void) => {
     states: EntityMap;
     readonly connected: boolean;
@@ -68,8 +84,8 @@ interface Open {
   savedAt: number;
   /** `milestones` of the saved state. */
   savedMilestones: string;
-  /** Fingerprint of the last runout check performed for this session. */
-  runoutCheckedKey?: string;
+  /** Fingerprints of runout checks already performed for this session. */
+  runoutCheckedKeys: Set<string>;
 }
 
 /**
@@ -95,11 +111,13 @@ export class UsageTracker {
   private dirty = new Set<string>();
   private scheduled: NodeJS.Timeout | null = null;
   private chain: Promise<void> = Promise.resolve();
+  private runoutChains = new Map<string, Promise<void>>();
   private timers: NodeJS.Timeout[] = [];
   private spoolCache: { at: number; spools: Spool[] } | null = null;
   private taggedSerials = new Set<string>();
-  /** Last observed drying remaining minutes per AMS drying entity_id (for detecting >0 → 0 finish). */
+  /** Last observed drying remaining minutes per AMS drying entity_id (for detecting finish near 0). */
   private dryingRemaining = new Map<string, number>();
+  private moistureChecking = false;
   private alertsAt = 0;
   private spoolmanDownUntil = 0;
   private stopped = false;
@@ -112,7 +130,10 @@ export class UsageTracker {
       touched => this.changed(touched),
       (connected, detail) => {
         this.detail = connected ? null : detail ?? 'disconnected';
-        if (!connected) return;
+        if (!connected) {
+          this.dryingRemaining.clear();
+          return;
+        }
         this.unchecked = new Set(this.watches.keys());
         void this.rediscover();
         void this.removeLeftovers();
@@ -126,13 +147,21 @@ export class UsageTracker {
     }
     for (const row of await prisma.printSession.findMany({ where: { endedAt: null } })) {
       const state: SessionState = JSON.parse(row.state);
-      this.open.set(row.printer, { id: row.id, state, saved: row.state, savedAt: this.deps.now(), savedMilestones: milestones(state) });
+      this.open.set(row.printer, {
+        id: row.id,
+        state,
+        saved: row.state,
+        savedAt: this.deps.now(),
+        savedMilestones: milestones(state),
+        runoutCheckedKeys: new Set(),
+      });
     }
     await this.rediscover();
     this.source.start();
     this.timers.push(setInterval(() => this.heartbeat(), HEARTBEAT_MS));
     this.timers.push(setInterval(() => this.pollCfs(), CFS_REFRESH_MS));
     this.timers.push(setInterval(() => void this.rediscover(), REDISCOVER_MS));
+    this.timers.push(setInterval(() => this.pollMoisture(), MOISTURE_CHECK_MS));
     for (const t of this.timers) t.unref?.();
   }
 
@@ -231,6 +260,20 @@ export class UsageTracker {
     if (printing.length > 0) this.refreshCfs(printing as PrinterWatch[]);
   }
 
+  /** Run background humidity evaluation when connected (fire-and-forget, non-overlapping). */
+  pollMoisture(): void {
+    if (this.stopped || !this.source.connected || !this.deps.checkMoisture || this.moistureChecking) return;
+    this.moistureChecking = true;
+    void this.deps.checkMoisture()
+      .catch(err => console.warn('[usage] Background humidity check failed:', err instanceof Error ? err.message : err))
+      .finally(() => { this.moistureChecking = false; });
+  }
+
+  /** Wait for all queued background runout checks/clears to settle (for tests). */
+  async drainRunout(): Promise<void> {
+    await Promise.all([...this.runoutChains.values()]);
+  }
+
   private refreshCfs(watches: PrinterWatch[]): void {
     if (this.stopped) return;
     const ids = watches.map(w => w.deviceId).filter((id): id is string => !!id);
@@ -286,7 +329,14 @@ export class UsageTracker {
           state,
         },
       });
-      open = { id: row.id, state: step.session, saved: state, savedAt: this.deps.now(), savedMilestones: milestones(step.session) };
+      open = {
+        id: row.id,
+        state: step.session,
+        saved: state,
+        savedAt: this.deps.now(),
+        savedMilestones: milestones(step.session),
+        runoutCheckedKeys: new Set(),
+      };
       this.open.set(prefix, open);
       await createActivityLog({
         type: 'print_started',
@@ -302,44 +352,77 @@ export class UsageTracker {
     this.maybeCheckRunout(watch, open);
   }
 
-  /** Watch AMS 2 Pro / AMS HT drying-time sensors and stamp `last_dried` when a cycle finishes (>0 → 0). */
+  /** Watch AMS 2 Pro / AMS HT / AMS 3H drying-time sensors and stamp `last_dried` when a cycle finishes near 0. */
   private checkAmsDrying(watch: PrinterWatch): void {
     if (!watch.amsDrying || watch.amsDrying.length === 0) return;
     for (const dry of watch.amsDrying) {
       const st = this.source.states.get(dry.entityId);
-      if (!st) continue;
-      const val = parseFloat(st.state);
-      if (!Number.isFinite(val) || val < 0) continue;
+      const val = parseDryingRemainingMinutes(st);
+      if (val === null) {
+        this.dryingRemaining.delete(dry.entityId);
+        continue;
+      }
       const prev = this.dryingRemaining.get(dry.entityId);
       this.dryingRemaining.set(dry.entityId, val);
-      if (prev !== undefined && prev > 0 && val === 0 && this.deps.onDryingFinished) {
-        void this.deps.onDryingFinished(watch.name, dry.amsName, dry.trayKeys)
+      if (prev !== undefined && prev > 0 && prev <= DRYING_FINISH_MAX_PREV_MINUTES && val === 0 && this.deps.onDryingFinished) {
+        const trayEntityIds = dry.trayKeys.map((k) => watch.trays.find((t) => t.key === k)?.entityId ?? null);
+        void this.deps.onDryingFinished(watch.name, dry.amsName, dry.trayKeys, trayEntityIds)
           .catch((err) => console.warn(`[usage] Failed to record drying finish for ${watch.name} ${dry.amsName}:`, err));
       }
     }
   }
 
-  /** Run the pre-print runout guard once per print when plate or active tray becomes known. */
+  /** Serialize runout checks and clears per printer without blocking the usage pass chain. */
+  private enqueueRunout(prefix: string, label: string, task: () => Promise<void>): void {
+    const prev = this.runoutChains.get(prefix) ?? Promise.resolve();
+    const next = prev
+      .then(task, task)
+      .catch((err) => console.warn(`[usage] ${label} for ${prefix} failed:`, err));
+    this.runoutChains.set(prefix, next);
+  }
+
+  /** Fetch spools directly for background runout checks so `this.spoolCache` stays isolated to `this.chain`. */
+  private async fetchSpoolsForRunout(): Promise<Spool[]> {
+    const spoolman = await this.deps.spoolman();
+    if (!spoolman) return [];
+    return spoolman.getSpools();
+  }
+
+  /** Run the pre-print runout guard when a print's plate or active tray becomes known. */
   private maybeCheckRunout(watch: PrinterWatch, open: Open): void {
     if (!this.deps.runoutCheck) return;
     let key: string | null = null;
-    if (watch.brand === 'bambu_lab' && open.state.plate && open.state.plate.grams > 0) {
-      const mark = plateMark(open.state.plate.grams, open.state.plate.trays);
-      // When the slicer gave a per-tray split, the check depends only on the plate
-      // (so tray switches mid-print never fire duplicate alerts). Include lastTray
-      // only when there is no per-tray split (e.g. AMS 3H).
-      key = open.state.plate.trays && Object.keys(open.state.plate.trays).length > 0
-        ? `bambu:${mark}`
-        : `bambu:${mark}:${open.state.lastTray ?? ''}`;
+    if (watch.brand === 'bambu_lab') {
+      const plate = open.state.plate;
+      // Gate on fresh plate or running print so stale previous-print weights during
+      // `prepare` never trigger false urgent alerts.
+      if (plate && plate.grams > 0 && (plate.fresh || open.state.runningSince !== null)) {
+        const mark = plateMark(plate.grams, plate.trays);
+        // When the slicer gave a per-tray split, the check depends only on the plate
+        // (so tray switches mid-print never fire duplicate alerts). Include lastTray
+        // only when there is no per-tray split (e.g. AMS 3H / AMS 3P).
+        key = plate.trays && Object.keys(plate.trays).length > 0
+          ? `bambu:${mark}`
+          : `bambu:${mark}:${open.state.lastTray ?? ''}`;
+      }
     } else if (watch.brand === 'creality') {
       if (open.state.lastTray) key = `creality:${open.state.lastTray}`;
       else if (watch.trays.length === 1) key = `creality:${watch.trays[0].key}`;
+      else if (watch.trays.length > 1) key = 'creality:unknown';
     }
-    if (!key || open.runoutCheckedKey === key) return;
-    open.runoutCheckedKey = key;
-    void this.spools()
-      .then((spools) => this.deps.runoutCheck?.(watch, open.state, spools))
-      .catch((err) => console.warn(`[usage] Runout check for ${watch.prefix} failed:`, err));
+    if (!key || open.runoutCheckedKeys.has(key)) return;
+    open.runoutCheckedKeys.add(key);
+
+    const sessionId = open.id;
+    const snapshot = structuredClone(open.state);
+    const isCurrent = () => !this.stopped && this.open.get(watch.prefix)?.id === sessionId;
+
+    this.enqueueRunout(watch.prefix, 'Runout check', async () => {
+      if (!isCurrent()) return;
+      const spools = await this.fetchSpoolsForRunout();
+      if (!isCurrent()) return;
+      await this.deps.runoutCheck?.(watch, snapshot, spools, isCurrent);
+    });
   }
 
   /** Save a print's state; progress alone at most every SAVE_EVERY_MS, unless `force`d. */
@@ -369,7 +452,10 @@ export class UsageTracker {
     });
     if (ended.attention) await this.addAttention(id, [ended.attention]);
     this.previous.set(watch.prefix, previousPrint(state, ended.outcome, this.deps.now()));
-    void this.deps.runoutClear?.(watch.prefix).catch((err) => console.warn(`[usage] Could not clear runout warning for ${watch.prefix}:`, err));
+    if (this.deps.runoutClear) {
+      const clear = this.deps.runoutClear;
+      this.enqueueRunout(watch.prefix, 'Runout clear', () => clear(watch.prefix));
+    }
     await this.finish(watch, id, ended.used, this.deps.now());
   }
 
@@ -446,6 +532,10 @@ export class UsageTracker {
         where: { id: open.id },
         data: { endedAt: new Date(this.deps.now()), outcome: 'abandoned', settled: true },
       });
+      if (this.deps.runoutClear) {
+        const clear = this.deps.runoutClear;
+        this.enqueueRunout(prefix, 'Runout clear', () => clear(prefix));
+      }
     }
     for (const row of await prisma.printSession.findMany({ where: { settled: false, endedAt: { not: null } } })) {
       const state: SessionState = JSON.parse(row.state);
@@ -503,7 +593,7 @@ export class UsageTracker {
     }
   }
 
-  /** Spoolman's spools, cached briefly; `fresh` for a print's final amounts, which must see the latest assignments. */
+  /** Spoolman's spools, cached briefly; `fresh` for a print's final amounts, which must see the latest assignments. Only called inside `this.chain`. */
   private async spools(client?: SpoolmanClient, fresh = false): Promise<Spool[]> {
     if (!fresh && this.spoolCache && this.deps.now() - this.spoolCache.at < SPOOL_CACHE_MS) return this.spoolCache.spools;
     const spoolman = client ?? await this.deps.spoolman();
@@ -543,6 +633,91 @@ export class UsageTracker {
       });
     }
   }
+}
+
+/** Convert an HA drying remaining-time entity state into minutes, returning null when unavailable or invalid. */
+export function parseDryingRemainingMinutes(
+  st: { state: string; attributes?: Record<string, unknown> } | undefined
+): number | null {
+  if (!st) return null;
+  const rawState = st.state.trim().toLowerCase();
+  if (!rawState || rawState === 'unavailable' || rawState === 'unknown') return null;
+  const raw = Number(rawState);
+  if (!Number.isFinite(raw) || raw < 0) return null;
+  const unit = typeof st.attributes?.unit_of_measurement === 'string'
+    ? st.attributes.unit_of_measurement.trim().toLowerCase()
+    : '';
+  if (unit === 'h' || unit === 'hr' || unit === 'hrs' || unit === 'hour' || unit === 'hours') {
+    return raw * 60;
+  }
+  if (unit === 's' || unit === 'sec' || unit === 'secs' || unit === 'second' || unit === 'seconds') {
+    return raw / 60;
+  }
+  return raw;
+}
+
+/** Runout evaluation & reconciliation handler wired into the production UsageTracker. */
+export async function runRunoutCheck(
+  watch: PrinterWatch,
+  session: SessionState,
+  spools: Spool[],
+  isCurrent?: () => boolean
+): Promise<void> {
+  const config = await getRunoutConfig();
+  if (isCurrent && !isCurrent()) return;
+  const warnings = evaluateRunoutRisk(watch, session, spools, config);
+  if (warnings.length > 0) {
+    if (isCurrent && !isCurrent()) return;
+    await reportRunoutWarnings(watch.prefix, warnings);
+  } else {
+    const active = await getActiveRunoutWarnings();
+    if (active.some((w) => w.printerPrefix === watch.prefix)) {
+      await clearRunoutWarnings(watch.prefix);
+    }
+  }
+}
+
+/** Stamp `extra.last_dried` on all active spools loaded in an AMS that finished drying. */
+export async function recordAmsDryingFinished(
+  spoolman: SpoolmanClient,
+  printerName: string,
+  amsName: string,
+  trayKeys: string[],
+  trayEntityIds: Array<string | null> = []
+): Promise<number[]> {
+  const spools = (await spoolman.getSpools()).filter((s) => !s.archived);
+  const matched = new Map<number, Spool>();
+  for (let i = 0; i < trayKeys.length; i++) {
+    const key = trayKeys[i];
+    const entityId = trayEntityIds[i] ?? null;
+    for (const spool of assignedSpools(spools, key, entityId)) {
+      matched.set(spool.id, spool);
+    }
+  }
+  if (matched.size === 0) return [];
+
+  await spoolman.ensureLastDriedFieldExist();
+  const driedAt = new Date().toISOString();
+  const stamped: number[] = [];
+  for (const spool of matched.values()) {
+    try {
+      await spoolman.markSpoolDried(spool.id, driedAt);
+      stamped.push(spool.id);
+    } catch (err) {
+      console.warn(
+        `[usage] Failed to stamp last_dried on spool #${spool.id} after ${printerName} ${amsName} drying:`,
+        err
+      );
+    }
+  }
+  if (stamped.length > 0) {
+    await createActivityLog({
+      type: 'spool_dried',
+      message: `${printerName} ${amsName} finished drying. Updated Last Dried date on spool(s) ${stamped.map((id) => `#${id}`).join(', ')}.`,
+      details: { printerName, amsName, spoolIds: stamped, driedAt, source: 'ams_drying' },
+    });
+  }
+  return stamped;
 }
 
 function previousPrint(state: SessionState, outcome: Outcome | null, endedAt: number): PreviousPrint {
@@ -586,37 +761,17 @@ export async function startUsageTracker(): Promise<void> {
     refreshCfs: async deviceIds => {
       await (await HomeAssistantClient.fromConnection())?.callService('ha_creality_ws', 'request_cfs_info', deviceIds.length > 0 ? { device_id: deviceIds } : {});
     },
-    runoutCheck: async (watch, session, spools) => {
-      const config = await getRunoutConfig();
-      const warnings = evaluateRunoutRisk(watch, session, spools, config);
-      if (warnings.length > 0) {
-        await reportRunoutWarnings(watch.prefix, warnings);
-      }
-    },
+    runoutCheck: runRunoutCheck,
     runoutClear: async prefix => {
       await clearRunoutWarnings(prefix);
     },
-    onDryingFinished: async (printerName, amsName, trayKeys) => {
+    onDryingFinished: async (printerName, amsName, trayKeys, trayEntityIds) => {
       const spoolman = await spoolmanClient();
       if (!spoolman) return;
-      const spools = await spoolman.getSpools();
-      const keySet = new Set(trayKeys.map((k) => JSON.stringify(k)));
-      const driedAt = new Date().toISOString();
-      const stamped: number[] = [];
-      for (const spool of spools) {
-        if (spool.archived) continue;
-        const active = spool.extra?.['active_tray'];
-        if (!active || !keySet.has(active)) continue;
-        await spoolman.markSpoolDried(spool.id, driedAt);
-        stamped.push(spool.id);
-      }
-      if (stamped.length > 0) {
-        await createActivityLog({
-          type: 'spool_dried',
-          message: `${printerName} ${amsName} finished drying. Updated Last Dried date on spool(s) ${stamped.map((id) => `#${id}`).join(', ')}.`,
-          details: { printerName, amsName, spoolIds: stamped, driedAt, source: 'ams_drying' },
-        });
-      }
+      await recordAmsDryingFinished(spoolman, printerName, amsName, trayKeys, trayEntityIds);
+    },
+    checkMoisture: async () => {
+      await checkBackgroundHumidityAlerts();
     },
     source: (onChange, onStatus) => new EntitySubscription({
       connect: async () => {

@@ -14,6 +14,7 @@ import { baseMaterialToken, normalizeHexColor } from '@/lib/tray-mismatch';
 import { createActivityLog } from '@/lib/activity-log';
 import { spoolEvents, RUNOUT_WARNING_UPDATED } from '@/lib/events';
 import { dispatchNotification, dismissPersistentNotification } from '@/lib/notifications';
+import { processGlobal } from '@/lib/process-global';
 
 export interface RunoutGuardConfig {
   enabled: boolean;
@@ -56,16 +57,14 @@ export const DEFAULT_RUNOUT_CONFIG: RunoutGuardConfig = {
 };
 
 export function normalizeRunoutConfig(raw: unknown): RunoutGuardConfig {
-  if (!raw || typeof raw !== 'object') return { ...DEFAULT_RUNOUT_CONFIG };
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { ...DEFAULT_RUNOUT_CONFIG };
   const obj = raw as Record<string, unknown>;
   const enabled = typeof obj.enabled === 'boolean' ? obj.enabled : DEFAULT_RUNOUT_CONFIG.enabled;
-  const margin = Number(obj.safetyMarginPercent);
-  const safetyMarginPercent = Number.isFinite(margin)
-    ? Math.min(50, Math.max(0, Math.round(margin)))
+  const safetyMarginPercent = typeof obj.safetyMarginPercent === 'number' && Number.isFinite(obj.safetyMarginPercent)
+    ? Math.min(50, Math.max(0, Math.round(obj.safetyMarginPercent)))
     : DEFAULT_RUNOUT_CONFIG.safetyMarginPercent;
-  const floor = Number(obj.crealityMinGrams);
-  const crealityMinGrams = Number.isFinite(floor)
-    ? Math.min(2000, Math.max(0, Math.round(floor)))
+  const crealityMinGrams = typeof obj.crealityMinGrams === 'number' && Number.isFinite(obj.crealityMinGrams)
+    ? Math.min(2000, Math.max(0, Math.round(obj.crealityMinGrams)))
     : DEFAULT_RUNOUT_CONFIG.crealityMinGrams;
   return { enabled, safetyMarginPercent, crealityMinGrams };
 }
@@ -155,12 +154,19 @@ export function evaluateRunoutRisk(
 ): RunoutWarning[] {
   if (!config.enabled) return [];
 
-  // Map trayKey -> assigned active spool
-  const traySpool = new Map<string, Spool>();
+  // Resolve each watched tray by unique_id (`tray.key`), falling back to pre-migration
+  // `tray.entityId` when no spool is assigned under the unique_id (matching ledger.ts).
+  const rawSpoolByKey = new Map<string, Spool>();
   for (const spool of spools) {
     if (spool.archived) continue;
     const key = activeTrayKey(spool);
-    if (key) traySpool.set(key, spool);
+    if (key && !rawSpoolByKey.has(key)) rawSpoolByKey.set(key, spool);
+  }
+  const traySpool = new Map<string, Spool>();
+  for (const tray of watch.trays) {
+    const matched = rawSpoolByKey.get(tray.key)
+      ?? (tray.entityId ? rawSpoolByKey.get(tray.entityId) : undefined);
+    if (matched) traySpool.set(tray.key, matched);
   }
 
   const trayMeta = new Map(watch.trays.map((t) => [t.key, t]));
@@ -171,19 +177,33 @@ export function evaluateRunoutRisk(
     const plate = session.plate;
     if (!plate || plate.grams <= 0) return [];
 
-    // Build per-tray slicer requirements
+    // Power-loss resumed Bambu prints only owe the remaining share of the plate.
+    const resumedPct = session.resumedFrom ?? 0;
+    let remainingShare = 1;
+    if (resumedPct > 0) {
+      const from = session.printingFrom ?? 0;
+      const resumedShare = resumedPct >= 100
+        ? 1
+        : from >= 100
+          ? 0
+          : Math.max(0, resumedPct - from) / (100 - from);
+      remainingShare = Math.max(0, 1 - resumedShare);
+    }
+    if (remainingShare <= 0) return [];
+
+    // Build per-tray slicer requirements (scaled for resumed prints)
     const neededByTray = new Map<string, number>();
     if (plate.trays && Object.keys(plate.trays).length > 0) {
       for (const [key, grams] of Object.entries(plate.trays)) {
-        if (grams > 0) neededByTray.set(key, grams);
+        if (grams > 0) neededByTray.set(key, grams * remainingShare);
       }
     } else if (session.lastTray) {
-      neededByTray.set(session.lastTray, plate.grams);
+      neededByTray.set(session.lastTray, plate.grams * remainingShare);
     } else {
       // Single assigned tray fallback when feeding tray isn't reported yet
       const assignedTrays = watch.trays.filter((t) => traySpool.has(t.key));
       if (assignedTrays.length === 1) {
-        neededByTray.set(assignedTrays[0].key, plate.grams);
+        neededByTray.set(assignedTrays[0].key, plate.grams * remainingShare);
       }
     }
 
@@ -191,15 +211,18 @@ export function evaluateRunoutRisk(
 
     const factor = 1 + config.safetyMarginPercent / 100;
 
-    // Pre-compute each non-external tray's spare weight beyond its own need in this print
-    const spareForKey = (key: string): number => {
-      const spool = traySpool.get(key);
-      if (!spool) return 0;
-      const ownSlicer = neededByTray.get(key) ?? 0;
-      const ownUsed = session.used[key] ?? 0;
+    // Pre-compute each non-external tray's mutable spare weight beyond its own need
+    // in this print so backup spools cannot be double-counted across multiple short trays.
+    const remainingSpare = new Map<string, number>();
+    for (const tray of watch.trays) {
+      if (tray.external) continue;
+      const spool = traySpool.get(tray.key);
+      if (!spool) continue;
+      const ownSlicer = neededByTray.get(tray.key) ?? 0;
+      const ownUsed = session.used[tray.key] ?? 0;
       const ownRemainingNeed = Math.max(0, ownSlicer * factor - ownUsed);
-      return Math.max(0, spool.remaining_weight - ownRemainingNeed);
-    };
+      remainingSpare.set(tray.key, Math.max(0, spool.remaining_weight - ownRemainingNeed));
+    }
 
     for (const [trayKey, slicerGrams] of neededByTray) {
       const spool = traySpool.get(trayKey);
@@ -210,20 +233,26 @@ export function evaluateRunoutRisk(
       const remainingNeeded = Math.max(0, neededWithMargin - alreadyUsed);
       const remaining = Math.max(0, spool.remaining_weight);
 
-      if (remaining >= remainingNeeded) continue;
+      if (remaining + 1e-6 >= remainingNeeded) continue;
 
-      // Check for matching backup spools in other non-external trays on the same printer
+      // Consume matching backup spools in other non-external trays on the same printer
       let backupGrams = 0;
+      let stillNeeded = remainingNeeded - remaining;
       if (!meta?.external) {
         for (const other of watch.trays) {
-          if (other.external || other.key === trayKey) continue;
+          if (other.external || other.key === trayKey || stillNeeded <= 1e-6) continue;
+          const spare = remainingSpare.get(other.key) ?? 0;
+          if (spare <= 0) continue;
           const candidate = traySpool.get(other.key);
           if (!candidate || !spoolsMatchForBackup(spool, candidate)) continue;
-          backupGrams += spareForKey(other.key);
+          const take = Math.min(spare, stillNeeded);
+          backupGrams += take;
+          stillNeeded -= take;
+          remainingSpare.set(other.key, spare - take);
         }
       }
 
-      if (remaining + backupGrams >= remainingNeeded) continue;
+      if (remaining + backupGrams + 1e-6 >= remainingNeeded) continue;
 
       warnings.push({
         printerPrefix: watch.prefix,
@@ -306,12 +335,12 @@ export function formatRunoutMessage(warnings: RunoutWarning[]): { title: string;
   const jobSuffix = first.jobName ? ` ("${first.jobName}")` : '';
   const title = `Low Filament for Print: ${first.printerName}`;
   const lines = warnings.map((w) => {
+    const backupNote = w.backupGrams > 0 ? ` (+${w.backupGrams}g backup)` : '';
+    const noBackup = w.backupGrams === 0 ? ' No matching backup spool.' : '';
     if (w.reason === 'insufficient_for_print') {
-      const backupNote = w.backupGrams > 0 ? ` (+${w.backupGrams}g backup)` : '';
-      const noBackup = w.backupGrams === 0 ? ' No matching backup spool.' : '';
       return `${w.trayLabel} (${w.spoolName} #${w.spoolId}): ${w.remainingGrams}g left${backupNote}, needs ${w.neededGrams}g.${noBackup}`;
     }
-    return `${w.trayLabel} (${w.spoolName} #${w.spoolId}): ${w.remainingGrams}g left (minimum ${w.neededGrams}g). No matching backup spool.`;
+    return `${w.trayLabel} (${w.spoolName} #${w.spoolId}): ${w.remainingGrams}g left${backupNote} (minimum ${w.neededGrams}g).${noBackup}`;
   });
   return {
     title,
@@ -319,46 +348,94 @@ export function formatRunoutMessage(warnings: RunoutWarning[]): { title: string;
   };
 }
 
+// Serialize all mutations to the shared `active_runout_warnings` Settings JSON blob
+// across usage tracker hooks and API route handlers.
+const runoutChain = processGlobal('runout', () => ({ tail: Promise.resolve() as Promise<unknown> }));
+
+function withRunoutLock<T>(fn: () => Promise<T>): Promise<T> {
+  const next = runoutChain.tail.then(fn, fn);
+  runoutChain.tail = next.catch(() => {});
+  return next;
+}
+
+function warningIdentity(w: Pick<RunoutWarning, 'printerPrefix' | 'trayKey' | 'spoolId'>): string {
+  return `${w.printerPrefix}:${w.trayKey}:${w.spoolId}`;
+}
+
 /**
  * Record active runout warnings for a printer and dispatch notifications.
- * Replaces any prior warnings for that printer prefix.
+ * Replaces any prior warnings for that printer prefix. Deduplicates notifications
+ * against already-active warnings for the same `(printerPrefix, trayKey, spoolId)`.
  */
-export async function reportRunoutWarnings(printerPrefix: string, warnings: RunoutWarning[]): Promise<void> {
-  const existing = await getActiveRunoutWarnings();
-  const others = existing.filter((w) => w.printerPrefix !== printerPrefix);
-  const next = [...others, ...warnings];
-  await saveActiveRunoutWarnings(next);
-  spoolEvents.emit(RUNOUT_WARNING_UPDATED, next);
+export function reportRunoutWarnings(printerPrefix: string, warnings: RunoutWarning[]): Promise<void> {
+  return withRunoutLock(async () => {
+    const existing = await getActiveRunoutWarnings();
+    const priorForPrinter = existing.filter((w) => w.printerPrefix === printerPrefix);
+    const others = existing.filter((w) => w.printerPrefix !== printerPrefix);
+    const next = [...others, ...warnings];
 
-  if (warnings.length === 0) {
-    await dismissPersistentNotification(notificationIdForPrinter(printerPrefix));
-    return;
-  }
+    const priorIds = new Set(priorForPrinter.map(warningIdentity));
+    const newlyWarned = warnings.filter((w) => !priorIds.has(warningIdentity(w)));
 
-  const { title, message } = formatRunoutMessage(warnings);
-  await dispatchNotification({
-    id: notificationIdForPrinter(printerPrefix),
-    title,
-    message,
-    severity: 'urgent',
-    category: 'runout_warning',
-    details: { printerPrefix, warnings },
-  });
+    await saveActiveRunoutWarnings(next);
+    spoolEvents.emit(RUNOUT_WARNING_UPDATED, next);
 
-  await createActivityLog({
-    type: 'runout_warning',
-    message: `${title}. ${warnings.map((w) => `${w.trayLabel}: ${w.remainingGrams}g left, needs ${w.neededGrams}g`).join('; ')}`,
-    details: { printerPrefix, warnings },
+    if (warnings.length === 0) {
+      if (priorForPrinter.length > 0) {
+        await dismissPersistentNotification(notificationIdForPrinter(printerPrefix));
+      }
+      return;
+    }
+
+    if (newlyWarned.length === 0) {
+      return;
+    }
+
+    const { title, message } = formatRunoutMessage(warnings);
+    await dispatchNotification({
+      id: notificationIdForPrinter(printerPrefix),
+      title,
+      message,
+      severity: 'urgent',
+      category: 'runout_warning',
+      details: { printerPrefix, warnings },
+    });
+
+    await createActivityLog({
+      type: 'runout_warning',
+      message: `${title}. ${newlyWarned.map((w) => (
+        w.reason === 'below_creality_floor'
+          ? `${w.trayLabel}: ${w.remainingGrams}g left (minimum ${w.neededGrams}g)`
+          : `${w.trayLabel}: ${w.remainingGrams}g left, needs ${w.neededGrams}g`
+      )).join('; ')}`,
+      details: { printerPrefix, warnings: newlyWarned },
+    });
   });
 }
 
 /** Clear active runout warnings for a printer once its print finishes or is cancelled. */
-export async function clearRunoutWarnings(printerPrefix: string): Promise<void> {
-  const existing = await getActiveRunoutWarnings();
-  const remaining = existing.filter((w) => w.printerPrefix !== printerPrefix);
-  if (remaining.length !== existing.length) {
-    await saveActiveRunoutWarnings(remaining);
-    spoolEvents.emit(RUNOUT_WARNING_UPDATED, remaining);
-  }
-  await dismissPersistentNotification(notificationIdForPrinter(printerPrefix));
+export function clearRunoutWarnings(printerPrefix: string): Promise<void> {
+  return withRunoutLock(async () => {
+    const existing = await getActiveRunoutWarnings();
+    const remaining = existing.filter((w) => w.printerPrefix !== printerPrefix);
+    if (remaining.length !== existing.length) {
+      await saveActiveRunoutWarnings(remaining);
+      spoolEvents.emit(RUNOUT_WARNING_UPDATED, remaining);
+    }
+    await dismissPersistentNotification(notificationIdForPrinter(printerPrefix));
+  });
+}
+
+/** Clear all active runout warnings across all printers (e.g. when Runout Guard is disabled). */
+export function clearAllRunoutWarnings(): Promise<void> {
+  return withRunoutLock(async () => {
+    const existing = await getActiveRunoutWarnings();
+    if (existing.length === 0) return;
+    const prefixes = [...new Set(existing.map((w) => w.printerPrefix))];
+    await saveActiveRunoutWarnings([]);
+    spoolEvents.emit(RUNOUT_WARNING_UPDATED, []);
+    for (const prefix of prefixes) {
+      await dismissPersistentNotification(notificationIdForPrinter(prefix));
+    }
+  });
 }

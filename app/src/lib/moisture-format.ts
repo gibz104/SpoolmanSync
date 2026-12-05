@@ -23,7 +23,7 @@ export interface SpoolMoistureWarning {
 
 export interface UnitMoistureSummary {
   level: MoistureLevel;
-  /** Human-readable humidity display (e.g. "22%" or "Dry (5/5)"). */
+  /** Human-readable humidity display (e.g. "22%" or "Dry (1/5)"). */
   humidityLabel?: string;
   /** Effective humidity % used for comparisons (exact % or mapped from Bambu 1-5 index). */
   effectiveHumidityPercent?: number;

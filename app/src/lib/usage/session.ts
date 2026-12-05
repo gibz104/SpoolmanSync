@@ -526,6 +526,9 @@ function advanceCreality(watch: PrinterWatch, map: EntityMap, cur: SessionState 
   if (reading !== null) {
     countReading(s, reading, statusEntity!.lastUpdated, prev?.counter, status in CREALITY_END, cm => allocate(s!, cm, watch, map));
   }
+  if (!NO_STATUS.has(status) && status !== 'idle' && !(status in CREALITY_END)) {
+    noteFeeding(s, watch, map);
+  }
 
   const outcome = CREALITY_END[status];
   if (outcome) return { session: null, started, ended: end(s, outcome, s.used) };

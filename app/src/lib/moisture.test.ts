@@ -1,11 +1,20 @@
-import { describe, it, expect } from 'vitest';
+import './usage/test-fixtures';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
+import prisma from '@/lib/db';
 import {
   evaluateUnitMoisture,
   formatDriedAgo,
+  getActiveHumidityAlerts,
+  HUMIDITY_COOLDOWN_MS,
   maxSafeHumidityForMaterial,
   normalizeMoistureConfig,
   parseLastDried,
+  resetHumidityCooldown,
+  saveMoistureConfig,
+  syncHumidityAlerts,
+  type EnrichedPrinterForMoisture,
 } from './moisture';
+import { spoolEvents, HUMIDITY_ALERT_UPDATED } from '@/lib/events';
 import type { Spool } from './api/spoolman';
 
 function makeSpool(id: number, material: string, lastDried?: string): Spool {
@@ -108,5 +117,187 @@ describe('parseLastDried & formatDriedAgo', () => {
       enabled: false,
       overrideMaxHumidity: null,
     });
+    expect(normalizeMoistureConfig([])).toEqual({ enabled: false, overrideMaxHumidity: null });
+    expect(normalizeMoistureConfig({ enabled: true, overrideMaxHumidity: '30' })).toEqual({
+      enabled: true,
+      overrideMaxHumidity: null,
+    });
+  });
+});
+
+describe('syncHumidityAlerts serialization, hysteresis, cooldown, missing sensor & live updates', () => {
+  beforeEach(async () => {
+    await prisma.settings.deleteMany();
+    await prisma.activityLog.deleteMany();
+    resetHumidityCooldown();
+    await saveMoistureConfig({ enabled: true, overrideMaxHumidity: null });
+  });
+
+  function makePrinter(
+    rh: number | null,
+    spools: Spool[],
+    opts: { sensorMissing?: boolean; overrideMax?: number | null } = {}
+  ): EnrichedPrinterForMoisture {
+    const assignedTrays = spools.map((spool, idx) => ({ trayKey: `k2_slot_${idx + 1}`, spool }));
+    const moisture = rh === null
+      ? null
+      : evaluateUnitMoisture({ humidity_percent: rh }, assignedTrays, opts.overrideMax);
+    return {
+      name: 'K2 Plus',
+      prefix: 'k2',
+      ams_units: [
+        {
+          entity_id: 'sensor.k2_cfs_box_1_humidity',
+          name: 'CFS Box 1',
+          ams_number: 1,
+          trays: assignedTrays.map((t, idx) => ({
+            entity_id: `sensor.${t.trayKey}`,
+            unique_id: t.trayKey,
+            tray_number: idx + 1,
+          })),
+          moisture,
+          assignedTrays,
+          sensorMissing: opts.sensorMissing ?? (rh === null),
+        },
+      ],
+    };
+  }
+
+  it('serializes concurrent polls and persists alerts before dispatching notifications', async () => {
+    const petg = makeSpool(2, 'PETG');
+    const printer = makePrinter(40, [petg]);
+    let savedBeforeDispatch = false;
+    let releaseFirst!: () => void;
+    const gate = new Promise<void>((resolve) => { releaseFirst = resolve; });
+
+    const dispatch = vi.fn().mockImplementation(async () => {
+      const persisted = await getActiveHumidityAlerts();
+      savedBeforeDispatch = persisted.length === 1 && persisted[0].humidityLabel === '40%';
+      await gate;
+      return [{ channel: 'ha:persistent', ok: true }];
+    });
+    const dismiss = vi.fn().mockResolvedValue(undefined);
+
+    const p1 = syncHumidityAlerts([printer], { now: 1_000, dispatch, dismiss });
+    const p2 = syncHumidityAlerts([printer], { now: 1_500, dispatch, dismiss });
+
+    // Wait briefly for p1 to enter dispatch, then release
+    await vi.waitFor(() => expect(dispatch).toHaveBeenCalledTimes(1));
+    expect(savedBeforeDispatch).toBe(true);
+    releaseFirst();
+
+    await Promise.all([p1, p2]);
+    // Second concurrent poll sees persisted alert from first poll -> zero duplicate notifications!
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    expect(await prisma.activityLog.count({ where: { type: 'high_humidity_alert' } })).toBe(1);
+  });
+
+  it('applies 3% clear hysteresis band, updates live banner content without re-notifying, and clears at <= limit - 3', async () => {
+    const petg = makeSpool(2, 'PETG'); // max 35%
+    const dispatch = vi.fn().mockResolvedValue([]);
+    const dismiss = vi.fn().mockResolvedValue(undefined);
+    const emitted: unknown[] = [];
+    const off = spoolEvents.on(HUMIDITY_ALERT_UPDATED, (data) => emitted.push(data));
+
+    try {
+      // 36% (> 35%): triggers alert + notification
+      let active = await syncHumidityAlerts([makePrinter(36, [petg])], { now: 10_000, dispatch, dismiss });
+      expect(active).toHaveLength(1);
+      expect(active[0].humidityLabel).toBe('36%');
+      expect(dispatch).toHaveBeenCalledTimes(1);
+      expect(emitted).toHaveLength(1);
+
+      // Rises to 48%: updates stored alert and emits live banner event, NO duplicate push notification
+      active = await syncHumidityAlerts([makePrinter(48, [petg])], { now: 20_000, dispatch, dismiss });
+      expect(active).toHaveLength(1);
+      expect(active[0].humidityLabel).toBe('48%');
+      expect(dispatch).toHaveBeenCalledTimes(1);
+      expect(emitted).toHaveLength(2);
+      expect((await getActiveHumidityAlerts())[0].humidityLabel).toBe('48%');
+
+      // Drops to 33% (> 35 - 3 = 32): stays active under hysteresis, updates label to 33%
+      active = await syncHumidityAlerts([makePrinter(33, [petg])], { now: 30_000, dispatch, dismiss });
+      expect(active).toHaveLength(1);
+      expect(active[0].humidityLabel).toBe('33%');
+      expect(dismiss).not.toHaveBeenCalled();
+
+      // Drops to 32% (<= 35 - 3): resolves and dismisses HA notification
+      active = await syncHumidityAlerts([makePrinter(32, [petg])], { now: 40_000, dispatch, dismiss });
+      expect(active).toHaveLength(0);
+      expect(dismiss).toHaveBeenCalledTimes(1);
+      expect(await getActiveHumidityAlerts()).toEqual([]);
+    } finally {
+      off();
+    }
+  });
+
+  it('clears hysteresis alert immediately when the affected spool is removed', async () => {
+    const petg = makeSpool(2, 'PETG');
+    const pla = makeSpool(1, 'PLA');
+    const dispatch = vi.fn().mockResolvedValue([]);
+    const dismiss = vi.fn().mockResolvedValue(undefined);
+
+    await syncHumidityAlerts([makePrinter(38, [petg, pla])], { now: 10_000, dispatch, dismiss });
+    expect(await getActiveHumidityAlerts()).toHaveLength(1);
+
+    // Humidity still 34% (within PETG hysteresis band), but PETG spool was removed (only PLA left)
+    const active = await syncHumidityAlerts([makePrinter(34, [pla])], { now: 20_000, dispatch, dismiss });
+    expect(active).toHaveLength(0);
+    expect(dismiss).toHaveBeenCalledTimes(1);
+  });
+
+  it('preserves active alert when sensor reading is temporarily missing/unavailable', async () => {
+    const petg = makeSpool(2, 'PETG');
+    const dispatch = vi.fn().mockResolvedValue([]);
+    const dismiss = vi.fn().mockResolvedValue(undefined);
+
+    await syncHumidityAlerts([makePrinter(40, [petg])], { now: 10_000, dispatch, dismiss });
+    expect(dispatch).toHaveBeenCalledTimes(1);
+
+    // Sensor temporarily unavailable -> alert is preserved (no dismiss, no re-notify when back!)
+    const duringOutage = await syncHumidityAlerts([makePrinter(null, [petg], { sensorMissing: true })], {
+      now: 20_000,
+      dispatch,
+      dismiss,
+    });
+    expect(duringOutage).toHaveLength(1);
+    expect(dismiss).not.toHaveBeenCalled();
+
+    // Sensor returns at 40% -> already active, no duplicate notification!
+    const afterOutage = await syncHumidityAlerts([makePrinter(40, [petg])], { now: 30_000, dispatch, dismiss });
+    expect(afterOutage).toHaveLength(1);
+    expect(dispatch).toHaveBeenCalledTimes(1);
+  });
+
+  it('enforces 6-hour per-unitKey notification cooldown across resolve/re-trigger flaps', async () => {
+    const petg = makeSpool(2, 'PETG');
+    const dispatch = vi.fn().mockResolvedValue([]);
+    const dismiss = vi.fn().mockResolvedValue(undefined);
+
+    const t0 = 1_000_000;
+    await syncHumidityAlerts([makePrinter(40, [petg])], { now: t0, dispatch, dismiss });
+    expect(dispatch).toHaveBeenCalledTimes(1);
+
+    // Resolve fully at 30%
+    await syncHumidityAlerts([makePrinter(30, [petg])], { now: t0 + 60_000, dispatch, dismiss });
+    expect(await getActiveHumidityAlerts()).toHaveLength(0);
+
+    // Spike again 1 hour later (within 6h cooldown): banner updates, notification suppressed!
+    const activeWithinCooldown = await syncHumidityAlerts([makePrinter(42, [petg])], {
+      now: t0 + 60 * 60 * 1000,
+      dispatch,
+      dismiss,
+    });
+    expect(activeWithinCooldown).toHaveLength(1);
+    expect(dispatch).toHaveBeenCalledTimes(1);
+
+    // Resolve and spike again after 6 hours -> notification fires again!
+    await syncHumidityAlerts([makePrinter(30, [petg])], { now: t0 + HUMIDITY_COOLDOWN_MS, dispatch, dismiss });
+    await syncHumidityAlerts([makePrinter(44, [petg])], {
+      now: t0 + HUMIDITY_COOLDOWN_MS + 1_000,
+      dispatch,
+      dismiss,
+    });
+    expect(dispatch).toHaveBeenCalledTimes(2);
   });
 });

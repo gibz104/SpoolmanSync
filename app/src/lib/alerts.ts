@@ -53,7 +53,13 @@ export async function getAlertConfig(): Promise<AlertConfig> {
   const setting = await prisma.settings.findUnique({ where: { key: SETTINGS_KEY_CONFIG } });
   if (!setting) return DEFAULT_CONFIG;
   try {
-    return { ...DEFAULT_CONFIG, ...JSON.parse(setting.value) };
+    const parsed = JSON.parse(setting.value);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return DEFAULT_CONFIG;
+    const merged: AlertConfig = { ...DEFAULT_CONFIG, ...parsed };
+    if (typeof merged.thresholdValue !== 'number' || !Number.isFinite(merged.thresholdValue) || merged.thresholdValue < 0) {
+      merged.thresholdValue = DEFAULT_CONFIG.thresholdValue;
+    }
+    return merged;
   } catch {
     return DEFAULT_CONFIG;
   }

@@ -7,12 +7,15 @@
  * moisture sensitivity of the spools currently loaded in that unit.
  */
 import prisma from '@/lib/db';
-import type { HAAMS, HAAMSEnvironment, HAPrinter } from '@/lib/api/homeassistant';
-import type { Spool } from '@/lib/api/spoolman';
+import { HomeAssistantClient, type HAAMS, type HAAMSEnvironment, type HAPrinter, type HAState } from '@/lib/api/homeassistant';
+import { SpoolmanClient, type Spool } from '@/lib/api/spoolman';
 import { baseMaterialToken } from '@/lib/tray-mismatch';
 import { createActivityLog } from '@/lib/activity-log';
 import { spoolEvents, HUMIDITY_ALERT_UPDATED } from '@/lib/events';
 import { dispatchNotification, dismissPersistentNotification } from '@/lib/notifications';
+import { processGlobal } from '@/lib/process-global';
+import { filterHiddenPrinters } from '@/lib/hidden-printers';
+import { getVirtualPrinters, virtualPrintersToHAPrinters } from '@/lib/virtual-printers';
 import {
   formatDriedAgo,
   parseLastDried,
@@ -35,6 +38,10 @@ export type {
 export const MOISTURE_CONFIG_KEY = 'moisture_alert_config';
 export const ACTIVE_HUMIDITY_ALERTS_KEY = 'active_humidity_alerts';
 const HA_HUMIDITY_NOTIFICATION_PREFIX = 'spoolmansync_humidity_';
+/** Clear hysteresis band (% RH): an active alert stays active until humidity drops to <= limit - 3%. */
+export const HUMIDITY_HYSTERESIS_PERCENT = 3;
+/** Minimum interval between notifications for the same unitKey (6 hours). */
+export const HUMIDITY_COOLDOWN_MS = 6 * 60 * 60 * 1000;
 
 export const DEFAULT_MOISTURE_CONFIG: MoistureAlertConfig = {
   enabled: false,
@@ -87,14 +94,13 @@ const BAMBU_INDEX_MAP: Record<number, { approxPercent: number; label: string; le
 };
 
 export function normalizeMoistureConfig(raw: unknown): MoistureAlertConfig {
-  if (!raw || typeof raw !== 'object') return { ...DEFAULT_MOISTURE_CONFIG };
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { ...DEFAULT_MOISTURE_CONFIG };
   const obj = raw as Record<string, unknown>;
   const enabled = typeof obj.enabled === 'boolean' ? obj.enabled : DEFAULT_MOISTURE_CONFIG.enabled;
   let overrideMaxHumidity: number | null = null;
-  if (obj.overrideMaxHumidity !== null && obj.overrideMaxHumidity !== undefined && obj.overrideMaxHumidity !== '') {
-    const n = Number(obj.overrideMaxHumidity);
-    if (Number.isFinite(n) && n >= 5 && n <= 95) {
-      overrideMaxHumidity = Math.round(n);
+  if (typeof obj.overrideMaxHumidity === 'number' && Number.isFinite(obj.overrideMaxHumidity)) {
+    if (obj.overrideMaxHumidity >= 5 && obj.overrideMaxHumidity <= 95) {
+      overrideMaxHumidity = Math.round(obj.overrideMaxHumidity);
     }
   }
   return { enabled, overrideMaxHumidity };
@@ -222,46 +228,200 @@ function sanitizeUnitId(unitKey: string): string {
   return unitKey.replace(/[^a-z0-9_]/gi, '_').toLowerCase();
 }
 
+export type EnrichedUnitForMoisture = HAAMS & {
+  moisture?: UnitMoistureSummary | null;
+  /** Optional currently assigned trays in this unit, used for hysteresis spool-removal checks. */
+  assignedTrays?: Array<{ trayKey: string; spool: Spool }>;
+  /**
+   * True when this unit has a humidity sensor whose reading is temporarily unavailable/missing.
+   * False when the unit has no configured humidity sensor.
+   */
+  sensorMissing?: boolean;
+};
+
+/** Type-narrowing helper for hydrating real and virtual printer units with moisture evaluation. */
+export type EnrichedPrinterForMoisture = Pick<HAPrinter, 'name' | 'prefix'> & {
+  ams_units: EnrichedUnitForMoisture[];
+};
+
+export interface SyncHumidityOptions {
+  now?: number;
+  dispatch?: typeof dispatchNotification;
+  dismiss?: typeof dismissPersistentNotification;
+}
+
+// Serialize all humidity alert syncs across GET /api/printers, background timer,
+// and Settings disable calls so concurrent polls never clobber or duplicate alerts.
+const moistureChain = processGlobal('moisture', () => ({ tail: Promise.resolve() as Promise<unknown> }));
+const humidityCooldown = () => processGlobal('humidity_cooldown', () => new Map<string, number>());
+
+/** Clear per-unit notification cooldown timestamps (primarily for tests). */
+export function resetHumidityCooldown(): void {
+  humidityCooldown().clear();
+}
+
+function alertContentSignature(alerts: ActiveHumidityAlert[]): string {
+  return JSON.stringify(
+    alerts.map((a) => ({
+      unitKey: a.unitKey,
+      printerName: a.printerName,
+      unitName: a.unitName,
+      humidityLabel: a.humidityLabel,
+      effectiveHumidityPercent: a.effectiveHumidityPercent,
+      affectedSpools: a.affectedSpools.map((s) => ({
+        trayKey: s.trayKey,
+        spoolId: s.spoolId,
+        spoolName: s.spoolName,
+        material: s.material,
+        maxHumidityPercent: s.maxHumidityPercent,
+      })),
+    }))
+  );
+}
+
+function extractLoadedSpools(unit: EnrichedUnitForMoisture): Map<number, { trayKey: string; spool: Spool }> | null {
+  if (unit.assignedTrays !== undefined) {
+    const map = new Map<number, { trayKey: string; spool: Spool }>();
+    for (const item of unit.assignedTrays) {
+      if (!item.spool.archived) map.set(item.spool.id, item);
+    }
+    return map;
+  }
+  const hasTrayAssignmentMeta = unit.trays.some(
+    (t) => 'assigned_spool' in (t as unknown as Record<string, unknown>)
+  );
+  if (hasTrayAssignmentMeta) {
+    const map = new Map<number, { trayKey: string; spool: Spool }>();
+    for (const tray of unit.trays) {
+      const assigned = (tray as unknown as { assigned_spool?: Spool }).assigned_spool;
+      if (assigned && !assigned.archived) {
+        map.set(assigned.id, { trayKey: tray.unique_id || tray.entity_id, spool: assigned });
+      }
+    }
+    return map;
+  }
+  return null;
+}
+
 /**
  * Diff evaluated unit moisture summaries against stored high-humidity alerts,
- * sending notifications on newly wet units and dismissing resolved ones.
+ * sending notifications on newly wet units (with hysteresis & cooldown) and
+ * dismissing resolved ones. Serialized process-wide to prevent concurrent poll races.
  */
-export async function syncHumidityAlerts(
-  printers: Array<{
-    name: string;
-    prefix: string;
-    ams_units: Array<HAAMS & { moisture?: UnitMoistureSummary | null }>;
-  }>
+export function syncHumidityAlerts(
+  printers: EnrichedPrinterForMoisture[],
+  options: SyncHumidityOptions = {}
+): Promise<ActiveHumidityAlert[]> {
+  const run = () => runSyncHumidityAlerts(printers, options);
+  const next = moistureChain.tail.then(run, run);
+  moistureChain.tail = next.catch(() => {});
+  return next;
+}
+
+async function runSyncHumidityAlerts(
+  printers: EnrichedPrinterForMoisture[],
+  options: SyncHumidityOptions
 ): Promise<ActiveHumidityAlert[]> {
   const config = await getMoistureConfig();
   const previous = await getActiveHumidityAlerts();
+  const now = options.now ?? Date.now();
+  const dispatch = options.dispatch ?? dispatchNotification;
+  const dismiss = options.dismiss ?? dismissPersistentNotification;
 
   if (!config.enabled) {
+    humidityCooldown().clear();
     if (previous.length > 0) {
-      for (const old of previous) {
-        await dismissPersistentNotification(`${HA_HUMIDITY_NOTIFICATION_PREFIX}${sanitizeUnitId(old.unitKey)}`);
-      }
       await saveActiveHumidityAlerts([]);
       spoolEvents.emit(HUMIDITY_ALERT_UPDATED, []);
+      for (const old of previous) {
+        await dismiss(`${HA_HUMIDITY_NOTIFICATION_PREFIX}${sanitizeUnitId(old.unitKey)}`);
+      }
     }
     return [];
   }
 
+  const prevByKey = new Map(previous.map((a) => [a.unitKey, a]));
   const next: ActiveHumidityAlert[] = [];
-  const now = Date.now();
+
   for (const printer of printers) {
     for (const unit of printer.ams_units) {
+      const unitKey = `${printer.prefix}:${unit.entity_id}`;
+      const prevAlert = prevByKey.get(unitKey);
       const m = unit.moisture;
-      if (!m || m.warnings.length === 0 || typeof m.effectiveHumidityPercent !== 'number') continue;
-      next.push({
-        unitKey: `${printer.prefix}:${unit.entity_id}`,
-        printerName: printer.name,
-        unitName: unit.name,
-        humidityLabel: m.humidityLabel || `${m.effectiveHumidityPercent}%`,
-        effectiveHumidityPercent: m.effectiveHumidityPercent,
-        affectedSpools: m.warnings,
-        timestamp: now,
-      });
+      const hasReading = Boolean(
+        m && typeof m.effectiveHumidityPercent === 'number' && Number.isFinite(m.effectiveHumidityPercent)
+      );
+      const loadedSpools = extractLoadedSpools(unit);
+
+      if (!hasReading) {
+        // Sensor temporarily unavailable/missing during this poll: preserve previous alert
+        // state instead of flapping resolved -> re-added, unless the unit has no configured sensor
+        // or all affected spools were explicitly removed.
+        if (prevAlert && unit.sensorMissing !== false) {
+          if (loadedSpools !== null) {
+            const stillLoaded = prevAlert.affectedSpools.filter((s) => loadedSpools.has(s.spoolId));
+            if (stillLoaded.length > 0) {
+              next.push({
+                ...prevAlert,
+                printerName: printer.name,
+                unitName: unit.name,
+                affectedSpools: stillLoaded,
+              });
+            }
+          } else {
+            next.push(prevAlert);
+          }
+        }
+        continue;
+      }
+
+      const rh = m!.effectiveHumidityPercent!;
+      const humidityLabel = m!.humidityLabel || `${rh}%`;
+      const affected: SpoolMoistureWarning[] = [...m!.warnings];
+      const seenSpoolIds = new Set(affected.map((w) => w.spoolId));
+
+      // Clear hysteresis band (3%): if this unit was already alerting, keep affected
+      // spools active until effective humidity drops to <= limit - 3% (or spools are removed).
+      if (prevAlert) {
+        for (const oldSpool of prevAlert.affectedSpools) {
+          if (seenSpoolIds.has(oldSpool.spoolId)) continue;
+          if (loadedSpools !== null) {
+            const loaded = loadedSpools.get(oldSpool.spoolId);
+            if (!loaded) continue; // Spool removed from this unit
+            const limit = maxSafeHumidityForMaterial(loaded.spool.filament.material, config.overrideMaxHumidity);
+            if (rh > limit - HUMIDITY_HYSTERESIS_PERCENT) {
+              affected.push({
+                trayKey: loaded.trayKey,
+                spoolId: loaded.spool.id,
+                spoolName: loaded.spool.filament.name || loaded.spool.filament.material || `Spool #${loaded.spool.id}`,
+                material: loaded.spool.filament.material || 'Unknown',
+                maxHumidityPercent: limit,
+              });
+              seenSpoolIds.add(loaded.spool.id);
+            }
+          } else {
+            const limit = typeof config.overrideMaxHumidity === 'number' && Number.isFinite(config.overrideMaxHumidity)
+              ? config.overrideMaxHumidity
+              : oldSpool.maxHumidityPercent;
+            if (rh > limit - HUMIDITY_HYSTERESIS_PERCENT) {
+              affected.push({ ...oldSpool, maxHumidityPercent: limit });
+              seenSpoolIds.add(oldSpool.spoolId);
+            }
+          }
+        }
+      }
+
+      if (affected.length > 0) {
+        next.push({
+          unitKey,
+          printerName: printer.name,
+          unitName: unit.name,
+          humidityLabel,
+          effectiveHumidityPercent: rh,
+          affectedSpools: affected,
+          timestamp: prevAlert ? prevAlert.timestamp : now,
+        });
+      }
     }
   }
 
@@ -269,15 +429,34 @@ export async function syncHumidityAlerts(
   const nextKeys = new Set(next.map((a) => a.unitKey));
   const added = next.filter((a) => !prevKeys.has(a.unitKey));
   const resolved = previous.filter((a) => !nextKeys.has(a.unitKey));
+  const contentChanged = alertContentSignature(next) !== alertContentSignature(previous);
 
+  // Persist and broadcast live banner state BEFORE awaiting external notification I/O
+  // so concurrent polls and SSE subscribers always see the latest state immediately.
+  if (contentChanged) {
+    await saveActiveHumidityAlerts(next);
+    spoolEvents.emit(HUMIDITY_ALERT_UPDATED, next);
+  }
+
+  for (const old of resolved) {
+    await dismiss(`${HA_HUMIDITY_NOTIFICATION_PREFIX}${sanitizeUnitId(old.unitKey)}`);
+  }
+
+  const cooldownMap = humidityCooldown();
   for (const alert of added) {
+    const lastNotifiedAt = cooldownMap.get(alert.unitKey);
+    if (lastNotifiedAt !== undefined && now - lastNotifiedAt < HUMIDITY_COOLDOWN_MS) {
+      continue;
+    }
+    cooldownMap.set(alert.unitKey, now);
+
     const label = alert.printerName === alert.unitName
       ? alert.unitName
       : `${alert.printerName}, ${alert.unitName}`;
     const spoolList = alert.affectedSpools
       .map((s) => `${s.spoolName} (max ${s.maxHumidityPercent}%)`)
       .join(', ');
-    await dispatchNotification({
+    await dispatch({
       id: `${HA_HUMIDITY_NOTIFICATION_PREFIX}${sanitizeUnitId(alert.unitKey)}`,
       title: `High Humidity: ${label}`,
       message: `${label} is at ${alert.humidityLabel}. Check desiccant or dry spools: ${spoolList}.`,
@@ -292,19 +471,89 @@ export async function syncHumidityAlerts(
     });
   }
 
-  for (const old of resolved) {
-    await dismissPersistentNotification(`${HA_HUMIDITY_NOTIFICATION_PREFIX}${sanitizeUnitId(old.unitKey)}`);
-  }
-
-  if (added.length > 0 || resolved.length > 0 || next.length !== previous.length) {
-    await saveActiveHumidityAlerts(next);
-    spoolEvents.emit(HUMIDITY_ALERT_UPDATED, next);
-  }
-
   return next;
 }
 
-/** Type-narrowing helper for hydrating virtual printer units with moisture evaluation. */
-export type EnrichedPrinterForMoisture = Pick<HAPrinter, 'name' | 'prefix'> & {
-  ams_units: Array<HAAMS & { moisture?: UnitMoistureSummary | null }>;
-};
+function buildActiveTraySpoolMap(spools: Spool[]): Map<string, Spool> {
+  const map = new Map<string, Spool>();
+  for (const spool of spools) {
+    if (spool.archived) continue;
+    const raw = spool.extra?.['active_tray'];
+    if (!raw || raw === '""' || raw === 'null') continue;
+    let cleanId = '';
+    try {
+      const parsed = JSON.parse(raw);
+      if (typeof parsed === 'string') cleanId = parsed.trim();
+    } catch {
+      cleanId = raw.replace(/^"|"$/g, '').trim();
+    }
+    if (cleanId && !map.has(cleanId)) map.set(cleanId, spool);
+  }
+  return map;
+}
+
+/**
+ * Evaluate humidity across all visible real printers and virtual dry boxes in the background.
+ * Runs periodically inside UsageTracker so alerts fire even when no browser has the Dashboard open.
+ */
+export async function checkBackgroundHumidityAlerts(): Promise<ActiveHumidityAlert[]> {
+  const config = await getMoistureConfig();
+  if (!config.enabled) return [];
+
+  const ha = await HomeAssistantClient.fromConnection();
+  if (!ha) return [];
+  const spoolmanConnection = await prisma.spoolmanConnection.findFirst();
+  if (!spoolmanConnection) return [];
+
+  const [allPrinters, storedVirtualPrinters] = await Promise.all([
+    ha.discoverPrinters(),
+    getVirtualPrinters(),
+  ]);
+  const { getHiddenPrinters } = await import('@/app/api/printers/setup/route');
+  const printers = filterHiddenPrinters(allPrinters, await getHiddenPrinters());
+
+  let virtualSensorStates: Map<string, HAState> | undefined;
+  if (storedVirtualPrinters.some((vp) => vp.humidityEntityId || vp.temperatureEntityId)) {
+    try {
+      const states = await ha.getStates();
+      virtualSensorStates = new Map(states.map((s) => [s.entity_id, s]));
+    } catch (err) {
+      console.warn('[moisture] Could not read HA sensor states for virtual printers:', err);
+    }
+  }
+  const virtualPrinters = virtualPrintersToHAPrinters(storedVirtualPrinters, virtualSensorStates);
+  printers.push(...virtualPrinters);
+
+  const spoolman = new SpoolmanClient(spoolmanConnection.url);
+  const spools = await spoolman.getSpools();
+  const traySpoolMap = buildActiveTraySpoolMap(spools);
+  const virtualWithHumidity = new Set(
+    storedVirtualPrinters.filter((vp) => Boolean(vp.humidityEntityId)).map((vp) => `virtual_${vp.id}`)
+  );
+
+  const enriched: EnrichedPrinterForMoisture[] = printers.map((printer) => ({
+    name: printer.name,
+    prefix: printer.prefix,
+    ams_units: printer.ams_units.map((ams) => {
+      const assignedTrays: Array<{ trayKey: string; spool: Spool }> = [];
+      for (const tray of ams.trays) {
+        const trayKey = tray.unique_id || tray.entity_id;
+        const assigned = (tray.unique_id ? traySpoolMap.get(tray.unique_id) : undefined)
+          ?? traySpoolMap.get(tray.entity_id);
+        if (assigned) assignedTrays.push({ trayKey, spool: assigned });
+      }
+      const moisture = evaluateUnitMoisture(ams.environment, assignedTrays, config.overrideMaxHumidity);
+      const sensorMissing = printer.is_virtual
+        ? virtualWithHumidity.has(printer.prefix) && typeof moisture?.effectiveHumidityPercent !== 'number'
+        : typeof moisture?.effectiveHumidityPercent !== 'number';
+      return {
+        ...ams,
+        moisture,
+        assignedTrays,
+        sensorMissing,
+      };
+    }),
+  }));
+
+  return syncHumidityAlerts(enriched);
+}

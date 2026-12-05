@@ -8,7 +8,7 @@
  */
 import prisma from '@/lib/db';
 import { HomeAssistantClient } from '@/lib/api/homeassistant';
-import { isPathSegment, parseServiceUrl } from '@/lib/url-safety';
+import { parseWebhookUrl, trimTrailingSlashes } from '@/lib/url-safety';
 
 export type WebhookFormat = 'auto' | 'discord' | 'ntfy' | 'json';
 export type NotificationSeverity = 'info' | 'warning' | 'urgent';
@@ -52,10 +52,15 @@ export const DEFAULT_NOTIFICATION_CONFIG: NotificationConfig = {
 
 const WEBHOOK_TIMEOUT_MS = 10_000;
 const VALID_FORMATS = new Set<WebhookFormat>(['auto', 'discord', 'ntfy', 'json']);
+const MAX_HA_NOTIFY_TARGETS = 20;
+const HA_NOTIFY_TARGET_RE = /^[a-z0-9_]+$/;
+const DISALLOWED_HA_NOTIFY_TARGETS = new Set(['persistent_notification', 'send_message']);
+const DISCORD_MAX_TITLE = 256;
+const DISCORD_MAX_DESCRIPTION = 4096;
 
 /** Parse and sanitize an untrusted NotificationConfig payload. */
 export function normalizeNotificationConfig(raw: unknown): { config: NotificationConfig; error?: string } {
-  if (!raw || typeof raw !== 'object') {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return { config: { ...DEFAULT_NOTIFICATION_CONFIG } };
   }
   const obj = raw as Record<string, unknown>;
@@ -68,21 +73,20 @@ export function normalizeNotificationConfig(raw: unknown): { config: Notificatio
   const haNotifyTargets = [...new Set(
     rawTargets
       .filter((t): t is string => typeof t === 'string')
-      .map((t) => t.trim().replace(/^notify\./, ''))
-      .filter((t) => t.length > 0 && isPathSegment(t))
-  )];
+      .map((t) => t.trim().toLowerCase().replace(/^notify\./, ''))
+      .filter((t) => HA_NOTIFY_TARGET_RE.test(t) && !DISALLOWED_HA_NOTIFY_TARGETS.has(t))
+  )].slice(0, MAX_HA_NOTIFY_TARGETS);
 
   const rawUrl = typeof obj.webhookUrl === 'string' ? obj.webhookUrl.trim() : '';
   let webhookUrl = '';
+  let error: string | undefined;
   if (rawUrl) {
-    const parsed = parseServiceUrl(rawUrl);
+    const parsed = parseWebhookUrl(rawUrl);
     if (!parsed) {
-      return {
-        config: { ...DEFAULT_NOTIFICATION_CONFIG },
-        error: 'Webhook URL must start with http:// or https://',
-      };
+      error = 'Webhook URL must be a valid external http:// or https:// URL without credentials or fragments';
+    } else {
+      webhookUrl = parsed.includes('?') ? parsed : trimTrailingSlashes(parsed);
     }
-    webhookUrl = parsed;
   }
 
   const rawFormat = typeof obj.webhookFormat === 'string' ? obj.webhookFormat : 'auto';
@@ -92,6 +96,7 @@ export function normalizeNotificationConfig(raw: unknown): { config: Notificatio
 
   return {
     config: { haPersistent, haNotifyTargets, webhookUrl, webhookFormat },
+    ...(error ? { error } : {}),
   };
 }
 
@@ -162,8 +167,8 @@ export function buildWebhookRequest(
         username: 'SpoolmanSync',
         embeds: [
           {
-            title: payload.title,
-            description: payload.message,
+            title: payload.title.slice(0, DISCORD_MAX_TITLE),
+            description: payload.message.slice(0, DISCORD_MAX_DESCRIPTION),
             color: DISCORD_COLORS[severity],
             timestamp: new Date().toISOString(),
           },
@@ -173,12 +178,17 @@ export function buildWebhookRequest(
   }
 
   if (effective === 'ntfy') {
-    // Strip CR/LF from header values so untrusted filament/job names cannot inject headers.
-    const cleanTitle = payload.title.replace(/[\r\n]+/g, ' ').slice(0, 200);
+    // Strip control characters so untrusted filament/job names cannot inject headers,
+    // and RFC 2047 UTF-8 Base64-encode whenever any character outside printable ASCII is present
+    // (Node fetch rejects non-ByteString header values > U+00FF with TypeError).
+    const cleanTitle = payload.title.replace(/[\x00-\x1f\x7f]+/g, ' ').trim().slice(0, 200);
+    const titleHeader = /[^\x20-\x7e]/.test(cleanTitle)
+      ? `=?UTF-8?B?${Buffer.from(cleanTitle, 'utf8').toString('base64')}?=`
+      : cleanTitle;
     return {
       headers: {
         'Content-Type': 'text/plain; charset=utf-8',
-        Title: cleanTitle,
+        Title: titleHeader,
         Priority: NTFY_PRIORITIES[severity],
       },
       body: payload.message,
@@ -207,96 +217,145 @@ export interface NotificationDeps {
 }
 
 /**
- * Send a notification to every configured channel.
- * Failures on one channel never prevent delivery to the others.
+ * Send a notification to every configured channel concurrently.
+ * Failures or slowness on one channel never prevent or stall delivery to the others.
  */
 export async function dispatchNotification(
   payload: NotificationPayload,
   deps: NotificationDeps = {}
 ): Promise<DeliveryChannelResult[]> {
   const config = await (deps.getConfig ?? getNotificationConfig)();
-  const results: DeliveryChannelResult[] = [];
   const needHA = config.haPersistent || config.haNotifyTargets.length > 0;
-  let ha: HomeAssistantClient | null = null;
 
-  if (needHA) {
+  const deliverHA = async (): Promise<DeliveryChannelResult[]> => {
+    if (!needHA) return [];
+    let ha: HomeAssistantClient | null = null;
     try {
       ha = await (deps.getHAClient ?? (() => HomeAssistantClient.fromConnection()))();
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Home Assistant unavailable';
-      if (config.haPersistent) results.push({ channel: 'ha:persistent', ok: false, error: msg });
+      const failed: DeliveryChannelResult[] = [];
+      if (config.haPersistent) failed.push({ channel: 'ha:persistent', ok: false, error: msg });
       for (const target of config.haNotifyTargets) {
-        results.push({ channel: `ha:notify.${target}`, ok: false, error: msg });
+        failed.push({ channel: `ha:notify.${target}`, ok: false, error: msg });
       }
+      return failed;
     }
-  }
 
-  if (config.haPersistent && ha) {
-    try {
-      await ha.callService('persistent_notification', 'create', {
-        title: payload.title,
-        message: payload.message,
-        notification_id: payload.id,
-      });
-      results.push({ channel: 'ha:persistent', ok: true });
-    } catch (err) {
-      results.push({
-        channel: 'ha:persistent',
-        ok: false,
-        error: err instanceof Error ? err.message : 'Failed to create HA persistent notification',
-      });
-    }
-  } else if (config.haPersistent && !ha && results.length === 0) {
-    results.push({ channel: 'ha:persistent', ok: false, error: 'Home Assistant not connected' });
-  }
-
-  for (const target of config.haNotifyTargets) {
     if (!ha) {
-      if (!results.some((r) => r.channel === `ha:notify.${target}`)) {
-        results.push({ channel: `ha:notify.${target}`, ok: false, error: 'Home Assistant not connected' });
+      const failed: DeliveryChannelResult[] = [];
+      if (config.haPersistent) {
+        failed.push({ channel: 'ha:persistent', ok: false, error: 'Home Assistant not connected' });
       }
-      continue;
+      for (const target of config.haNotifyTargets) {
+        failed.push({ channel: `ha:notify.${target}`, ok: false, error: 'Home Assistant not connected' });
+      }
+      return failed;
     }
-    try {
-      await ha.callService('notify', target, {
-        title: payload.title,
-        message: payload.message,
-      });
-      results.push({ channel: `ha:notify.${target}`, ok: true });
-    } catch (err) {
-      results.push({
-        channel: `ha:notify.${target}`,
-        ok: false,
-        error: err instanceof Error ? err.message : `Failed to call notify.${target}`,
-      });
-    }
-  }
 
-  if (config.webhookUrl) {
+    const client = ha;
+    const tasks: Array<Promise<DeliveryChannelResult>> = [];
+    if (config.haPersistent) {
+      tasks.push(
+        client
+          .callService('persistent_notification', 'create', {
+            title: payload.title,
+            message: payload.message,
+            notification_id: payload.id,
+          })
+          .then(
+            () => ({ channel: 'ha:persistent', ok: true }),
+            (err) => ({
+              channel: 'ha:persistent',
+              ok: false,
+              error: err instanceof Error ? err.message : 'Failed to create HA persistent notification',
+            })
+          )
+      );
+    }
+
+    for (const target of config.haNotifyTargets) {
+      tasks.push(
+        client
+          .callService('notify', target, {
+            title: payload.title,
+            message: payload.message,
+          })
+          .then(
+            () => ({ channel: `ha:notify.${target}`, ok: true }),
+            (err) => ({
+              channel: `ha:notify.${target}`,
+              ok: false,
+              error: err instanceof Error ? err.message : `Failed to call notify.${target}`,
+            })
+          )
+      );
+    }
+
+    const settled = await Promise.allSettled(tasks);
+    return settled.map((entry, idx) =>
+      entry.status === 'fulfilled'
+        ? entry.value
+        : {
+            channel: idx === 0 && config.haPersistent ? 'ha:persistent' : 'ha:notify',
+            ok: false,
+            error: entry.reason instanceof Error ? entry.reason.message : 'Home Assistant notification failed',
+          }
+    );
+  };
+
+  const deliverWebhook = async (): Promise<DeliveryChannelResult[]> => {
+    if (!config.webhookUrl) return [];
+    const validatedUrl = parseWebhookUrl(config.webhookUrl);
+    if (!validatedUrl) {
+      return [{ channel: 'webhook', ok: false, error: 'Invalid or disallowed webhook URL' }];
+    }
     const fetchImpl = deps.fetchFn ?? fetch;
-    const req = buildWebhookRequest(config.webhookUrl, config.webhookFormat, payload);
+    const req = buildWebhookRequest(validatedUrl, config.webhookFormat, payload);
+    let res: Response | undefined;
     try {
-      const res = await fetchImpl(config.webhookUrl, {
+      res = await fetchImpl(validatedUrl, {
         method: 'POST',
         headers: req.headers,
         body: req.body,
+        redirect: 'manual',
         signal: AbortSignal.timeout(WEBHOOK_TIMEOUT_MS),
       });
+      if (res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400)) {
+        return [{
+          channel: 'webhook',
+          ok: false,
+          error: `Webhook returned redirect (HTTP ${res.status})`,
+        }];
+      }
       if (!res.ok) {
-        results.push({
+        return [{
           channel: 'webhook',
           ok: false,
           error: `Webhook returned HTTP ${res.status}`,
-        });
-      } else {
-        results.push({ channel: 'webhook', ok: true });
+        }];
       }
+      return [{ channel: 'webhook', ok: true }];
     } catch (err) {
-      results.push({
+      return [{
         channel: 'webhook',
         ok: false,
         error: err instanceof Error ? err.message : 'Webhook request failed',
-      });
+      }];
+    } finally {
+      await res?.body?.cancel().catch(() => {});
+    }
+  };
+
+  const [haSettled, webhookSettled] = await Promise.allSettled([deliverHA(), deliverWebhook()]);
+  const results: DeliveryChannelResult[] = [];
+  if (haSettled.status === 'fulfilled') results.push(...haSettled.value);
+  if (webhookSettled.status === 'fulfilled') results.push(...webhookSettled.value);
+
+  for (const r of results) {
+    if (!r.ok) {
+      const safeError = (r.error ?? 'Unknown error').replace(/https?:\/\/\S+/gi, '[redacted]');
+      console.warn(`[notifications] Delivery failed on ${r.channel}: ${safeError}`);
     }
   }
 

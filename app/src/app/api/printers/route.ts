@@ -153,12 +153,19 @@ export async function GET() {
 
       // Enrich printer data with spool info, mismatch detection, Bambu write-back
       // eligibility, and per-unit moisture summaries.
+      const virtualWithHumidity = new Set(
+        storedVirtualPrinters.filter((vp) => Boolean(vp.humidityEntityId)).map((vp) => `virtual_${vp.id}`)
+      );
+      const enrichedForMoisture: EnrichedPrinterForMoisture[] = [];
+
       for (const printer of printers) {
+        const moistureUnits: EnrichedPrinterForMoisture['ams_units'] = [];
         for (const ams of printer.ams_units) {
           const assignedInUnit: Array<{ trayKey: string; spool: typeof spools[0] }> = [];
           for (const tray of ams.trays) {
             const trayKey = tray.unique_id || tray.entity_id;
-            const assignedSpool = tray.unique_id ? traySpoolMap.get(tray.unique_id) : traySpoolMap.get(tray.entity_id);
+            const assignedSpool = (tray.unique_id ? traySpoolMap.get(tray.unique_id) : undefined)
+              ?? traySpoolMap.get(tray.entity_id);
             const trayRecord = tray as unknown as Record<string, unknown>;
             if (isTrayWritebackEligible(printer, tray) || isCrealityTrayWritebackEligible(printer, tray)) {
               trayRecord.can_sync_to_printer = true;
@@ -183,9 +190,24 @@ export async function GET() {
           if (moisture) {
             (ams as unknown as Record<string, unknown>).moisture = moisture;
           }
+          const sensorMissing = printer.is_virtual
+            ? virtualWithHumidity.has(printer.prefix) && typeof moisture?.effectiveHumidityPercent !== 'number'
+            : typeof moisture?.effectiveHumidityPercent !== 'number';
+          moistureUnits.push({
+            ...ams,
+            moisture,
+            assignedTrays: assignedInUnit,
+            sensorMissing,
+          });
         }
+        enrichedForMoisture.push({
+          name: printer.name,
+          prefix: printer.prefix,
+          ams_units: moistureUnits,
+        });
         for (const extSpool of printer.external_spools) {
-          const assignedSpool = extSpool.unique_id ? traySpoolMap.get(extSpool.unique_id) : traySpoolMap.get(extSpool.entity_id);
+          const assignedSpool = (extSpool.unique_id ? traySpoolMap.get(extSpool.unique_id) : undefined)
+            ?? traySpoolMap.get(extSpool.entity_id);
           const extRecord = extSpool as unknown as Record<string, unknown>;
           if (isTrayWritebackEligible(printer, extSpool) || isCrealityTrayWritebackEligible(printer, extSpool)) {
             extRecord.can_sync_to_printer = true;
@@ -201,7 +223,7 @@ export async function GET() {
       }
 
       // Evaluate & dispatch/dismiss high-humidity alerts asynchronously (non-blocking).
-      void syncHumidityAlerts(printers as unknown as EnrichedPrinterForMoisture[])
+      void syncHumidityAlerts(enrichedForMoisture)
         .catch((err) => console.warn('Humidity alert check failed (non-fatal):', err));
     }
 
