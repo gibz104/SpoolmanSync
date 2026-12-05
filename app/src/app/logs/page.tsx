@@ -40,7 +40,7 @@ const FILTER_OPTIONS: { value: FilterType; label: string; description: string }[
   { value: 'all', label: 'All Events', description: 'Show all activity' },
   { value: 'actions', label: 'Actions', description: 'Spool assignments and usage' },
   { value: 'tray_changes', label: 'Tray Changes', description: 'All detected tray changes' },
-  { value: 'errors', label: 'Errors', description: 'Errors only' },
+  { value: 'errors', label: 'Errors', description: 'Errors and usage warnings' },
 ];
 
 const PAGE_SIZE_OPTIONS = [10, 20, 50, 100];
@@ -54,7 +54,7 @@ function shouldShowLog(type: string, filterType: FilterType): boolean {
     return ['spool_change', 'spool_unassign', 'tray_change_detected', 'tray_empty_detected'].includes(type);
   }
   if (filterType === 'errors') {
-    return type === 'error';
+    return type === 'error' || type === 'usage_attention';
   }
   return true;
 }
@@ -254,12 +254,14 @@ export default function LogsPage() {
   }, [filter, page, pageSize, fetchLogs]);
 
   const handleFilterChange = (newFilter: FilterType) => {
+    if (newFilter === filter && page === 1) return;
     setLoading(true);
     setFilter(newFilter);
     setPage(1); // Reset to first page when filter changes
   };
 
   const handlePageSizeChange = (newSize: number) => {
+    if (newSize === pageSize && page === 1) return;
     setLoading(true);
     setPageSize(newSize);
     setPage(1); // Reset to first page when page size changes
@@ -268,6 +270,7 @@ export default function LogsPage() {
   const getTypeBadgeVariant = (type: string) => {
     switch (type) {
       case 'error':
+      case 'usage_attention':
       case 'runout_warning':
       case 'high_humidity_alert':
         return 'destructive';

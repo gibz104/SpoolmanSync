@@ -110,7 +110,7 @@ function AmsDryingForm({
 
   return (
     <DialogContent
-      className="max-w-md"
+      className="max-h-[90dvh] overflow-y-auto sm:max-w-md"
       showCloseButton={!submitting}
       onEscapeKeyDown={(e) => {
         if (submitting) e.preventDefault();

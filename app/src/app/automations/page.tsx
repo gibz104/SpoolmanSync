@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { useRouter } from 'next/navigation';
 import { Nav } from '@/components/nav';
 import { Button } from '@/components/ui/button';
@@ -106,6 +106,8 @@ export default function AutomationsPage() {
   const [addonMode, setAddonMode] = useState(false);
   const [configured, setConfigured] = useState(false);
   const [useHaSecrets, setUseHaSecrets] = useState(false);
+  const [savingSecrets, setSavingSecrets] = useState(false);
+  const savingSecretsRef = useRef(false);
   const [copiedSecrets, setCopiedSecrets] = useState(false);
   const [copiedConfig, setCopiedConfig] = useState(false);
   const [copiedAutomations, setCopiedAutomations] = useState(false);
@@ -163,6 +165,9 @@ export default function AutomationsPage() {
   };
 
   const toggleUseHaSecrets = async (enabled: boolean) => {
+    if (savingSecretsRef.current || loading) return;
+    savingSecretsRef.current = true;
+    setSavingSecrets(true);
     setUseHaSecrets(enabled);
     try {
       const res = await fetch('/api/automations', {
@@ -171,12 +176,22 @@ export default function AutomationsPage() {
         body: JSON.stringify({ action: 'set-use-secrets', useSecrets: enabled }),
       });
       if (!res.ok) throw new Error();
-      if (!embeddedMode && !addonMode && automationData && webhookUrl.trim()) {
-        await generateConfig(enabled);
+      if (!embeddedMode && !addonMode && automationData) {
+        if (!webhookUrl.trim()) {
+          setAutomationData(null);
+        } else {
+          const regenerated = await generateConfig(enabled);
+          if (!regenerated) {
+            setAutomationData(null);
+          }
+        }
       }
     } catch {
       setUseHaSecrets(!enabled);
       toast.error('Failed to save secrets.yaml preference');
+    } finally {
+      savingSecretsRef.current = false;
+      setSavingSecrets(false);
     }
   };
 
@@ -201,7 +216,7 @@ export default function AutomationsPage() {
 
       setConfigured(true);
       setMissingEntities(data.missingEntities || []);
-      fetchRegistered();
+      await fetchRegistered();
 
       if (data.needsRestart) {
         setShowRestartModal(true);
@@ -240,10 +255,10 @@ export default function AutomationsPage() {
   };
 
   // Generate config for manual mode
-  const generateConfig = async (useSecretsOverride?: boolean) => {
+  const generateConfig = async (useSecretsOverride?: boolean): Promise<boolean> => {
     if (!webhookUrl.trim()) {
       toast.error('Please enter the SpoolmanSync URL');
-      return;
+      return false;
     }
     const useSecrets = useSecretsOverride ?? useHaSecrets;
     setLoading(true);
@@ -263,7 +278,7 @@ export default function AutomationsPage() {
       });
 
       if (!res.ok) {
-        const error = await res.json();
+        const error = await res.json().catch(() => ({}));
         throw new Error(error.error || 'Failed to generate config');
       }
 
@@ -273,8 +288,10 @@ export default function AutomationsPage() {
       if (useSecretsOverride === undefined) {
         toast.success(`Found ${data.trayCount} trays to monitor`);
       }
+      return true;
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to generate config');
+      return false;
     } finally {
       setLoading(false);
     }
@@ -318,7 +335,7 @@ export default function AutomationsPage() {
       if (!res.ok) throw new Error('Failed to register automations');
 
       toast.success('Automations marked as configured');
-      fetchRegistered();
+      await fetchRegistered();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to register');
     } finally {
@@ -405,7 +422,7 @@ export default function AutomationsPage() {
                         id="use-ha-secrets-auto"
                         checked={useHaSecrets}
                         onCheckedChange={(checked) => toggleUseHaSecrets(checked === true)}
-                        disabled={loading}
+                        disabled={loading || savingSecrets}
                       />
                       <div className="space-y-1">
                         <Label htmlFor="use-ha-secrets-auto" className="text-sm font-medium cursor-pointer">
@@ -418,7 +435,7 @@ export default function AutomationsPage() {
                     </div>
                     <Button
                       onClick={autoConfigure}
-                      disabled={loading || !haConnected || printerCount === 0}
+                      disabled={loading || savingSecrets || !haConnected || printerCount === 0}
                       size="lg"
                     >
                       {loading ? 'Configuring...' : 'Configure Automations'}
@@ -433,7 +450,7 @@ export default function AutomationsPage() {
                         id="use-ha-secrets-reconfig"
                         checked={useHaSecrets}
                         onCheckedChange={(checked) => toggleUseHaSecrets(checked === true)}
-                        disabled={loading}
+                        disabled={loading || savingSecrets}
                       />
                       <div className="space-y-1">
                         <Label htmlFor="use-ha-secrets-reconfig" className="text-sm font-medium cursor-pointer">
@@ -448,7 +465,7 @@ export default function AutomationsPage() {
                       <Button
                         variant="outline"
                         onClick={autoConfigure}
-                        disabled={loading}
+                        disabled={loading || savingSecrets}
                       >
                         {loading ? 'Reconfiguring...' : 'Reconfigure Automations'}
                       </Button>
@@ -586,7 +603,7 @@ export default function AutomationsPage() {
                   id="use-ha-secrets-external"
                   checked={useHaSecrets}
                   onCheckedChange={(checked) => toggleUseHaSecrets(checked === true)}
-                  disabled={loading}
+                  disabled={loading || savingSecrets}
                 />
                 <div className="space-y-1">
                   <Label htmlFor="use-ha-secrets-external" className="text-sm font-medium cursor-pointer">
@@ -598,7 +615,7 @@ export default function AutomationsPage() {
                 </div>
               </div>
 
-              <Button onClick={() => generateConfig()} disabled={loading || !haConnected || !webhookUrl.trim()}>
+              <Button onClick={() => generateConfig()} disabled={loading || savingSecrets || !haConnected || !webhookUrl.trim()}>
                 {loading ? 'Generating...' : 'Generate Configuration'}
               </Button>
             </CardContent>
@@ -732,7 +749,7 @@ export default function AutomationsPage() {
                     </AlertDescription>
                   </Alert>
 
-                  <Button onClick={registerAutomations} disabled={loading}>
+                  <Button onClick={registerAutomations} disabled={loading || savingSecrets}>
                     Mark as Configured
                   </Button>
                 </CardContent>

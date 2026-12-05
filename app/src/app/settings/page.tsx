@@ -36,6 +36,7 @@ interface AdminCredentials {
 interface Settings {
   embeddedMode: boolean;
   addonMode?: boolean;
+  directAccessPort?: number;
   homeassistant: {
     url: string;
     connected: boolean;
@@ -43,12 +44,19 @@ interface Settings {
     error?: string;
   } | null;
   spoolman: { url: string; connected: boolean } | null;
+  qrBaseUrl?: string;
+  showSpoolLocation?: boolean;
   neverAutoClearTray?: boolean;
   ignoreColorMismatch?: boolean;
   suggestSpoolsForSerial?: boolean;
   neverAutoLearnSerial?: boolean;
   bambuFilamentWriteback?: boolean;
+  crealityFilamentWriteback?: boolean;
+  syncSpoolmanLocation?: boolean;
+  unassignedSpoolLocation?: string;
+  locationGranularity?: 'tray' | 'ams';
   webhookConfigured?: boolean;
+  hasWebhookSecret?: boolean;
 }
 
 interface ConfigEntry {
@@ -183,6 +191,7 @@ function SettingsContent() {
     enabled: false,
     overrideMaxHumidity: null,
   });
+  const [moistureOverrideInput, setMoistureOverrideInput] = useState('');
   const [humidityAlerts, setHumidityAlerts] = useState<ActiveHumidityAlert[]>([]);
   const [savingMoisture, setSavingMoisture] = useState(false);
 
@@ -459,7 +468,11 @@ function SettingsContent() {
         const data = await res.json().catch(() => ({}));
         throw new Error(data.error || 'Failed to regenerate webhook token');
       }
-      toast.success('Webhook token regenerated. Open Automations to update Home Assistant and restart it.');
+      toast.success(
+        settings?.embeddedMode
+          ? 'Webhook token regenerated. Open Automations and click Reconfigure Automations to apply it.'
+          : 'Webhook token regenerated. Open Automations to update Home Assistant and restart it.'
+      );
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to regenerate webhook token');
     } finally {
@@ -475,8 +488,12 @@ function SettingsContent() {
 
     setConnecting(true);
     try {
-      const res = await fetch(`/api/auth/ha?ha_url=${encodeURIComponent(haUrl)}`);
-      const data = await res.json();
+      const res = await fetch('/api/auth/ha', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ha_url: haUrl }),
+      });
+      const data = await res.json().catch(() => ({}));
 
       if (!res.ok) {
         throw new Error(data.error || 'Failed to start authentication');
@@ -674,6 +691,11 @@ function SettingsContent() {
         if (data.moistureConfig && !seededMoisture.current) {
           seededMoisture.current = true;
           setMoistureConfig(data.moistureConfig);
+          setMoistureOverrideInput(
+            data.moistureConfig.overrideMaxHumidity === null || data.moistureConfig.overrideMaxHumidity === undefined
+              ? ''
+              : String(data.moistureConfig.overrideMaxHumidity)
+          );
         }
         if (data.humidityAlerts) setHumidityAlerts(data.humidityAlerts);
       }
@@ -684,14 +706,13 @@ function SettingsContent() {
 
   const buildNotificationSavePayload = () => {
     const trimmedUrl = webhookUrlInput.trim();
-    const shouldClear = clearWebhookUrl || (webhookUrlDirty && !trimmedUrl);
     return {
       haPersistent: notificationConfig.haPersistent,
       haNotifyTargets: notificationConfig.haNotifyTargets,
       webhookFormat: notificationConfig.webhookFormat,
-      ...(shouldClear
+      ...(clearWebhookUrl
         ? { clearWebhookUrl: true, webhookUrlChanged: true, webhookUrl: '' }
-        : webhookUrlDirty
+        : webhookUrlDirty && trimmedUrl
           ? { webhookUrlChanged: true, webhookUrl: trimmedUrl }
           : {}),
     };
@@ -790,18 +811,41 @@ function SettingsContent() {
   };
 
   const saveMoistureSettings = async () => {
+    const rawOverride = moistureOverrideInput.trim();
+    let overrideMaxHumidity: number | null = null;
+    if (rawOverride !== '') {
+      const parsed = Number(rawOverride);
+      if (!Number.isFinite(parsed) || parsed < 5 || parsed > 95) {
+        if (moistureConfig.enabled) {
+          toast.error('Override max humidity must be between 5% and 95%, or left blank for material defaults');
+          return;
+        }
+        overrideMaxHumidity = null;
+      } else {
+        overrideMaxHumidity = Math.round(parsed);
+      }
+    }
+
+    const payload: MoistureAlertConfig = {
+      enabled: moistureConfig.enabled,
+      overrideMaxHumidity,
+    };
+
     setSavingMoisture(true);
     try {
       const res = await fetch('/api/alerts', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ type: 'moisture', ...moistureConfig }),
+        body: JSON.stringify({ type: 'moisture', ...payload }),
       });
-      if (!res.ok) throw new Error('Failed to save humidity alert settings');
       const data = await res.json().catch(() => ({}));
-      const savedConfig = (data.moistureConfig ?? moistureConfig) as MoistureAlertConfig;
+      if (!res.ok) throw new Error(data.error || 'Failed to save humidity alert settings');
+      const savedConfig = (data.moistureConfig ?? payload) as MoistureAlertConfig;
       seededMoisture.current = true;
       setMoistureConfig(savedConfig);
+      setMoistureOverrideInput(
+        savedConfig.overrideMaxHumidity === null ? '' : String(savedConfig.overrideMaxHumidity)
+      );
       if (Array.isArray(data.humidityAlerts)) {
         setHumidityAlerts(data.humidityAlerts);
       } else if (!savedConfig.enabled) {
@@ -1367,6 +1411,21 @@ function SettingsContent() {
                   </Button>
                 </>
               )}
+              {(settings?.webhookConfigured || settings?.hasWebhookSecret) && (
+                <div className="flex items-center justify-between gap-3 pt-3 border-t">
+                  <p className="text-xs text-muted-foreground">
+                    Webhook authentication: {settings?.webhookConfigured ? 'enabled' : 'token generated (not enforced yet)'}
+                  </p>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={regenerateWebhookToken}
+                    disabled={regeneratingToken}
+                  >
+                    {regeneratingToken ? 'Regenerating...' : 'Regenerate token'}
+                  </Button>
+                </div>
+              )}
             </CardContent>
           </Card>
 
@@ -1478,21 +1537,6 @@ function SettingsContent() {
                       ))}
                     </div>
                   )}
-                  {settings?.webhookConfigured && (
-                    <div className="flex items-center justify-between gap-3 pt-2 border-t">
-                      <p className="text-xs text-muted-foreground">
-                        Webhook authentication: enabled
-                      </p>
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        onClick={regenerateWebhookToken}
-                        disabled={regeneratingToken}
-                      >
-                        {regeneratingToken ? 'Regenerating...' : 'Regenerate token'}
-                      </Button>
-                    </div>
-                  )}
                 </div>
               </CardContent>
             </Card>
@@ -1583,8 +1627,9 @@ function SettingsContent() {
                       {(haSensors.humidity.length > 0 || haSensors.temperature.length > 0 || vp.humidityEntityId || vp.temperatureEntityId) && (
                         <div className="grid gap-2 sm:grid-cols-2">
                           <div className="space-y-1">
-                            <Label className="text-xs text-muted-foreground">Humidity sensor (optional)</Label>
+                            <Label htmlFor={`vp-humidity-${vp.id}`} className="text-xs text-muted-foreground">Humidity sensor (optional)</Label>
                             <select
+                              id={`vp-humidity-${vp.id}`}
                               value={vp.humidityEntityId || ''}
                               disabled={mutatingVp === vp.id}
                               onChange={(e) => updateVirtualPrinterSettings(vp, { humidityEntityId: e.target.value })}
@@ -1602,8 +1647,9 @@ function SettingsContent() {
                             </select>
                           </div>
                           <div className="space-y-1">
-                            <Label className="text-xs text-muted-foreground">Temperature sensor (optional)</Label>
+                            <Label htmlFor={`vp-temp-${vp.id}`} className="text-xs text-muted-foreground">Temperature sensor (optional)</Label>
                             <select
+                              id={`vp-temp-${vp.id}`}
                               value={vp.temperatureEntityId || ''}
                               disabled={mutatingVp === vp.id}
                               onChange={(e) => updateVirtualPrinterSettings(vp, { temperatureEntityId: e.target.value })}
@@ -1865,7 +1911,7 @@ function SettingsContent() {
                     />
                     <LabelWithHint
                       htmlFor="suggest-spools-for-serial"
-                      hint="Bambu Lab only. When a tray holds a Bambu spool whose RFID serial no spool has yet, its assignment dialog lists the likely matches first: the same material and color, a Bambu or blank vendor, no serial yet, and in no other tray. Picking one asks whether to save the serial to it right away, so the spool is assigned automatically whenever it's loaded. Otherwise the serial is saved after the spool's first print."
+                      hint="Bambu Lab only. When a tray holds a Bambu spool whose RFID serial no spool has yet, its assignment dialog lists the likely matches first: the same material and color, a Bambu or blank vendor, no serial yet, and in no other tray. Picking one asks whether to save the serial to it right away, so the spool is assigned automatically whenever it's loaded. Otherwise the serial is saved after the spool's first print (unless Never auto-learn Bambu RFID serials is enabled below)."
                     >
                       Suggest spools for new Bambu spools
                     </LabelWithHint>
@@ -2432,14 +2478,8 @@ function SettingsContent() {
                         min={5}
                         max={95}
                         placeholder="Material defaults"
-                        value={moistureConfig.overrideMaxHumidity ?? ''}
-                        onChange={(e) => {
-                          const raw = e.target.value.trim();
-                          setMoistureConfig((prev) => ({
-                            ...prev,
-                            overrideMaxHumidity: raw === '' ? null : Number(raw),
-                          }));
-                        }}
+                        value={moistureOverrideInput}
+                        onChange={(e) => setMoistureOverrideInput(e.target.value)}
                         className="w-44"
                       />
                     </div>

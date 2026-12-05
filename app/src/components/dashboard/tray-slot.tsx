@@ -98,6 +98,7 @@ interface TraySlotProps {
   runoutWarning?: RunoutWarning;
   moistureWarning?: SpoolMoistureWarning;
   showLocation?: boolean;
+  neverAutoLearnSerial?: boolean;
   /** Spools that could be the Bambu spool in this tray, when that setting is on (#104). */
   suggestedSpoolIds?: number[];
 }
@@ -174,6 +175,7 @@ export function TraySlot({
   runoutWarning,
   moistureWarning,
   showLocation,
+  neverAutoLearnSerial,
   suggestedSpoolIds,
 }: TraySlotProps) {
   const [open, setOpen] = useState(false);
@@ -183,6 +185,7 @@ export function TraySlot({
   const [weighInput, setWeighInput] = useState('');
   const [weighing, setWeighing] = useState(false);
   const [creatingFromTag, setCreatingFromTag] = useState(false);
+  const creatingFromTagRef = useRef(false);
   const [profilePickerOpen, setProfilePickerOpen] = useState(false);
   const [loadingProfiles, setLoadingProfiles] = useState(false);
   const [bambuProfiles, setBambuProfiles] = useState<BambuFilamentProfile[]>([]);
@@ -243,6 +246,7 @@ export function TraySlot({
     setProfilePickerOpen(false);
     setSelectedProfile(null);
     setClearingSavedProfile(false);
+    setSaveSelectedProfile(true);
     setFilters({});
     setOpen(false);
   };
@@ -514,7 +518,7 @@ export function TraySlot({
       open={open}
       onOpenChange={next => {
         if (next) setOpen(true);
-        else if (!creatingFromTag) close();
+        else if (!creatingFromTag && !creatingFromTagRef.current) close();
       }}
     >
       {/* h-full on both: the grid stretches this wrapper to the row's tallest
@@ -618,13 +622,13 @@ export function TraySlot({
       )}
       </div>
       <DialogContent
-        className="max-w-lg"
+        className="max-h-[90dvh] overflow-y-auto sm:max-w-lg"
         showCloseButton={!creatingFromTag}
         onEscapeKeyDown={(e) => {
-          if (creatingFromTag) e.preventDefault();
+          if (creatingFromTag || creatingFromTagRef.current) e.preventDefault();
         }}
         onPointerDownOutside={(e) => {
-          if (creatingFromTag) e.preventDefault();
+          if (creatingFromTag || creatingFromTagRef.current) e.preventDefault();
         }}
       >
         <DialogHeader>
@@ -906,7 +910,8 @@ export function TraySlot({
             </div>
             <p className="text-sm">
               Save this tray&apos;s RFID serial to spool #{confirming.id} now? It is then assigned automatically
-              whenever it&apos;s loaded. Otherwise the serial is saved after the spool&apos;s first print.
+              whenever it&apos;s loaded.
+              {!neverAutoLearnSerial && " Otherwise the serial is saved after the spool's first print."}
             </p>
             <div className="flex flex-wrap justify-end gap-2">
               <Button variant="ghost" onClick={() => setConfirming(null)}>
@@ -1003,7 +1008,9 @@ export function TraySlot({
                   className="h-7 px-2.5 text-xs shrink-0"
                   disabled={creatingFromTag}
                   onClick={async () => {
+                    if (creatingFromTagRef.current) return;
                     if (tap.state.step !== 'unlinked' || !tap.state.openPrintTagPayloadB64) return;
+                    creatingFromTagRef.current = true;
                     setCreatingFromTag(true);
                     try {
                       const result = await scanOpenPrintTag(tap.state.uid, tap.state.openPrintTagPayloadB64, true);
@@ -1021,6 +1028,7 @@ export function TraySlot({
                         toast.error(result.error || 'Could not create spool from OpenPrintTag');
                       }
                     } finally {
+                      creatingFromTagRef.current = false;
                       setCreatingFromTag(false);
                     }
                   }}

@@ -66,6 +66,7 @@ interface PrinterCardProps {
   onStopDrying?: (deviceId: string, printerName: string, amsName: string) => Promise<void>;
   runoutWarnings?: RunoutWarning[];
   showSpoolLocation?: boolean;
+  neverAutoLearnSerial?: boolean;
   /** Buttons to move the printer up or down the dashboard; a missing handler disables its button. */
   reorder?: { onMoveUp?: () => void; onMoveDown?: () => void };
 }
@@ -92,6 +93,7 @@ export function PrinterCard({
   onStopDrying,
   runoutWarnings = [],
   showSpoolLocation,
+  neverAutoLearnSerial,
   reorder,
 }: PrinterCardProps) {
   const [stoppingDeviceId, setStoppingDeviceId] = useState<string | null>(null);
@@ -270,6 +272,7 @@ export function PrinterCard({
                       runoutWarning={runoutByTray.get(trayKey)}
                       moistureWarning={moistureByTray.get(trayKey)}
                       showLocation={showSpoolLocation}
+                      neverAutoLearnSerial={neverAutoLearnSerial}
                       suggestedSpoolIds={tray.suggested_spool_ids}
                     />
                   );
@@ -303,6 +306,7 @@ export function PrinterCard({
                     onWeighSpool={onWeighSpool}
                     runoutWarning={runoutByTray.get(trayKey)}
                     showLocation={showSpoolLocation}
+                    neverAutoLearnSerial={neverAutoLearnSerial}
                     suggestedSpoolIds={extSpool.suggested_spool_ids}
                   />
                 );

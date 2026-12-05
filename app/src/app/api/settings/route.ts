@@ -11,7 +11,7 @@ import {
 } from '@/lib/api/homeassistant';
 import { createActivityLog } from '@/lib/activity-log';
 import { reconnectUsageTracker, NEVER_AUTO_LEARN_SERIAL_KEY } from '@/lib/usage/tracker';
-import { isWebhookAuthEnabled, regenerateWebhookSecret } from '@/lib/webhook-secret';
+import { getWebhookSecret, isWebhookAuthEnabled, regenerateWebhookSecret } from '@/lib/webhook-secret';
 import { parseJsonObject, parseServiceUrl, trimTrailingSlashes } from '@/lib/url-safety';
 import { PRINTER_ORDER_KEY, isPrinterOrder, mergePrinterOrder, parsePrinterOrder } from '@/lib/printer-order';
 import {
@@ -72,6 +72,7 @@ export async function GET() {
       const unassignedLocationSetting = await prisma.settings.findUnique({ where: { key: UNASSIGNED_LOCATION_KEY } });
       const locationGranularitySetting = await prisma.settings.findUnique({ where: { key: LOCATION_GRANULARITY_KEY } });
       const webhookAuthEnabled = await isWebhookAuthEnabled();
+      const hasWebhookSecret = !!(await getWebhookSecret());
 
       return NextResponse.json({
         embeddedMode: false,
@@ -97,6 +98,7 @@ export async function GET() {
         unassignedSpoolLocation: unassignedLocationSetting?.value ?? '',
         locationGranularity: parseLocationGranularity(locationGranularitySetting?.value),
         webhookConfigured: webhookAuthEnabled,
+        hasWebhookSecret,
       });
     }
 
@@ -291,6 +293,7 @@ export async function GET() {
     const unassignedLocationSetting = await prisma.settings.findUnique({ where: { key: UNASSIGNED_LOCATION_KEY } });
     const locationGranularitySetting = await prisma.settings.findUnique({ where: { key: LOCATION_GRANULARITY_KEY } });
     const webhookAuthEnabled = await isWebhookAuthEnabled();
+    const hasWebhookSecret = !!(await getWebhookSecret());
 
     return NextResponse.json({
       embeddedMode,
@@ -312,6 +315,7 @@ export async function GET() {
       unassignedSpoolLocation: unassignedLocationSetting?.value ?? '',
       locationGranularity: parseLocationGranularity(locationGranularitySetting?.value),
       webhookConfigured: webhookAuthEnabled,
+      hasWebhookSecret,
     });
   } catch (error) {
     console.error('Error fetching settings:', error);
@@ -346,6 +350,9 @@ export async function POST(request: NextRequest) {
 
     if (type === 'reconnect_ha') {
       // Re-authenticate with HA using provided credentials (embedded mode only)
+      if (!isEmbeddedMode()) {
+        return NextResponse.json({ error: 'Not available in this mode' }, { status: 400 });
+      }
       const { username, password } = body;
       if (typeof username !== 'string' || !username || typeof password !== 'string' || !password) {
         return NextResponse.json({ error: 'Username and password are required' }, { status: 400 });
@@ -555,7 +562,9 @@ export async function POST(request: NextRequest) {
       await regenerateWebhookSecret();
       await createActivityLog({
         type: 'connection',
-        message: 'Webhook token regenerated. Update your Home Assistant configuration and restart Home Assistant.',
+        message: isEmbeddedMode()
+          ? 'Webhook token regenerated. Open Automations and click Reconfigure Automations to apply it.'
+          : 'Webhook token regenerated. Update your Home Assistant configuration and restart Home Assistant.',
       });
       return NextResponse.json({ success: true });
     }

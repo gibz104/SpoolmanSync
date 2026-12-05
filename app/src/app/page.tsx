@@ -50,9 +50,10 @@ interface PrinterWithSpools extends HAPrinter {
 }
 
 interface Settings {
-  homeassistant: { url: string; connected: boolean } | null;
+  homeassistant: { url: string; connected: boolean; error?: string } | null;
   spoolman: { url: string; connected: boolean } | null;
   showSpoolLocation?: boolean;
+  neverAutoLearnSerial?: boolean;
 }
 
 export default function Dashboard() {
@@ -107,10 +108,11 @@ export default function Dashboard() {
       // Fetch settings first
       const settingsRes = await fetch('/api/settings');
       const settingsData = await settingsRes.json();
+      setError(null);
       setSettings(settingsData);
 
       // Only fetch printers and spools if both services are configured
-      if (settingsData.homeassistant && settingsData.spoolman) {
+      if (settingsData.homeassistant?.connected && settingsData.spoolman) {
         const [printersRes, spoolsRes, alertsRes] = await Promise.all([
           fetch('/api/printers'),
           fetch('/api/spools'),
@@ -159,10 +161,13 @@ export default function Dashboard() {
     fetchData();
   }, [fetchData]);
 
+  const haConnected = Boolean(settings?.homeassistant?.connected);
+  const spoolmanConnected = Boolean(settings?.spoolman);
+
   // Real-time updates: try SSE first, fall back to polling if SSE doesn't work
   // (HA's ingress proxy doesn't support SSE streaming)
   useEffect(() => {
-    if (!settings?.homeassistant || !settings?.spoolman) {
+    if (!haConnected || !spoolmanConnected) {
       return;
     }
 
@@ -259,7 +264,7 @@ export default function Dashboard() {
       if (sseCheckTimeout) clearTimeout(sseCheckTimeout);
       if (pollInterval) clearInterval(pollInterval);
     };
-  }, [settings?.homeassistant, settings?.spoolman, fetchData]);
+  }, [haConnected, spoolmanConnected, fetchData]);
 
   /** With `saveSerial`, the tray's Bambu serial is also saved to the spool, if the server agrees (#104). */
   const handleSpoolAssign = async (trayId: string, spoolId: number, saveSerial?: boolean) => {
@@ -277,7 +282,8 @@ export default function Dashboard() {
       const data = await res.json();
       const driedSuffix = data.markedDried ? ' (updated Last Dried date)' : '';
       if (saveSerial && !data.serialSaved) {
-        toast.warning(`Spool assigned${driedSuffix}, but its serial was not saved because ${data.serialError}. It will be saved after the spool's first print.`);
+        const reason = data.serialError ? ` (${data.serialError})` : '';
+        toast.warning(`Assigned spool${driedSuffix}, but its serial was not saved${reason}.`);
       } else if (data.writeback?.attempted && !data.writeback.ok) {
         toast.warning(`Spool assigned${driedSuffix}, but printer sync failed: ${data.writeback.error}`);
       } else if (data.writeback?.ok) {
@@ -324,7 +330,7 @@ export default function Dashboard() {
           ? ' and cleared saved profile'
           : '';
       toast.success(`Synced ${materialLabel} to ${targetLabel}${savedNote}`);
-      fetchData();
+      await fetchData();
       return true;
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to sync filament to printer');
@@ -455,7 +461,14 @@ export default function Dashboard() {
             </CardHeader>
             <CardContent>
               <p>{error}</p>
-              <Button onClick={fetchData} className="mt-4">
+              <Button
+                onClick={() => {
+                  setError(null);
+                  setLoading(true);
+                  void fetchData();
+                }}
+                className="mt-4"
+              >
                 Retry
               </Button>
             </CardContent>
@@ -466,7 +479,7 @@ export default function Dashboard() {
   }
 
   // Show setup prompt if services aren't configured
-  if (!settings?.homeassistant || !settings?.spoolman) {
+  if (!haConnected || !spoolmanConnected) {
     return (
       <div className="min-h-screen bg-background">
         <Nav />
@@ -480,12 +493,18 @@ export default function Dashboard() {
             </CardHeader>
             <CardContent className="space-y-4">
               <div className="flex items-center gap-4">
-                <div className={`h-3 w-3 rounded-full ${settings?.homeassistant ? 'bg-green-500' : 'bg-gray-300'}`} />
-                <span>Home Assistant: {settings?.homeassistant ? 'Connected' : 'Not configured'}</span>
+                <div className={`h-3 w-3 rounded-full ${
+                  haConnected ? 'bg-green-500'
+                    : settings?.homeassistant?.error ? 'bg-orange-500'
+                    : 'bg-gray-300'
+                }`} />
+                <span>
+                  Home Assistant: {haConnected ? 'Connected' : settings?.homeassistant ? 'Disconnected' : 'Not configured'}
+                </span>
               </div>
               <div className="flex items-center gap-4">
-                <div className={`h-3 w-3 rounded-full ${settings?.spoolman ? 'bg-green-500' : 'bg-gray-300'}`} />
-                <span>Spoolman: {settings?.spoolman ? 'Connected' : 'Not configured'}</span>
+                <div className={`h-3 w-3 rounded-full ${spoolmanConnected ? 'bg-green-500' : 'bg-gray-300'}`} />
+                <span>Spoolman: {spoolmanConnected ? 'Connected' : 'Not configured'}</span>
               </div>
               <Link href="/settings">
                 <Button>Configure Settings</Button>
@@ -752,6 +771,7 @@ export default function Dashboard() {
                 onStopDrying={handleStopDrying}
                 runoutWarnings={runoutWarnings.filter((w) => w.printerPrefix === printer.prefix)}
                 showSpoolLocation={settings?.showSpoolLocation}
+                neverAutoLearnSerial={Boolean(settings?.neverAutoLearnSerial)}
                 reorder={printers.length > 1 ? {
                   onMoveUp: index > 0 ? () => handlePrinterMove(printer.prefix, -1) : undefined,
                   onMoveDown: index < printers.length - 1 ? () => handlePrinterMove(printer.prefix, 1) : undefined,
