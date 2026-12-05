@@ -9,11 +9,11 @@
 
 SpoolmanSync is a web app for AMS filament management and [Spoolman](https://github.com/Donkie/Spoolman) inventory sync. It tracks which spool is loaded in each printer slot, deducts filament used during every print, monitors AMS/CFS humidity, and warns you before a spool runs out.
 
-Works with **Bambu Lab** (X1C, P1S, P2S, A1, H2D, X2D, H3C, P3C with AMS, AMS 2 Pro, AMS HT, AMS Lite, AMS 3H, AMS 3P) and **Creality** (K1, K2, K2 Plus, Hi, Ender 3 V3 with CFS or external spool). Supports filament from **any brand**. No YAML editing required.
+Works with **Bambu Lab** (X1C, P1S, P2S, A1, H2D, H2C, X2D, H3C, P3C with AMS, AMS 2 Pro, AMS HT, AMS Lite, AMS 3H, AMS 3P) and **Creality** (K1, K2, K2 Plus, Hi, Ender 3 V3 with CFS or external spool). Supports filament from **any brand**. No YAML editing required.
 
 [Install](#installation) · [Features](#features) · [Compare Tools](#how-spoolmansync-compares) · [Screenshots](#screenshots) · [FAQ](#faq)
 
-![SpoolmanSync dashboard showing Bambu Lab AMS and Creality CFS side by side, assigning a third-party spool and syncing it back to the Bambu tray](docs/images/hero-demo.gif)
+![SpoolmanSync dashboard showing Bambu Lab AMS with live drying controls and Creality CFS side by side, assigning a third-party spool to a Bambu tray](docs/images/hero-demo.gif)
 
 ## Features
 
@@ -36,10 +36,10 @@ Works with **Bambu Lab** (X1C, P1S, P2S, A1, H2D, X2D, H3C, P3C with AMS, AMS 2 
 
 ## Screenshots
 
-### Pre-Print Runout Guard and Moisture Monitoring
-Live humidity and temperature pills for Bambu AMS, Creality CFS, and linked virtual dryer sensors, plus instant warnings when a print needs more filament than is left.
+### Pre-Print Runout Guard, Moisture Monitoring, and AMS Drying
+Live humidity and temperature pills for Bambu AMS, Creality CFS, and linked virtual dryer sensors, one-click AMS drying controls, and instant warnings when a print needs more filament than is left.
 
-![Pre-print filament runout guard and AMS/CFS moisture warnings](docs/images/alerts-and-moisture.png)
+![Pre-print filament runout guard, AMS/CFS moisture warnings, and AMS drying controls](docs/images/alerts-and-moisture.png)
 
 ### Usage Reports and Recent Prints
 Per-spool usage charts, daily usage trends, and a print-by-print deduction log across Bambu Lab and Creality printers.
