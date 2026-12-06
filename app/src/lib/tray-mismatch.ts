@@ -27,20 +27,29 @@ export interface MismatchInfo {
 }
 
 /**
+ * Finish words that can lead a material name without being the plastic:
+ * "Silk PLA" and "Matte PETG" are PLA and PETG.
+ */
+const FINISH_WORDS = new Set(['SILK', 'MATTE', 'MARBLE', 'SPARKLE', 'GLOW', 'DUAL']);
+
+/**
  * Reduce a material string to the token we compare on.
  *
  * ha-bambulab reports "PLA", while Spoolman commonly holds "PLA Matte", "PLA+",
  * "PLA_Basic" or "PLA+WOOD" (SpoolmanDB's name for Bambu PLA Wood, whose tag
  * reports PLA: issue #108) for the same filament — those are the same base
- * material and must not warn. Compound materials keep their hyphen ("PLA-CF"
+ * material and must not warn. A leading finish word is skipped, so "Silk PLA"
+ * is PLA too, not "SILK" (which would also have written the tray type "SILK"
+ * on Bambu write-back). Compound materials keep their hyphen ("PLA-CF"
  * stays distinct from "PLA"), which is deliberate: those really are different
  * filaments.
  */
 export function baseMaterialToken(material: string | undefined | null): string {
-  return (material || '')
+  const words = (material || '')
     .toUpperCase()
     .trim()
-    .split(/[\s_+]+/)[0];
+    .split(/[\s_+]+/);
+  return words.find((word) => word && !FINISH_WORDS.has(word)) ?? words[0];
 }
 
 /**
