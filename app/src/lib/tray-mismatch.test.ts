@@ -69,6 +69,18 @@ describe('baseMaterialToken', () => {
     expect(baseMaterialToken('PLA+WOOD')).toBe('PLA');
   });
 
+  it('skips a leading finish word to reach the plastic', () => {
+    expect(baseMaterialToken('Silk PLA')).toBe('PLA');
+    expect(baseMaterialToken('Matte PETG')).toBe('PETG');
+    expect(baseMaterialToken('Glow PLA+')).toBe('PLA');
+    expect(baseMaterialToken('Silk Marble PLA')).toBe('PLA');
+    expect(baseMaterialToken('Silk PLA-CF')).toBe('PLA-CF');
+  });
+
+  it('keeps a lone finish word rather than returning nothing', () => {
+    expect(baseMaterialToken('Silk')).toBe('SILK');
+  });
+
   it('keeps compound materials distinct (deliberate)', () => {
     expect(baseMaterialToken('PLA-CF')).toBe('PLA-CF');
     expect(baseMaterialToken('PA-GF')).toBe('PA-GF');
