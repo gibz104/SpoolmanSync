@@ -94,6 +94,7 @@ interface TraySlotProps {
   onMarkDried?: (spoolId: number) => Promise<void>;
   /** Update the assigned spool's remaining weight from a gross scale reading. */
   onWeighSpool?: (spoolId: number, grossWeight: number) => Promise<boolean>;
+  onApplyAmsEstimate?: (trayId: string, trayUuid: string, spoolId: number) => Promise<boolean>;
   mismatch?: MismatchInfo;
   runoutWarning?: RunoutWarning;
   moistureWarning?: SpoolMoistureWarning;
@@ -171,6 +172,7 @@ export function TraySlot({
   onSyncToPrinter,
   onMarkDried,
   onWeighSpool,
+  onApplyAmsEstimate,
   mismatch,
   runoutWarning,
   moistureWarning,
@@ -184,6 +186,7 @@ export function TraySlot({
   const [weighOpen, setWeighOpen] = useState(false);
   const [weighInput, setWeighInput] = useState('');
   const [weighing, setWeighing] = useState(false);
+  const [applyingEstimate, setApplyingEstimate] = useState(false);
   const [creatingFromTag, setCreatingFromTag] = useState(false);
   const creatingFromTagRef = useRef(false);
   const [profilePickerOpen, setProfilePickerOpen] = useState(false);
@@ -510,6 +513,16 @@ export function TraySlot({
     }
   };
 
+  const handleApplyEstimate = async () => {
+    if (!assignedSpool || !onApplyAmsEstimate || !tray.tray_uuid) return;
+    setApplyingEstimate(true);
+    try {
+      await onApplyAmsEstimate(tray.entity_id, tray.tray_uuid, assignedSpool.id);
+    } finally {
+      setApplyingEstimate(false);
+    }
+  };
+
   // Check if any enabled filters have values to show
   const hasFilterOptions = enabledFields.some(f => f.values.length > 0);
 
@@ -521,12 +534,10 @@ export function TraySlot({
         else if (!creatingFromTag && !creatingFromTagRef.current) close();
       }}
     >
-      {/* h-full on both: the grid stretches this wrapper to the row's tallest
-          card, and the button fills it, so every card in a row is one height. */}
-      <div className="relative h-full">
+      <div className="relative flex h-full flex-col">
       <DialogTrigger asChild>
         <button
-          className={`@container relative flex h-full w-full flex-col rounded-lg border-2 p-3 transition-colors hover:border-primary hover:bg-accent text-left ${
+          className={`@container relative flex w-full flex-1 flex-col rounded-lg border-2 p-3 transition-colors hover:border-primary hover:bg-accent text-left ${
             runoutWarning
               ? 'border-destructive/70 bg-destructive/5'
               : 'border-border'
@@ -602,8 +613,27 @@ export function TraySlot({
               </div>
             </div>
           )}
+          {tray.remaining_weight_g !== undefined && (
+            <p className="mt-2 text-xs text-muted-foreground">
+              AMS estimate <span className="font-medium text-foreground">{tray.remaining_weight_g} g</span>
+            </p>
+          )}
         </button>
       </DialogTrigger>
+      {tray.remaining_weight_g !== undefined && assignedSpool && !assignedSpool.archived && onApplyAmsEstimate && (
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          className="mt-1.5 h-auto min-h-8 whitespace-normal px-1 text-xs"
+          onClick={handleApplyEstimate}
+          disabled={applyingEstimate}
+          aria-label={`Use AMS estimate for spool #${assignedSpool.id}`}
+        >
+          {applyingEstimate && <Loader2 className="size-3 animate-spin" />}
+          Use AMS estimate
+        </Button>
+      )}
       {/* Unassign control — a separately-focusable overlay rendered as a
           sibling of the trigger button (not nested inside it, which would be
           invalid DOM). Keyboard-accessible via role/tabIndex/onKeyDown. */}
