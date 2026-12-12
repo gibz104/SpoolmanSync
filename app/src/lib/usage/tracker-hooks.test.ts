@@ -757,10 +757,17 @@ describe('UsageTracker hooks (runout guard, AMS drying finish, & background mois
     await tracker.flush();
     expect(onDryingFinished).not.toHaveBeenCalled();
 
-    // Zone 2 finishes (10m -> 0) while Zone 1 is still active (120m): MUST trigger onDryingFinished!
+    // Zone 2 finishes (10m -> 0) while Zone 1 is still active (120m): MUST trigger onDryingFinished with Zone 2 label!
     ha.set('sensor.h3c_ams_3h_zone_2_remaining_drying_time', '0', { unit_of_measurement: 'min' });
     await tracker.flush();
     expect(onDryingFinished).toHaveBeenCalledTimes(1);
+    expect(onDryingFinished).toHaveBeenLastCalledWith(
+      'X1C',
+      'AMS 3H',
+      [X1.key(1), X1.key(2), X1.key(3), X1.key(4)],
+      [X1.tray(1), X1.tray(2), X1.tray(3), X1.tray(4)],
+      'Zone 2'
+    );
 
     // Zone 1 counts down to 8m, then printer is hidden/removed via rediscover(), then returns at 0:
     // rediscover() must have pruned zone 1 from dryingRemaining so no false stamp occurs!
@@ -783,5 +790,97 @@ describe('UsageTracker hooks (runout guard, AMS drying finish, & background mois
     ha.set('sensor.h3c_ams_3h_zone_2_remaining_drying_time', '0', { unit_of_measurement: 'min' });
     await tracker.flush();
     expect(onDryingFinished).toHaveBeenCalledTimes(2);
+    expect(onDryingFinished).toHaveBeenLastCalledWith(
+      'X1C',
+      'AMS 3H',
+      [X1.key(1), X1.key(2), X1.key(3), X1.key(4)],
+      [X1.tray(1), X1.tray(2), X1.tray(3), X1.tray(4)],
+      'Zone 1, Zone 2'
+    );
+
+    // Activity log includes zone label when passed to recordAmsDryingFinished
+    const fakeClient = {
+      getSpools: async () => [spoolman.spools[0]],
+      ensureLastDriedFieldExist: vi.fn().mockResolvedValue(undefined),
+      markSpoolDried: vi.fn().mockResolvedValue(spoolman.spools[0]),
+    } as unknown as SpoolmanClient;
+    await recordAmsDryingFinished(fakeClient, 'X1C', 'AMS 3H', [X1.key(1)], [X1.tray(1)], 'Zone 2');
+    const logs = await prisma.activityLog.findMany({ where: { type: 'spool_dried' } });
+    expect(logs).toHaveLength(1);
+    expect(logs[0].message).toContain('X1C AMS 3H (Zone 2) finished drying.');
+    expect(JSON.parse(logs[0].details ?? '{}')).toMatchObject({ amsName: 'AMS 3H', zoneLabel: 'Zone 2' });
+  });
+
+  it('allows 1h -> 0 finish only for whole-integer hour sensors observed counting down from >1h', async () => {
+    const onDryingFinished = vi.fn().mockResolvedValue(undefined);
+    const printer = bambuPrinter();
+    printer.ams_units[0].environment = { drying_entity_id: 'sensor.x1c_ams_1_dry_time' };
+
+    bambuIdle(ha);
+    ha.set('sensor.x1c_ams_1_dry_time', '0', { unit_of_measurement: 'h' });
+
+    tracker = new UsageTracker({
+      discover: async () => [printer],
+      spoolman: async () => spoolman as unknown as SpoolmanClient,
+      onDryingFinished,
+      source: (onChange, onStatus) => ha.source(onChange, onStatus),
+      now: () => ha.now,
+    });
+    await tracker.start();
+    await tracker.flush();
+
+    // Direct 1h -> 0 without prior countdown from >1h (e.g. cancelled 1h cycle): MUST NOT fire
+    ha.set('sensor.x1c_ams_1_dry_time', '1', { unit_of_measurement: 'h' });
+    await tracker.flush();
+    ha.set('sensor.x1c_ams_1_dry_time', '0', { unit_of_measurement: 'h' });
+    await tracker.flush();
+    expect(onDryingFinished).not.toHaveBeenCalled();
+
+    // Direct 8h -> 0 cancel: MUST NOT fire
+    ha.set('sensor.x1c_ams_1_dry_time', '8', { unit_of_measurement: 'h' });
+    await tracker.flush();
+    ha.set('sensor.x1c_ams_1_dry_time', '0', { unit_of_measurement: 'h' });
+    await tracker.flush();
+    expect(onDryingFinished).not.toHaveBeenCalled();
+
+    // Fractional-hour sensor cancelled at 1h (2h -> 1.5h -> 1h -> 0): MUST NOT fire
+    ha.set('sensor.x1c_ams_1_dry_time', '2', { unit_of_measurement: 'h' });
+    await tracker.flush();
+    ha.set('sensor.x1c_ams_1_dry_time', '1.5', { unit_of_measurement: 'h' });
+    await tracker.flush();
+    ha.set('sensor.x1c_ams_1_dry_time', '1', { unit_of_measurement: 'h' });
+    await tracker.flush();
+    ha.set('sensor.x1c_ams_1_dry_time', '0', { unit_of_measurement: 'h' });
+    await tracker.flush();
+    expect(onDryingFinished).not.toHaveBeenCalled();
+
+    // Minute-unit sensor cancelled at 60m (120m -> 60m -> 0): MUST NOT fire
+    ha.set('sensor.x1c_ams_1_dry_time', '120', { unit_of_measurement: 'min' });
+    await tracker.flush();
+    ha.set('sensor.x1c_ams_1_dry_time', '60', { unit_of_measurement: 'min' });
+    await tracker.flush();
+    ha.set('sensor.x1c_ams_1_dry_time', '0', { unit_of_measurement: 'min' });
+    await tracker.flush();
+    expect(onDryingFinished).not.toHaveBeenCalled();
+
+    // Whole-integer hour sensor counting down (3h -> 2h -> 1h -> repeated 1h -> 0): MUST fire once
+    ha.set('sensor.x1c_ams_1_dry_time', '3', { unit_of_measurement: 'h' });
+    await tracker.flush();
+    ha.set('sensor.x1c_ams_1_dry_time', '2', { unit_of_measurement: 'h' });
+    await tracker.flush();
+    ha.set('sensor.x1c_ams_1_dry_time', '1', { unit_of_measurement: 'h' });
+    await tracker.flush();
+    // Repeated heartbeat at 1h must preserve integer countdown state
+    await tracker.heartbeat();
+    ha.set('sensor.x1c_ams_1_dry_time', '0', { unit_of_measurement: 'h' });
+    await tracker.flush();
+    expect(onDryingFinished).toHaveBeenCalledTimes(1);
+
+    // After finishing, a subsequent cancelled 1h -> 0 MUST NOT inherit prior countdown state
+    ha.set('sensor.x1c_ams_1_dry_time', '1', { unit_of_measurement: 'h' });
+    await tracker.flush();
+    ha.set('sensor.x1c_ams_1_dry_time', '0', { unit_of_measurement: 'h' });
+    await tracker.flush();
+    expect(onDryingFinished).toHaveBeenCalledTimes(1);
   });
 });

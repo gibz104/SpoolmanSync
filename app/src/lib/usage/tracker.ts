@@ -68,7 +68,7 @@ export interface TrackerDeps {
   /** Clear any active pre-print runout warning once the print ends. */
   runoutClear?: (prefix: string) => Promise<void>;
   /** Called when an AMS 2 Pro / AMS HT drying cycle finishes (remaining time counts down to 0). */
-  onDryingFinished?: (printerName: string, amsName: string, trayKeys: string[], trayEntityIds?: Array<string | null>) => Promise<void>;
+  onDryingFinished?: (printerName: string, amsName: string, trayKeys: string[], trayEntityIds?: Array<string | null>, zoneLabel?: string) => Promise<void>;
   /** Periodic background humidity evaluation for AMS/CFS/dry-box alerts when no dashboard is open. */
   checkMoisture?: () => Promise<void>;
   source: (onChange: (touched: string[]) => void, onStatus: (connected: boolean, detail?: string) => void) => {
@@ -108,6 +108,20 @@ export interface TrackerStatus {
   printers: { prefix: string; name: string; printing: boolean }[];
 }
 
+interface DryingTrackerState {
+  minutes: number;
+  isHourUnit: boolean;
+  /** True if any non-integer hour value has been observed in the current cycle. */
+  sawFractionalHour: boolean;
+  /**
+   * True when an `h`-unit sensor was observed stepping down through whole integer
+   * hours (e.g. >1h -> 1h) without fractional readings in the current cycle, so a
+   * final 1h (60m) -> 0 transition is recognized as a normal completion rather than
+   * a cancelled cycle.
+   */
+  integerHourCountdown: boolean;
+}
+
 export class UsageTracker {
   private watches = new Map<string, PrinterWatch>();
   private byEntity = new Map<string, string[]>();
@@ -120,8 +134,8 @@ export class UsageTracker {
   private runoutChains = new Map<string, Promise<void>>();
   private timers: NodeJS.Timeout[] = [];
   private spoolCache: { at: number; spools: Spool[] } | null = null;
-  /** Last observed drying remaining minutes per AMS drying entity_id (for detecting finish near 0). */
-  private dryingRemaining = new Map<string, number>();
+  /** Last observed drying remaining state per AMS drying entity_id (for detecting finish near 0). */
+  private dryingRemaining = new Map<string, DryingTrackerState>();
   private moistureChecking = false;
   private alertsAt = 0;
   private spoolmanDownUntil = 0;
@@ -367,24 +381,90 @@ export class UsageTracker {
   /** Watch AMS 2 Pro / AMS HT / AMS 3H drying-time sensors and stamp `last_dried` when a cycle finishes near 0. */
   private checkAmsDrying(watch: PrinterWatch): void {
     if (!watch.amsDrying || watch.amsDrying.length === 0) return;
-    const firedUnits = new Set<string>();
+
+    const unitCounts = new Map<string, number>();
     for (const dry of watch.amsDrying) {
+      const unitKey = `${dry.amsName}:${dry.trayKeys.join(',')}`;
+      unitCounts.set(unitKey, (unitCounts.get(unitKey) ?? 0) + 1);
+    }
+
+    const finishedByUnit = new Map<string, {
+      amsName: string;
+      trayKeys: string[];
+      zones: string[];
+      multiZone: boolean;
+    }>();
+    const seenIndexByUnit = new Map<string, number>();
+
+    for (const dry of watch.amsDrying) {
+      const unitKey = `${dry.amsName}:${dry.trayKeys.join(',')}`;
+      const indexInUnit = seenIndexByUnit.get(unitKey) ?? 0;
+      seenIndexByUnit.set(unitKey, indexInUnit + 1);
+
       const st = this.source.states.get(dry.entityId);
-      const val = parseDryingRemainingMinutes(st);
-      if (val === null) {
+      const reading = parseDryingReading(st);
+      if (reading === null) {
         this.dryingRemaining.delete(dry.entityId);
         continue;
       }
+
+      const { minutes: val, raw, isHourUnit } = reading;
       const prev = this.dryingRemaining.get(dry.entityId);
-      this.dryingRemaining.set(dry.entityId, val);
-      if (prev !== undefined && prev > 0 && prev <= DRYING_FINISH_MAX_PREV_MINUTES && val === 0 && this.deps.onDryingFinished) {
-        const unitKey = `${dry.amsName}:${dry.trayKeys.join(',')}`;
-        if (firedUnits.has(unitKey)) continue;
-        firedUnits.add(unitKey);
-        const trayEntityIds = dry.trayKeys.map((k) => watch.trays.find((t) => t.key === k)?.entityId ?? null);
-        void this.deps.onDryingFinished(watch.name, dry.amsName, dry.trayKeys, trayEntityIds)
-          .catch((err) => console.warn(`[usage] Failed to record drying finish for ${watch.name} ${dry.amsName}:`, err));
+      const finishedNormally =
+        prev !== undefined &&
+        val === 0 &&
+        (
+          (prev.minutes > 0 && prev.minutes <= DRYING_FINISH_MAX_PREV_MINUTES) ||
+          (isHourUnit && prev.isHourUnit && prev.minutes === 60 && prev.integerHourCountdown)
+        );
+
+      let sawFractionalHour = false;
+      let integerHourCountdown = false;
+      if (val > 0 && isHourUnit) {
+        const isWholeHour = Number.isInteger(raw);
+        if (!prev || !prev.isHourUnit || prev.minutes === 0 || val > prev.minutes) {
+          sawFractionalHour = !isWholeHour;
+          integerHourCountdown = false;
+        } else if (val === prev.minutes) {
+          sawFractionalHour = prev.sawFractionalHour || !isWholeHour;
+          integerHourCountdown = sawFractionalHour ? false : prev.integerHourCountdown;
+        } else {
+          sawFractionalHour = prev.sawFractionalHour || !isWholeHour;
+          integerHourCountdown = !sawFractionalHour;
+        }
       }
+      this.dryingRemaining.set(dry.entityId, {
+        minutes: val,
+        isHourUnit,
+        sawFractionalHour,
+        integerHourCountdown,
+      });
+
+      if (finishedNormally && this.deps.onDryingFinished) {
+        const multiZone = (unitCounts.get(unitKey) ?? 1) > 1;
+        const unit = finishedByUnit.get(unitKey) ?? {
+          amsName: dry.amsName,
+          trayKeys: dry.trayKeys,
+          zones: [],
+          multiZone,
+        };
+        if (multiZone) {
+          const label = extractDryingZoneLabel(dry.entityId, st, indexInUnit);
+          if (!unit.zones.includes(label)) unit.zones.push(label);
+        }
+        finishedByUnit.set(unitKey, unit);
+      }
+    }
+
+    if (!this.deps.onDryingFinished) return;
+    for (const unit of finishedByUnit.values()) {
+      const trayEntityIds = unit.trayKeys.map((k) => watch.trays.find((t) => t.key === k)?.entityId ?? null);
+      const zoneLabel = unit.multiZone && unit.zones.length > 0 ? unit.zones.join(', ') : undefined;
+      const call = zoneLabel
+        ? this.deps.onDryingFinished(watch.name, unit.amsName, unit.trayKeys, trayEntityIds, zoneLabel)
+        : this.deps.onDryingFinished(watch.name, unit.amsName, unit.trayKeys, trayEntityIds);
+      const logUnit = zoneLabel ? `${unit.amsName} (${zoneLabel})` : unit.amsName;
+      void call.catch((err) => console.warn(`[usage] Failed to record drying finish for ${watch.name} ${logUnit}:`, err));
     }
   }
 
@@ -726,10 +806,22 @@ export class UsageTracker {
   }
 }
 
-/** Convert an HA drying remaining-time entity state into minutes, returning null when unavailable or invalid. */
-export function parseDryingRemainingMinutes(
+function extractDryingZoneLabel(
+  entityId: string,
+  st: { attributes?: Record<string, unknown> } | undefined,
+  fallbackIndex: number
+): string {
+  const fromId = entityId.match(/(?:^|[._])zone_?(\d+)(?:_|$)/i);
+  if (fromId) return `Zone ${fromId[1]}`;
+  const friendly = typeof st?.attributes?.friendly_name === 'string' ? st.attributes.friendly_name : '';
+  const fromFriendly = friendly.match(/\bzone\s*(\d+)\b/i);
+  if (fromFriendly) return `Zone ${fromFriendly[1]}`;
+  return `Zone ${fallbackIndex + 1}`;
+}
+
+function parseDryingReading(
   st: { state: string; attributes?: Record<string, unknown> } | undefined
-): number | null {
+): { minutes: number; raw: number; isHourUnit: boolean } | null {
   if (!st) return null;
   const rawState = st.state.trim().toLowerCase();
   if (!rawState || rawState === 'unavailable' || rawState === 'unknown') return null;
@@ -739,12 +831,19 @@ export function parseDryingRemainingMinutes(
     ? st.attributes.unit_of_measurement.trim().toLowerCase()
     : '';
   if (unit === 'h' || unit === 'hr' || unit === 'hrs' || unit === 'hour' || unit === 'hours') {
-    return raw * 60;
+    return { minutes: raw * 60, raw, isHourUnit: true };
   }
   if (unit === 's' || unit === 'sec' || unit === 'secs' || unit === 'second' || unit === 'seconds') {
-    return raw / 60;
+    return { minutes: raw / 60, raw, isHourUnit: false };
   }
-  return raw;
+  return { minutes: raw, raw, isHourUnit: false };
+}
+
+/** Convert an HA drying remaining-time entity state into minutes, returning null when unavailable or invalid. */
+export function parseDryingRemainingMinutes(
+  st: { state: string; attributes?: Record<string, unknown> } | undefined
+): number | null {
+  return parseDryingReading(st)?.minutes ?? null;
 }
 
 /** Runout evaluation & reconciliation handler wired into the production UsageTracker. */
@@ -772,7 +871,8 @@ export async function recordAmsDryingFinished(
   printerName: string,
   amsName: string,
   trayKeys: string[],
-  trayEntityIds: Array<string | null> = []
+  trayEntityIds: Array<string | null> = [],
+  zoneLabel?: string
 ): Promise<number[]> {
   const spools = (await spoolman.getSpools()).filter((s) => !s.archived);
   const matched = new Map<number, Spool>();
@@ -788,13 +888,14 @@ export async function recordAmsDryingFinished(
   await spoolman.ensureLastDriedFieldExist();
   const driedAt = new Date().toISOString();
   const stamped: number[] = [];
+  const unitLabel = zoneLabel ? `${amsName} (${zoneLabel})` : amsName;
   for (const spool of matched.values()) {
     try {
       await spoolman.markSpoolDried(spool.id, driedAt);
       stamped.push(spool.id);
     } catch (err) {
       console.warn(
-        `[usage] Failed to stamp last_dried on spool #${spool.id} after ${printerName} ${amsName} drying:`,
+        `[usage] Failed to stamp last_dried on spool #${spool.id} after ${printerName} ${unitLabel} drying:`,
         err
       );
     }
@@ -802,8 +903,15 @@ export async function recordAmsDryingFinished(
   if (stamped.length > 0) {
     await createActivityLog({
       type: 'spool_dried',
-      message: `${printerName} ${amsName} finished drying. Updated Last Dried date on spool(s) ${stamped.map((id) => `#${id}`).join(', ')}.`,
-      details: { printerName, amsName, spoolIds: stamped, driedAt, source: 'ams_drying' },
+      message: `${printerName} ${unitLabel} finished drying. Updated Last Dried date on spool(s) ${stamped.map((id) => `#${id}`).join(', ')}.`,
+      details: {
+        printerName,
+        amsName,
+        ...(zoneLabel ? { zoneLabel } : {}),
+        spoolIds: stamped,
+        driedAt,
+        source: 'ams_drying',
+      },
     });
   }
   return stamped;
@@ -854,10 +962,10 @@ export async function startUsageTracker(): Promise<void> {
     runoutClear: async prefix => {
       await clearRunoutWarnings(prefix);
     },
-    onDryingFinished: async (printerName, amsName, trayKeys, trayEntityIds) => {
+    onDryingFinished: async (printerName, amsName, trayKeys, trayEntityIds, zoneLabel) => {
       const spoolman = await spoolmanClient();
       if (!spoolman) return;
-      await recordAmsDryingFinished(spoolman, printerName, amsName, trayKeys, trayEntityIds);
+      await recordAmsDryingFinished(spoolman, printerName, amsName, trayKeys, trayEntityIds, zoneLabel);
     },
     checkMoisture: async () => {
       await checkBackgroundHumidityAlerts();
