@@ -1,9 +1,40 @@
 import { NextRequest, NextResponse } from 'next/server';
 import prisma from '@/lib/db';
+import { isAddonMode, isEmbeddedMode } from '@/lib/api/homeassistant';
 import { createActivityLog } from '@/lib/activity-log';
 import { reconnectUsageTracker } from '@/lib/usage/tracker';
 import { isNetworkError } from '@/lib/network-error';
 import { trimTrailingSlashes } from '@/lib/url-safety';
+
+function parseOriginForHost(
+  rawHost: string | null,
+  protocol: 'http' | 'https',
+  allowCommaList: boolean,
+): string | null {
+  if (!rawHost) return null;
+  const candidate = (allowCommaList ? rawHost.split(',')[0] : rawHost).trim();
+  if (!candidate || /[/?#@\\\s,"'<>]/.test(candidate)) return null;
+  for (let i = 0; i < candidate.length; i++) {
+    const code = candidate.charCodeAt(i);
+    if (code <= 0x20 || code === 0x7f) return null;
+  }
+  try {
+    const parsed = new URL(`${protocol}://${candidate}`);
+    if (
+      !parsed.hostname ||
+      parsed.username ||
+      parsed.password ||
+      parsed.pathname !== '/' ||
+      parsed.search ||
+      parsed.hash
+    ) {
+      return null;
+    }
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
 
 /**
  * Get the base URL for redirects from the request.
@@ -11,25 +42,34 @@ import { trimTrailingSlashes } from '@/lib/url-safety';
  */
 function getBaseUrl(request: NextRequest): string {
   // Explicit override always wins
-  if (process.env.NEXTAUTH_URL) {
-    return process.env.NEXTAUTH_URL;
+  const envUrl = process.env.NEXTAUTH_URL?.trim();
+  if (envUrl) {
+    return trimTrailingSlashes(envUrl);
   }
 
-  // Check for forwarded host (reverse proxy scenario)
-  const forwardedHost = request.headers.get('x-forwarded-host');
-  const host = forwardedHost?.split(',')[0].trim() || request.headers.get('host');
+  // Determine protocol (restrict reverse-proxy X-Forwarded-Proto to http/https)
+  const rawProto = request.headers.get('x-forwarded-proto')?.split(',')[0]?.trim().toLowerCase();
+  const protocol: 'http' | 'https' =
+    rawProto === 'http' || rawProto === 'https'
+      ? rawProto
+      : request.nextUrl.protocol === 'https:'
+        ? 'https'
+        : 'http';
 
-  if (!host) {
-    // Fallback to nextUrl.origin (shouldn't happen in practice)
-    console.warn('[OAuth Callback] No host header found, falling back to nextUrl.origin');
-    return request.nextUrl.origin;
+  // Prefer validated X-Forwarded-Host (reverse proxy), then Host, then nextUrl.origin
+  const forwardedOrigin = parseOriginForHost(request.headers.get('x-forwarded-host'), protocol, true);
+  if (forwardedOrigin) {
+    return forwardedOrigin;
   }
 
-  // Determine protocol (check for reverse proxy HTTPS termination)
-  const forwardedProto = request.headers.get('x-forwarded-proto');
-  const protocol = forwardedProto?.split(',')[0].trim() || 'http';
+  const hostOrigin = parseOriginForHost(request.headers.get('host'), protocol, false);
+  if (hostOrigin) {
+    return hostOrigin;
+  }
 
-  return `${protocol}://${host}`;
+  // Fallback to nextUrl.origin
+  console.warn('[OAuth Callback] No valid host header found, falling back to nextUrl.origin');
+  return request.nextUrl.origin;
 }
 
 /**
@@ -37,6 +77,12 @@ function getBaseUrl(request: NextRequest): string {
  * GET /api/auth/ha/callback?code=...&state=...
  */
 export async function GET(request: NextRequest) {
+  if (isEmbeddedMode() || isAddonMode() || process.env.HA_MODE === 'addon') {
+    return NextResponse.json(
+      { error: 'OAuth authentication is only available in external Home Assistant mode' },
+      { status: 400 },
+    );
+  }
   const code = request.nextUrl.searchParams.get('code');
   const state = request.nextUrl.searchParams.get('state');
   const baseUrl = getBaseUrl(request);
