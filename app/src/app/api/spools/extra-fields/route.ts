@@ -126,7 +126,7 @@ export async function GET() {
   } catch (error) {
     console.error('Error fetching filter fields:', error);
     return NextResponse.json(
-      { error: error instanceof Error ? error.message : 'Failed to fetch filter fields' },
+      { error: 'Failed to fetch filter fields' },
       { status: 500 }
     );
   }

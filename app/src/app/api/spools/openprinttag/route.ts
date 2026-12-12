@@ -25,7 +25,7 @@ function extractSpoolmanMessage(error: unknown): string | null {
       if (typeof first?.msg === 'string' && first.msg.trim()) return first.msg.trim();
     }
   } catch {
-    if (body) return body;
+    return null;
   }
   return null;
 }
