@@ -59,7 +59,6 @@ services:
     restart: unless-stopped
     networks:
       - spoolmansync
-    privileged: true
 
 volumes:
   app-data:

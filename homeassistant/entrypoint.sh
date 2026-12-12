@@ -132,14 +132,6 @@ if [ -d "$CONFIG_DIR/.storage" ]; then
     ls -la "$CONFIG_DIR/.storage/" 2>/dev/null
 fi
 
-echo "=== Setting permissions for SpoolmanSync ==="
-# Allow the SpoolmanSync app container to write to config files
-# The app runs as UID 1001 (nextjs user)
-chmod 666 "$CONFIG_DIR/configuration.yaml" 2>/dev/null || true
-chmod 666 "$CONFIG_DIR/automations.yaml" 2>/dev/null || true
-# Make config dir writable so new files can be created
-chmod 777 "$CONFIG_DIR" 2>/dev/null || true
-
 echo "=== Starting Home Assistant ==="
 
 # Start Home Assistant with the original init script
