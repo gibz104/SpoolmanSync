@@ -1,0 +1,591 @@
+import './usage/test-fixtures';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { NextRequest } from 'next/server';
+import prisma from '@/lib/db';
+import type { HAPrinter } from './api/homeassistant';
+import type { Spool } from './api/spoolman';
+import { spoolEvents, SPOOL_UPDATED, type SpoolUpdateEvent } from './events';
+import {
+  getOrCreateWebhookSecret,
+  isWebhookAuthEnabled,
+  isWebhookAuthPending,
+  setWebhookAuthPending,
+  setWebhookTokenRotated,
+  WEBHOOK_TOKEN_HEADER,
+} from './webhook-secret';
+import { saveVirtualPrinters, virtualSlotKey } from './virtual-printers';
+
+const {
+  fromConnection,
+  forAddon,
+  isAddonMode,
+  isEmbeddedMode,
+} = vi.hoisted(() => ({
+  fromConnection: vi.fn(),
+  forAddon: vi.fn(),
+  isAddonMode: vi.fn(() => false),
+  isEmbeddedMode: vi.fn(() => false),
+}));
+
+vi.mock('@/lib/api/homeassistant', async importOriginal => ({
+  ...await importOriginal<typeof import('./api/homeassistant')>(),
+  HomeAssistantClient: { fromConnection, forAddon },
+  isAddonMode,
+  isEmbeddedMode,
+}));
+
+const { POST: webhookPost } = await import('@/app/api/webhook/route');
+const { POST: spoolsPost, DELETE: spoolsDelete } = await import('@/app/api/spools/route');
+const { POST: driedPost } = await import('@/app/api/spools/dried/route');
+const { POST: dryingPost } = await import('@/app/api/printers/drying/route');
+const { POST: syncFilamentPost } = await import('@/app/api/printers/sync-filament/route');
+const {
+  POST: virtualPost,
+  PATCH: virtualPatch,
+  DELETE: virtualDelete,
+} = await import('@/app/api/virtual-printers/route');
+const { GET: settingsGet, POST: settingsPost } = await import('@/app/api/settings/route');
+
+const TRAY_ENTITY = 'sensor.x1c_ams_1_tray_1';
+const TRAY_UNIQUE = 'x1c_serial_ams_1_tray_1';
+const SERIAL = 'A1B2C3D4E5F60718';
+
+function makeSpool(
+  id: number,
+  extra: Record<string, string> = {},
+  overrides: Partial<Spool> = {},
+): Spool {
+  return {
+    id,
+    archived: false,
+    remaining_weight: 850,
+    used_weight: 150,
+    initial_weight: 1000,
+    registered: '2026-01-01T00:00:00Z',
+    location: '',
+    extra,
+    filament: {
+      id: 100 + id,
+      name: `Spool ${id} PLA`,
+      material: 'PLA',
+      color_hex: '112233',
+      multi_color_hexes: null,
+      multi_color_direction: null,
+      density: 1.24,
+      diameter: 1.75,
+      vendor: { id: 1, name: 'Bambu Lab', registered: '2026-01-01T00:00:00Z' },
+      settings_extruder_temp: 220,
+      settings_bed_temp: 55,
+    },
+    ...overrides,
+  };
+}
+
+interface RecordedPatch {
+  id: number;
+  body: Record<string, unknown>;
+}
+
+/**
+ * Stateful in-memory Spoolman server over mocked fetch.
+ * Simulates both Spoolman <0.22 (full-extra overwrite) and >=0.26 (partial merge).
+ */
+function installSpoolman(
+  initialSpools: Spool[],
+  options: { version?: string; failFields?: boolean } = {},
+) {
+  const version = options.version ?? '0.27.1';
+  const isLegacyFullExtra = version.startsWith('0.21.');
+  const spools = structuredClone(initialSpools);
+  const patches: RecordedPatch[] = [];
+  const fields: Array<{ key: string; name: string; field_type: string }> = [
+    { key: 'active_tray', name: 'Active Tray', field_type: 'text' },
+    { key: 'tag', name: 'Tag', field_type: 'text' },
+    { key: 'last_dried', name: 'Last Dried', field_type: 'datetime' },
+  ];
+
+  vi.stubGlobal('fetch', vi.fn(async (input: string | URL, opts: RequestInit = {}) => {
+    const url = String(input);
+    const method = (opts.method || 'GET').toUpperCase();
+    const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), {
+      status,
+      headers: { 'Content-Type': 'application/json' },
+    });
+
+    if (url.endsWith('/info')) return json({ version });
+    if (url.endsWith('/field/spool') || url.includes('/field/spool/')) {
+      if (options.failFields) return new Response('Internal Server Error', { status: 500 });
+      return json(fields);
+    }
+
+    const one = url.match(/\/spool\/(\d+)$/);
+    if (one) {
+      const id = Number(one[1]);
+      const spool = spools.find((s) => s.id === id);
+      if (!spool) return new Response('Not Found', { status: 404 });
+
+      if (method === 'PATCH') {
+        const body = JSON.parse(String(opts.body || '{}')) as Record<string, unknown>;
+        patches.push({ id, body });
+        if (body.extra && typeof body.extra === 'object') {
+          const incoming = body.extra as Record<string, string | null>;
+          if (isLegacyFullExtra) {
+            const replaced: Record<string, string> = {};
+            for (const [k, v] of Object.entries(incoming)) {
+              if (v !== null) replaced[k] = v;
+            }
+            spool.extra = replaced;
+          } else {
+            const next = { ...spool.extra };
+            for (const [k, v] of Object.entries(incoming)) {
+              if (v === null) delete next[k];
+              else next[k] = v;
+            }
+            spool.extra = next;
+          }
+        }
+        if ('location' in body) {
+          spool.location = typeof body.location === 'string' ? body.location : '';
+        }
+        return json(structuredClone(spool));
+      }
+      return json(structuredClone(spool));
+    }
+
+    if (/\/spool(\?.*)?$/.test(url)) {
+      return json(structuredClone(spools));
+    }
+
+    return new Response('Not Found', { status: 404 });
+  }));
+
+  return { spools, patches };
+}
+
+function makeWebhookReq(body: Record<string, unknown>, token?: string): NextRequest {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (token !== undefined) headers[WEBHOOK_TOKEN_HEADER] = token;
+  return new NextRequest('http://localhost/api/webhook', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(body),
+  });
+}
+
+function makeJsonReq(url: string, method: string, body: Record<string, unknown>): NextRequest {
+  return new NextRequest(url, {
+    method,
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+}
+
+function makeHaClient(overrides: Record<string, unknown> = {}) {
+  return {
+    getTrayEntityRegistry: vi.fn(async () => new Map([
+      [TRAY_ENTITY, { uniqueId: TRAY_UNIQUE, platform: 'bambu_lab' }],
+    ])),
+    getEntityIdToUniqueIdMap: vi.fn(async () => new Map([
+      [TRAY_ENTITY, TRAY_UNIQUE],
+    ])),
+    getState: vi.fn(async () => ({
+      entity_id: TRAY_ENTITY,
+      state: 'Bambu PLA Basic',
+      attributes: { name: 'Bambu PLA Basic', tray_uuid: SERIAL, type: 'PLA' },
+    })),
+    discoverPrinters: vi.fn(async (): Promise<HAPrinter[]> => []),
+    callService: vi.fn(async () => ({})),
+    checkConnection: vi.fn(async () => true),
+    ...overrides,
+  };
+}
+
+beforeEach(async () => {
+  await prisma.settings.deleteMany();
+  await prisma.activityLog.deleteMany();
+  await prisma.spoolmanConnection.deleteMany();
+  await prisma.hAConnection.deleteMany();
+  await prisma.spoolmanConnection.create({ data: { url: 'http://spoolman.test' } });
+  isAddonMode.mockReturnValue(false);
+  isEmbeddedMode.mockReturnValue(false);
+  fromConnection.mockReset();
+  fromConnection.mockResolvedValue(makeHaClient());
+  forAddon.mockReset();
+  forAddon.mockReturnValue(makeHaClient());
+});
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.clearAllMocks();
+});
+
+describe('POST /api/webhook M5 pending auth auto-activation', () => {
+  it('allows pre-restart tokenless webhooks while pending, then locks in auth on first valid token', async () => {
+    const secret = await getOrCreateWebhookSecret();
+    await setWebhookAuthPending(true);
+    installSpoolman([makeSpool(1)]);
+
+    // Pre-restart in-memory HA rest_command (no token) must NOT 401.
+    const preRestartRes = await webhookPost(makeWebhookReq({ event: 'unknown_ping' }));
+    expect(preRestartRes.status).toBe(200);
+    expect(await isWebhookAuthEnabled()).toBe(false);
+    expect(await isWebhookAuthPending()).toBe(true);
+
+    // Wrong token must NOT activate auth.
+    const wrongTokenRes = await webhookPost(makeWebhookReq({ event: 'unknown_ping' }, 'wrong-token'));
+    expect(wrongTokenRes.status).toBe(200);
+    expect(await isWebhookAuthEnabled()).toBe(false);
+    expect(await isWebhookAuthPending()).toBe(true);
+
+    // First webhook after a manual HA restart carrying the valid secret enables auth and clears pending.
+    const validRes = await webhookPost(makeWebhookReq({ event: 'unknown_ping' }, secret));
+    expect(validRes.status).toBe(200);
+    expect(await isWebhookAuthEnabled()).toBe(true);
+    expect(await isWebhookAuthPending()).toBe(false);
+
+    // Subsequent tokenless requests are now rejected with 401.
+    const postActivateUnauth = await webhookPost(makeWebhookReq({ event: 'unknown_ping' }));
+    expect(postActivateUnauth.status).toBe(401);
+
+    // Subsequent requests with valid token continue to succeed.
+    const postActivateValid = await webhookPost(makeWebhookReq({ event: 'unknown_ping' }, secret));
+    expect(postActivateValid.status).toBe(200);
+  });
+});
+
+describe('POST /api/webhook M3a idempotent RFID auto-match', () => {
+  it('short-circuits as a no-op when matchedSpool is already on trayUniqueId with no duplicate spools', async () => {
+    const { patches } = installSpoolman([
+      makeSpool(
+        1,
+        { tag: JSON.stringify(SERIAL), active_tray: JSON.stringify(TRAY_UNIQUE) },
+        { location: 'Custom Shelf Location' },
+      ),
+    ]);
+
+    const events: SpoolUpdateEvent[] = [];
+    const unsub = spoolEvents.on(SPOOL_UPDATED, (e) => events.push(e as SpoolUpdateEvent));
+    try {
+      const res = await webhookPost(makeWebhookReq({
+        event: 'tray_change',
+        tray_entity_id: TRAY_ENTITY,
+        tray_uuid: SERIAL,
+        name: 'Bambu PLA Basic',
+        material: 'PLA',
+      }));
+      expect(res.status).toBe(200);
+      expect(await res.json()).toMatchObject({ status: 'unchanged', matchedBy: 'spool_serial' });
+      expect(patches).toHaveLength(0);
+      expect(events).toHaveLength(0);
+      expect(await prisma.activityLog.count()).toBe(0);
+    } finally {
+      unsub();
+    }
+  });
+
+  it('still migrates a spool holding the legacy entity_id key to trayUniqueId', async () => {
+    const { spools, patches } = installSpoolman([
+      makeSpool(1, { tag: JSON.stringify(SERIAL), active_tray: JSON.stringify(TRAY_ENTITY) }),
+    ]);
+
+    const res = await webhookPost(makeWebhookReq({
+      event: 'tray_change',
+      tray_entity_id: TRAY_ENTITY,
+      tray_uuid: SERIAL,
+      name: 'Bambu PLA Basic',
+      material: 'PLA',
+    }));
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ status: 'success', matchedBy: 'spool_serial' });
+    expect(patches.length).toBeGreaterThan(0);
+    expect(spools[0].extra.active_tray).toBe(JSON.stringify(TRAY_UNIQUE));
+  });
+
+  it('still cleans up another spool holding trayUniqueId or legacy tray_entity_id', async () => {
+    const { spools } = installSpoolman([
+      makeSpool(1, { tag: JSON.stringify(SERIAL), active_tray: JSON.stringify(TRAY_UNIQUE) }),
+      makeSpool(2, { active_tray: JSON.stringify(TRAY_UNIQUE) }),
+      makeSpool(3, { active_tray: JSON.stringify(TRAY_ENTITY) }),
+    ]);
+
+    const res = await webhookPost(makeWebhookReq({
+      event: 'tray_change',
+      tray_entity_id: TRAY_ENTITY,
+      tray_uuid: SERIAL,
+      name: 'Bambu PLA Basic',
+      material: 'PLA',
+    }));
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ status: 'success', matchedBy: 'spool_serial' });
+    expect(spools.find((s) => s.id === 1)?.extra.active_tray).toBe(JSON.stringify(TRAY_UNIQUE));
+    expect(spools.find((s) => s.id === 2)?.extra.active_tray).toBeUndefined();
+    expect(spools.find((s) => s.id === 3)?.extra.active_tray).toBeUndefined();
+  });
+});
+
+describe('POST /api/webhook M3b Virtual Dryer last_dried on RFID auto-assign', () => {
+  it('sequentially stamps last_dried AFTER assignSpoolToTray when moving from a Virtual Dryer (Spoolman <0.22 safe)', async () => {
+    await saveVirtualPrinters([
+      {
+        id: 'dryer-1',
+        name: 'Sunlu S4',
+        slots: [{ id: 'slot-1', number: 1 }],
+        isDryer: true,
+      },
+    ]);
+    const dryerKey = virtualSlotKey('Sunlu S4', 1);
+    const { spools, patches } = installSpoolman(
+      [makeSpool(7, { tag: JSON.stringify(SERIAL), active_tray: JSON.stringify(dryerKey) })],
+      { version: '0.21.0' },
+    );
+
+    const events: SpoolUpdateEvent[] = [];
+    const unsub = spoolEvents.on(SPOOL_UPDATED, (e) => events.push(e as SpoolUpdateEvent));
+    try {
+      const res = await webhookPost(makeWebhookReq({
+        event: 'tray_change',
+        tray_entity_id: TRAY_ENTITY,
+        tray_uuid: SERIAL,
+        name: 'Bambu PLA Basic',
+        material: 'PLA',
+      }));
+      expect(res.status).toBe(200);
+      expect(await res.json()).toMatchObject({ status: 'success', markedDried: true });
+
+      // Must write active_tray FIRST and last_dried SECOND, preserving active_tray on Spoolman <0.22.
+      expect(patches).toHaveLength(2);
+      expect((patches[0].body.extra as Record<string, string>).active_tray).toBe(JSON.stringify(TRAY_UNIQUE));
+      expect((patches[0].body.extra as Record<string, string>).last_dried).toBeUndefined();
+      expect((patches[1].body.extra as Record<string, string>).active_tray).toBe(JSON.stringify(TRAY_UNIQUE));
+      expect((patches[1].body.extra as Record<string, string>).last_dried).toBeDefined();
+
+      expect(spools[0].extra.active_tray).toBe(JSON.stringify(TRAY_UNIQUE));
+      expect(spools[0].extra.last_dried).toBeDefined();
+
+      const logs = await prisma.activityLog.findMany({ orderBy: { createdAt: 'asc' } });
+      expect(logs.some((l) => l.type === 'spool_dried' && l.message.includes('Sunlu S4'))).toBe(true);
+      expect(logs.some((l) => l.type === 'spool_change')).toBe(true);
+      expect(events.some((e) => e.type === 'assign' && e.spoolId === 7)).toBe(true);
+    } finally {
+      unsub();
+    }
+  });
+
+  it('does not stamp last_dried when leaving a non-dryer virtual printer', async () => {
+    await saveVirtualPrinters([
+      {
+        id: 'shelf-1',
+        name: 'Dry Box A',
+        slots: [{ id: 'slot-1', number: 1 }],
+      },
+    ]);
+    const shelfKey = virtualSlotKey('Dry Box A', 1);
+    const { spools, patches } = installSpoolman([
+      makeSpool(7, { tag: JSON.stringify(SERIAL), active_tray: JSON.stringify(shelfKey) }),
+    ]);
+
+    const res = await webhookPost(makeWebhookReq({
+      event: 'tray_change',
+      tray_entity_id: TRAY_ENTITY,
+      tray_uuid: SERIAL,
+      name: 'Bambu PLA Basic',
+      material: 'PLA',
+    }));
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.markedDried).toBeUndefined();
+    expect(patches).toHaveLength(1);
+    expect(spools[0].extra.last_dried).toBeUndefined();
+    const logs = await prisma.activityLog.findMany();
+    expect(logs.some((l) => l.type === 'spool_dried')).toBe(false);
+  });
+
+  it('keeps RFID auto-assign succeeding if markSpoolDried fails (best-effort isolation)', async () => {
+    await saveVirtualPrinters([
+      {
+        id: 'dryer-1',
+        name: 'Sunlu S4',
+        slots: [{ id: 'slot-1', number: 1 }],
+        isDryer: true,
+      },
+    ]);
+    const dryerKey = virtualSlotKey('Sunlu S4', 1);
+    const { spools } = installSpoolman(
+      [makeSpool(7, { tag: JSON.stringify(SERIAL), active_tray: JSON.stringify(dryerKey) })],
+      { failFields: true },
+    );
+
+    const events: SpoolUpdateEvent[] = [];
+    const unsub = spoolEvents.on(SPOOL_UPDATED, (e) => events.push(e as SpoolUpdateEvent));
+    try {
+      const res = await webhookPost(makeWebhookReq({
+        event: 'tray_change',
+        tray_entity_id: TRAY_ENTITY,
+        tray_uuid: SERIAL,
+        name: 'Bambu PLA Basic',
+        material: 'PLA',
+      }));
+      expect(res.status).toBe(200);
+      const body = await res.json();
+      expect(body.status).toBe('success');
+      expect(body.markedDried).toBeUndefined();
+      expect(spools[0].extra.active_tray).toBe(JSON.stringify(TRAY_UNIQUE));
+      expect(events.some((e) => e.type === 'assign' && e.spoolId === 7)).toBe(true);
+    } finally {
+      unsub();
+    }
+  });
+});
+
+describe('H5-be silent SSE refresh events across manual mutation routes', () => {
+  it('emits silent type "refresh" from POST/DELETE /api/spools and POST /api/spools/dried', async () => {
+    installSpoolman([makeSpool(4)]);
+    const events: SpoolUpdateEvent[] = [];
+    const unsub = spoolEvents.on(SPOOL_UPDATED, (e) => events.push(e as SpoolUpdateEvent));
+    try {
+      const assignRes = await spoolsPost(makeJsonReq('http://localhost/api/spools', 'POST', {
+        spoolId: 4,
+        trayId: TRAY_UNIQUE,
+      }));
+      expect(assignRes.status).toBe(200);
+
+      const unassignRes = await spoolsDelete(makeJsonReq('http://localhost/api/spools', 'DELETE', {
+        spoolId: 4,
+      }));
+      expect(unassignRes.status).toBe(200);
+
+      const driedRes = await driedPost(makeJsonReq('http://localhost/api/spools/dried', 'POST', {
+        spoolId: 4,
+      }));
+      expect(driedRes.status).toBe(200);
+
+      expect(events).toHaveLength(3);
+      expect(events.every((e) => e.type === 'refresh')).toBe(true);
+      expect(events[0]).toMatchObject({ type: 'refresh', spoolId: 4, trayId: TRAY_UNIQUE });
+      expect(events[1]).toMatchObject({ type: 'refresh', spoolId: 4 });
+      expect(events[2]).toMatchObject({ type: 'refresh', spoolId: 4 });
+    } finally {
+      unsub();
+    }
+  });
+
+  it('emits silent type "refresh" from POST /api/printers/drying (start and stop) and POST /api/printers/sync-filament', async () => {
+    installSpoolman([makeSpool(5)]);
+    const printer: HAPrinter = {
+      brand: 'bambu_lab',
+      entity_id: 'sensor.x1c_print_status',
+      name: 'X1C',
+      state: 'idle',
+      prefix: 'x1c',
+      device_id: 'printer-dev-1',
+      ams_units: [{
+        entity_id: 'sensor.x1c_ams_1',
+        name: 'AMS 2 Pro',
+        ams_number: 1,
+        device_id: 'ams-dev-1',
+        can_dry: true,
+        max_drying_temp: 65,
+        trays: [{
+          entity_id: TRAY_ENTITY,
+          unique_id: TRAY_UNIQUE,
+          tray_number: 1,
+          tray_uuid: '0000000000000000',
+        }],
+      }],
+      external_spools: [],
+    };
+    fromConnection.mockResolvedValue(makeHaClient({
+      discoverPrinters: vi.fn(async () => [printer]),
+    }));
+
+    const events: SpoolUpdateEvent[] = [];
+    const unsub = spoolEvents.on(SPOOL_UPDATED, (e) => events.push(e as SpoolUpdateEvent));
+    try {
+      const startRes = await dryingPost(makeJsonReq('http://localhost/api/printers/drying', 'POST', {
+        action: 'start',
+        deviceId: 'ams-dev-1',
+        temp: 55,
+        duration: 4,
+        rotateTray: true,
+      }));
+      expect(startRes.status).toBe(200);
+
+      const stopRes = await dryingPost(makeJsonReq('http://localhost/api/printers/drying', 'POST', {
+        action: 'stop',
+        deviceId: 'ams-dev-1',
+      }));
+      expect(stopRes.status).toBe(200);
+
+      const syncRes = await syncFilamentPost(makeJsonReq('http://localhost/api/printers/sync-filament', 'POST', {
+        spoolId: 5,
+        trayId: TRAY_UNIQUE,
+      }));
+      expect(syncRes.status).toBe(200);
+
+      expect(events).toHaveLength(3);
+      expect(events.every((e) => e.type === 'refresh')).toBe(true);
+      expect(events[2]).toMatchObject({ type: 'refresh', spoolId: 5, trayId: TRAY_UNIQUE });
+    } finally {
+      unsub();
+    }
+  });
+
+  it('emits silent type "refresh" from POST, PATCH, and DELETE /api/virtual-printers', async () => {
+    installSpoolman([]);
+    const events: SpoolUpdateEvent[] = [];
+    const unsub = spoolEvents.on(SPOOL_UPDATED, (e) => events.push(e as SpoolUpdateEvent));
+    try {
+      const createRes = await virtualPost(makeJsonReq('http://localhost/api/virtual-printers', 'POST', {
+        name: 'Dryer Box',
+        slotCount: 2,
+        isDryer: true,
+      }));
+      expect(createRes.status).toBe(200);
+      const created = await createRes.json();
+      const id = created.virtualPrinter.id as string;
+
+      const patchRes = await virtualPatch(makeJsonReq('http://localhost/api/virtual-printers', 'PATCH', {
+        id,
+        action: 'addSlot',
+      }));
+      expect(patchRes.status).toBe(200);
+
+      const deleteRes = await virtualDelete(makeJsonReq('http://localhost/api/virtual-printers', 'DELETE', {
+        id,
+      }));
+      expect(deleteRes.status).toBe(200);
+
+      expect(events).toHaveLength(3);
+      expect(events.every((e) => e.type === 'refresh')).toBe(true);
+    } finally {
+      unsub();
+    }
+  });
+});
+
+describe('M12c webhookTokenRotated in /api/settings', () => {
+  it('marks webhook_token_rotated on regenerate_webhook_secret and exposes webhookTokenRotated in GET (external & addon)', async () => {
+    const initial = await (await settingsGet()).json();
+    expect(initial.webhookTokenRotated).toBe(false);
+
+    const regenRes = await settingsPost(makeJsonReq('http://localhost/api/settings', 'POST', {
+      type: 'regenerate_webhook_secret',
+    }));
+    expect(regenRes.status).toBe(200);
+
+    const afterExternal = await (await settingsGet()).json();
+    expect(afterExternal.webhookTokenRotated).toBe(true);
+    expect(afterExternal.hasWebhookSecret).toBe(true);
+
+    // Also exposed in add-on mode branch of GET /api/settings.
+    isAddonMode.mockReturnValue(true);
+    const afterAddon = await (await settingsGet()).json();
+    expect(afterAddon.addonMode).toBe(true);
+    expect(afterAddon.webhookTokenRotated).toBe(true);
+
+    // Clearing the flag (as /api/automations does) resets GET /api/settings to false.
+    await setWebhookTokenRotated(false);
+    const clearedAddon = await (await settingsGet()).json();
+    expect(clearedAddon.webhookTokenRotated).toBe(false);
+  });
+});

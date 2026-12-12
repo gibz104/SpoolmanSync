@@ -1,14 +1,23 @@
 import { NextRequest, NextResponse } from 'next/server';
 import prisma from '@/lib/db';
-import { SpoolmanClient } from '@/lib/api/spoolman';
+import { SpoolmanClient, parseExtraValue } from '@/lib/api/spoolman';
 import { HomeAssistantClient } from '@/lib/api/homeassistant';
 import { spoolEvents, SPOOL_UPDATED, SpoolUpdateEvent } from '@/lib/events';
 import { createActivityLog } from '@/lib/activity-log';
-import { getWebhookSecret, isWebhookAuthEnabled, tokensMatch, WEBHOOK_TOKEN_HEADER } from '@/lib/webhook-secret';
+import {
+  getWebhookSecret,
+  isWebhookAuthEnabled,
+  enableWebhookAuth,
+  isWebhookAuthPending,
+  setWebhookAuthPending,
+  tokensMatch,
+  WEBHOOK_TOKEN_HEADER,
+} from '@/lib/webhook-secret';
 import { isValidTrayUuid, classifyTrayState, isActivePrintState, isPhantomSerialReport } from '@/lib/webhook-helpers';
 import { processGlobal } from '@/lib/process-global';
 import { trayCarriesSpoolSerial } from '@/lib/creality';
 import { applyLocationSync } from '@/lib/spool-location';
+import { findVirtualDryerForKey, getVirtualPrinters } from '@/lib/virtual-printers';
 import { parseJsonObject } from '@/lib/url-safety';
 
 /**
@@ -41,6 +50,16 @@ export async function POST(request: NextRequest) {
         if (!tokensMatch(provided, configuredSecret)) {
           return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
         }
+      }
+    } else if (await isWebhookAuthPending()) {
+      // Add-on auto-configure defers auth enforcement until Home Assistant restarts.
+      // If the user restarted HA manually outside SpoolmanSync, the first webhook
+      // carrying the matching secret proves the new config is live — enable auth now.
+      const configuredSecret = await getWebhookSecret();
+      const provided = request.headers.get(WEBHOOK_TOKEN_HEADER);
+      if (configuredSecret && tokensMatch(provided, configuredSecret)) {
+        await enableWebhookAuth();
+        await setWebhookAuthPending(false);
       }
     }
 
@@ -298,7 +317,71 @@ export async function POST(request: NextRequest) {
         const matchedSpool = await client.findSpoolByTag(tray_uuid);
 
         if (matchedSpool) {
+          const jsonTrayUniqueId = JSON.stringify(trayUniqueId);
+          const jsonTrayEntityId = JSON.stringify(tray_entity_id);
+          const alreadyOnTray = matchedSpool.extra?.['active_tray'] === jsonTrayUniqueId;
+          const otherSpoolsOnTray = spools.filter(
+            (s) =>
+              s.id !== matchedSpool.id &&
+              (s.extra?.['active_tray'] === jsonTrayUniqueId ||
+                s.extra?.['active_tray'] === jsonTrayEntityId),
+          );
+
+          // Idempotent no-op when this spool is already assigned under the
+          // stable unique_id and no duplicate/legacy spool shares the tray.
+          // Prevents clobbering custom locations and spamming toasts/logs on HA reconnect.
+          if (alreadyOnTray && otherSpoolsOnTray.length === 0) {
+            return NextResponse.json({
+              status: 'unchanged',
+              spool: matchedSpool,
+              matchedBy: 'spool_serial',
+            });
+          }
+
+          // Clean up any other spool still holding the legacy entity_id key
+          // when unique_id differs (assignSpoolToTray queries by trayUniqueId).
+          if (trayUniqueId !== tray_entity_id) {
+            for (const other of otherSpoolsOnTray) {
+              if (other.extra?.['active_tray'] === jsonTrayEntityId) {
+                await client.unassignSpoolFromTray(other.id);
+              }
+            }
+          }
+
+          // Check if the spool is leaving a Virtual Printer marked as a dryer
+          // before reassigning, so we can auto-stamp extra.last_dried afterward.
+          let leftDryerName: string | null = null;
+          try {
+            const prevTray = parseExtraValue(matchedSpool.extra?.['active_tray']).trim();
+            if (prevTray && prevTray !== trayUniqueId && prevTray !== tray_entity_id) {
+              const virtualPrinters = await getVirtualPrinters();
+              const prevDryer = findVirtualDryerForKey(prevTray, virtualPrinters);
+              if (prevDryer) {
+                leftDryerName = prevDryer.name;
+              }
+            }
+          } catch {
+            // Best-effort; never block RFID auto-assignment
+          }
+
           await client.assignSpoolToTray(matchedSpool.id, trayUniqueId);
+
+          // Sequentially stamp last_dried AFTER assignSpoolToTray completes so
+          // Spoolman <0.22 full-extra read-modify-write never reverts active_tray.
+          let markedDried = false;
+          if (leftDryerName) {
+            try {
+              await client.markSpoolDried(matchedSpool.id);
+              markedDried = true;
+              await createActivityLog({
+                type: 'spool_dried',
+                message: `Updated last dried date on spool #${matchedSpool.id} after leaving dryer "${leftDryerName}"`,
+                details: { spoolId: matchedSpool.id, dryer: leftDryerName, source: 'virtual_dryer' },
+              });
+            } catch (err) {
+              console.warn(`Could not stamp last_dried on spool #${matchedSpool.id}:`, err);
+            }
+          }
 
           // Emit real-time update event
           const updateEvent: SpoolUpdateEvent = {
@@ -320,6 +403,7 @@ export async function POST(request: NextRequest) {
             status: 'success',
             spool: matchedSpool,
             matchedBy: 'spool_serial',
+            ...(markedDried ? { markedDried: true } : {}),
           });
         }
       }
