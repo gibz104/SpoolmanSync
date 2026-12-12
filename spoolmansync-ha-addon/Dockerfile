@@ -64,9 +64,10 @@ COPY --from=builder /app/src/generated ./src/generated
 # Copy the production node_modules (includes the Prisma CLI for migrations)
 COPY --from=prod-deps /app/node_modules ./node_modules
 
-# Copy nginx config and run script
+# Copy nginx template and run script
 # Paths are relative to repo root (build context set in CI workflow)
-COPY spoolmansync-ha-addon/rootfs/etc/nginx/http.d/default.conf /etc/nginx/http.d/default.conf
+RUN rm -f /etc/nginx/http.d/default.conf
+COPY spoolmansync-ha-addon/rootfs/etc/nginx/default.conf.template /etc/nginx/default.conf.template
 COPY spoolmansync-ha-addon/rootfs/run.sh /run.sh
 RUN chmod a+x /run.sh
 
