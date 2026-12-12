@@ -135,6 +135,21 @@ describe('buildBambuFilamentPayload & resolveBambuTrayColor', () => {
     });
   });
 
+  it('resolves finish-first materials to their base plastic preset (Silk PLA, Matte PETG)', () => {
+    expect(buildBambuFilamentPayload('sensor.t1', makeSpool({ material: 'Silk PLA' }))).toMatchObject({
+      tray_info_idx: 'GFL99',
+      tray_type: 'PLA',
+      nozzle_temp_min: 190,
+      nozzle_temp_max: 230,
+    });
+    expect(buildBambuFilamentPayload('sensor.t1', makeSpool({ material: 'Matte PETG' }))).toMatchObject({
+      tray_info_idx: 'GFG99',
+      tray_type: 'PETG',
+      nozzle_temp_min: 220,
+      nozzle_temp_max: 260,
+    });
+  });
+
   it('uses Spoolman filament extra.bambu_profile_id override and settings_extruder_temp when provided', () => {
     const payload = buildBambuFilamentPayload('sensor.x1c_ams_1_tray_1', makeSpool({
       material: 'PLA',
