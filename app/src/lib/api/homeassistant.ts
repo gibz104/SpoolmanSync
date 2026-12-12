@@ -864,28 +864,17 @@ export class HomeAssistantClient {
       getEffectiveTranslationKey(e) === 'print_status'
     );
 
-    if (printerEntities.length === 0) {
-      const allBambuEntities = entities.filter(e => e.platform === 'bambu_lab');
-      const disabledPrintStatus = allBambuEntities.filter(
-        e => Boolean(e.disabled_by) && getEffectiveTranslationKey(e) === 'print_status'
-      );
-      if (disabledPrintStatus.length > 0) {
-        console.warn(
-          `[HA Discovery] Found ${disabledPrintStatus.length} disabled bambu_lab print_status entity(ies) (${disabledPrintStatus.map(e => e.entity_id).join(', ')}). Enable the print_status sensor in Home Assistant so SpoolmanSync can discover the printer.`
-        );
-      } else if (allBambuEntities.length > 0) {
-        console.warn(
-          `[HA Discovery] Found ${allBambuEntities.length} bambu_lab entity(ies) in Home Assistant, but none with translation_key="print_status".`
-        );
-      }
-    }
-
     // Deduplicate by device_id — ha-bambulab may create versioned entities
     const seenDevices = new Set<string>();
+    const skippedPrintStatusNoDevice: string[] = [];
     const printers: HAPrinter[] = [];
 
     for (const printerEntity of printerEntities) {
-      if (!printerEntity.device_id || seenDevices.has(printerEntity.device_id)) continue;
+      if (!printerEntity.device_id) {
+        skippedPrintStatusNoDevice.push(printerEntity.entity_id);
+        continue;
+      }
+      if (seenDevices.has(printerEntity.device_id)) continue;
       seenDevices.add(printerEntity.device_id);
 
       // If multiple print_status entities exist for this device, pick the best one
@@ -1219,9 +1208,42 @@ export class HomeAssistantClient {
       printers.push(printer);
     }
 
+    // Log Bambu discovery gaps only when zero Bambu printers were found despite bambu_lab entities existing
+    const allBambuEntities = entities.filter(e => e.platform === 'bambu_lab');
+    if (printers.length === 0 && allBambuEntities.length > 0) {
+      const disabledPrintStatus = allBambuEntities.filter(
+        e => Boolean(e.disabled_by) && getEffectiveTranslationKey(e) === 'print_status'
+      );
+      if (disabledPrintStatus.length > 0) {
+        console.warn(
+          `[HA Discovery] Found ${disabledPrintStatus.length} disabled bambu_lab print_status entity(ies) (${disabledPrintStatus.map(e => e.entity_id).join(', ')}). Enable the print_status sensor in Home Assistant so SpoolmanSync can discover the printer.`
+        );
+      } else if (skippedPrintStatusNoDevice.length > 0) {
+        console.warn(
+          `[HA Discovery] Found bambu_lab print_status entity(ies) with no device_id (${skippedPrintStatusNoDevice.join(', ')}); cannot link printer devices.`
+        );
+      } else {
+        const sampleSensors = [...new Set(
+          allBambuEntities
+            .filter(e => !e.disabled_by && e.entity_id.startsWith('sensor.'))
+            .map(e => (e.translation_key ? `key:${e.translation_key}` : `id:${e.entity_id}`))
+        )].slice(0, 12);
+        console.warn(
+          `[HA Discovery] Found ${allBambuEntities.length} bambu_lab entity(ies) in Home Assistant, but none with translation_key="print_status"${sampleSensors.length > 0 ? ` (sample sensors: ${sampleSensors.join(', ')})` : ''}.`
+        );
+      }
+    }
+
     // Discover Creality printers from ha_creality_ws integration
     const crealityPrinters = this.discoverCrealityPrinters(entities, devices, stateMap);
     printers.push(...crealityPrinters);
+
+    if (printers.length === 0 && allBambuEntities.length === 0) {
+      const crealityEntityCount = entities.filter(e => e.platform === 'ha_creality_ws').length;
+      console.warn(
+        `[HA Discovery] Discovered 0 printers (entity registry has ${entities.length} total entity(ies), 0 bambu_lab, ${crealityEntityCount} ha_creality_ws).`
+      );
+    }
 
     // Single-spool / non-AMS printers (e.g. Ender 3 V3 KE with no CFS) expose no
     // assignable slot, so they can't be tracked. Synthesize one virtual external

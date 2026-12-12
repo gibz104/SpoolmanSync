@@ -22,8 +22,9 @@ vi.mock('@/lib/db', () => ({
   },
 }));
 
+const mockGetHiddenPrinters = vi.fn<() => Promise<{ entryId: string; title: string }[]>>(async () => []);
 vi.mock('@/app/api/printers/setup/route', () => ({
-  getHiddenPrinters: vi.fn(async () => []),
+  getHiddenPrinters: () => mockGetHiddenPrinters(),
 }));
 
 vi.mock('@/lib/virtual-printers', () => ({
@@ -64,6 +65,7 @@ describe('GET /api/printers error surfacing and discoverOnly mode (#116)', () =>
 
   beforeEach(() => {
     vi.clearAllMocks();
+    mockGetHiddenPrinters.mockResolvedValue([]);
     mockSpoolmanConnFindFirst.mockResolvedValue({ url: 'https://spoolman.local' });
     mockSettingsFindUnique.mockResolvedValue(null);
     mockAutomationFindMany.mockResolvedValue([]);
@@ -105,9 +107,23 @@ describe('GET /api/printers error surfacing and discoverOnly mode (#116)', () =>
     const body = await res.json();
     expect(body.error).toContain('SPOOLMAN_ALLOWED_HOSTS');
   });
+
+  it('warns when all discovered printers are filtered out by hidden_printers', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    discoverPrinters.mockResolvedValue([{ ...samplePrinter, entry_id: 'entry_p1s' }]);
+    mockGetHiddenPrinters.mockResolvedValue([{ entryId: 'entry_p1s', title: 'P1S' }]);
+
+    const res = await GET(new NextRequest('http://app/api/printers?discoverOnly=true'));
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.printers).toEqual([]);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('All 1 discovered printer(s) are hidden'));
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('entry_p1s'));
+    warn.mockRestore();
+  });
 });
 
-describe('HomeAssistantClient.discoverPrinters disabled print_status diagnostics (#116)', () => {
+describe('HomeAssistantClient.discoverPrinters zero-printer diagnostics (#116)', () => {
   it('warns clearly when bambu_lab print_status is disabled in Home Assistant', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const client = new HomeAssistantClient('http://ha', 'token');
@@ -140,6 +156,117 @@ describe('HomeAssistantClient.discoverPrinters disabled print_status diagnostics
     expect(printers).toEqual([]);
     expect(warn).toHaveBeenCalledWith(expect.stringContaining('disabled bambu_lab print_status'));
     expect(warn).toHaveBeenCalledWith(expect.stringContaining('sensor.p1s_01p_print_status'));
+    warn.mockRestore();
+  });
+
+  it('logs sample sensor keys and ids when bambu_lab entities exist without print_status', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const client = new HomeAssistantClient('http://ha', 'token');
+    vi.spyOn(client, 'getEntityAndDeviceRegistry').mockResolvedValue({
+      entities: [
+        {
+          entity_id: 'sensor.p1s_01p_status_new',
+          platform: 'bambu_lab',
+          device_id: 'dev_p1s',
+          translation_key: 'printer_status',
+          translation_placeholders: null,
+          disabled_by: null,
+          unique_id: 'P1S_01P_status_new',
+        },
+        {
+          entity_id: 'sensor.p1s_01p_mystery',
+          platform: 'bambu_lab',
+          device_id: 'dev_p1s',
+          translation_key: null,
+          translation_placeholders: null,
+          disabled_by: null,
+          unique_id: 'P1S_01P_mystery',
+        },
+      ],
+      devices: [],
+    });
+    vi.spyOn(client, 'getStates').mockResolvedValue([]);
+
+    const printers = await client.discoverPrinters();
+    expect(printers).toEqual([]);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('sample sensors: key:printer_status, id:sensor.p1s_01p_mystery'));
+    warn.mockRestore();
+  });
+
+  it('warns when a bambu_lab print_status entity has no device_id', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const client = new HomeAssistantClient('http://ha', 'token');
+    vi.spyOn(client, 'getEntityAndDeviceRegistry').mockResolvedValue({
+      entities: [
+        {
+          entity_id: 'sensor.p1s_01p_print_status',
+          platform: 'bambu_lab',
+          device_id: null,
+          translation_key: 'print_status',
+          translation_placeholders: null,
+          disabled_by: null,
+          unique_id: 'P1S_01P_print_status',
+        },
+      ],
+      devices: [],
+    });
+    vi.spyOn(client, 'getStates').mockResolvedValue([]);
+
+    const printers = await client.discoverPrinters();
+    expect(printers).toEqual([]);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('no device_id (sensor.p1s_01p_print_status)'));
+    warn.mockRestore();
+  });
+
+  it('warns with total entity count when no bambu_lab or ha_creality_ws entities are present', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const client = new HomeAssistantClient('http://ha', 'token');
+    vi.spyOn(client, 'getEntityAndDeviceRegistry').mockResolvedValue({
+      entities: [
+        {
+          entity_id: 'sensor.sun_next_dawn',
+          platform: 'sun',
+          device_id: null,
+          translation_key: null,
+          translation_placeholders: null,
+          disabled_by: null,
+          unique_id: 'sun_next_dawn',
+        },
+      ],
+      devices: [],
+    });
+    vi.spyOn(client, 'getStates').mockResolvedValue([]);
+
+    const printers = await client.discoverPrinters();
+    expect(printers).toEqual([]);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('1 total entity(ies), 0 bambu_lab, 0 ha_creality_ws'));
+    warn.mockRestore();
+  });
+
+  it('emits no warnings when a printer is discovered normally', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const client = new HomeAssistantClient('http://ha', 'token');
+    vi.spyOn(client, 'getEntityAndDeviceRegistry').mockResolvedValue({
+      entities: [
+        {
+          entity_id: 'sensor.p1s_01p_print_status',
+          platform: 'bambu_lab',
+          device_id: 'dev_p1s',
+          translation_key: 'print_status',
+          translation_placeholders: null,
+          disabled_by: null,
+          unique_id: 'P1S_01P_print_status',
+        },
+      ],
+      devices: [{ id: 'dev_p1s', name: 'P1S', name_by_user: null, manufacturer: 'Bambu Lab', model: 'P1S', via_device_id: null, identifiers: [['bambu_lab', '01P']], config_entries: ['entry_p1s'] }],
+    });
+    vi.spyOn(client, 'getStates').mockResolvedValue([
+      { entity_id: 'sensor.p1s_01p_print_status', state: 'idle', attributes: {}, last_changed: '2026-12-12T00:00:00Z', last_updated: '2026-12-12T00:00:00Z' },
+    ]);
+
+    const printers = await client.discoverPrinters();
+    expect(printers).toHaveLength(1);
+    expect(warn).not.toHaveBeenCalled();
     warn.mockRestore();
   });
 });

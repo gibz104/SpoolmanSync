@@ -43,6 +43,11 @@ export async function GET(request?: NextRequest) {
     // Filter out printers removed from SpoolmanSync, by config entry id (#86)
     const hiddenPrintersList = await getHiddenPrinters();
     const printers = filterHiddenPrinters(allPrinters, hiddenPrintersList);
+    if (allPrinters.length > 0 && printers.length === 0) {
+      console.warn(
+        `[Printers] All ${allPrinters.length} discovered printer(s) are hidden in SpoolmanSync settings (hidden entry_ids: ${hiddenPrintersList.map(h => h.entryId).join(', ') || 'none'}).`
+      );
+    }
 
     // Used by the Automations page to check whether real Home Assistant printers
     // exist without coupling that check to Spoolman availability or virtual printers.
