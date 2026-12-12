@@ -5,6 +5,15 @@ All notable changes to SpoolmanSync will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.3.2] - 2026-12-12
+
+### Added
+- One-click Bambu AMS weight estimate sync inside the tray dialog (**Use AMS est.**, beside **Weigh**) for official Bambu RFID spools on printers and firmware that report `remaining_weight_g` (#115, contributed by @MayNiklas).
+
+### Fixed
+- Finish-first filament material names such as `Silk PLA` and `Matte PETG` now resolve to their base material (`PLA`, `PETG`) instead of the finish word (#114, contributed by @rainey832), fixing Bambu write-back profiles, tray mismatch checks, moisture and drying thresholds, and spool suggestions.
+- Dashboard and Automations now surface Home Assistant and Spoolman connection errors with a **Retry** button instead of falling back to "No Printer Found", Automations checks real Home Assistant printers without depending on Spoolman availability, and zero-printer discovery gaps (disabled `print_status`, missing `translation_key="print_status"`, missing `device_id`, empty integration registry, or hidden printers) are logged clearly (#116).
+
 ## [2.3.1] - 2026-12-05
 
 ### Security
