@@ -11,6 +11,7 @@ import prisma from '@/lib/db';
 import WebSocket from 'ws';
 import { normalizeCrealityColorHex } from '@/lib/creality';
 import { pathSegment } from '@/lib/url-safety';
+import { isValidTrayUuid } from '@/lib/webhook-helpers';
 
 export interface HAState {
   entity_id: string;
@@ -134,6 +135,7 @@ export interface HATray {
   tray_uuid?: string;  // Spool serial number (unique per physical spool). Bambu only —
                        // Creality exposes no per-spool identifier (see src/lib/creality.ts).
   remaining_weight?: number;
+  remaining_weight_g?: number; // AMS estimate in grams
   creality_box_id?: number;   // Creality CFS box_id for ha_creality_ws.set_cfs_material
   creality_slot_id?: number;  // Creality CFS 0-based slot_id (0-3) for set_cfs_material
 }
@@ -1118,6 +1120,7 @@ export class HomeAssistantClient {
               material: trayState?.attributes.type as string,
               tray_uuid: trayState?.attributes.tray_uuid as string,
               remaining_weight: trayState?.attributes.remain as number,
+              remaining_weight_g: amsRemainingWeightGrams(trayState),
             });
           }
 
@@ -1927,6 +1930,16 @@ function getEffectiveTranslationKey(entity: EntityRegistryEntry): string | null 
     if (uid.endsWith(`_${key}`)) return key;
   }
   return null;
+}
+
+export function amsRemainingWeightGrams(tray: HAState | undefined): number | undefined {
+  if (!tray || tray.state === 'unavailable' || tray.state === 'unknown') return undefined;
+  const { empty, unknown, remain_enabled, remaining_weight_g, tray_uuid } = tray.attributes;
+  if (empty === true || unknown === true || remain_enabled === false) return undefined;
+  if (typeof tray_uuid !== 'string' || !isValidTrayUuid(tray_uuid.trim().toLowerCase())) return undefined;
+  return typeof remaining_weight_g === 'number' && Number.isFinite(remaining_weight_g) && remaining_weight_g >= 0
+    ? remaining_weight_g
+    : undefined;
 }
 
 /**

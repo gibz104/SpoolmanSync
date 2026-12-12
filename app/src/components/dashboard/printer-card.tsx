@@ -62,6 +62,7 @@ interface PrinterCardProps {
   onSyncToPrinter?: (trayId: string, spoolId: number, options?: SyncToPrinterOptions) => Promise<boolean>;
   onMarkDried?: (spoolId: number) => Promise<void>;
   onWeighSpool?: (spoolId: number, grossWeight: number) => Promise<boolean>;
+  onApplyAmsEstimate?: (trayId: string, trayUuid: string, spoolId: number) => Promise<boolean>;
   onStartDrying?: (target: DryingDialogTarget) => void;
   onStopDrying?: (deviceId: string, printerName: string, amsName: string) => Promise<void>;
   runoutWarnings?: RunoutWarning[];
@@ -89,6 +90,7 @@ export function PrinterCard({
   onSyncToPrinter,
   onMarkDried,
   onWeighSpool,
+  onApplyAmsEstimate,
   onStartDrying,
   onStopDrying,
   runoutWarnings = [],
@@ -268,6 +270,7 @@ export function PrinterCard({
                       onSyncToPrinter={tray.can_sync_to_printer && onSyncToPrinter ? (spoolId, opts) => onSyncToPrinter(trayKey, spoolId, opts) : undefined}
                       onMarkDried={onMarkDried}
                       onWeighSpool={onWeighSpool}
+                      onApplyAmsEstimate={onApplyAmsEstimate}
                       mismatch={tray.mismatch}
                       runoutWarning={runoutByTray.get(trayKey)}
                       moistureWarning={moistureByTray.get(trayKey)}

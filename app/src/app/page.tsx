@@ -372,12 +372,16 @@ export default function Dashboard() {
     }
   };
 
-  const handleWeighSpool = async (spoolId: number, weight: number): Promise<boolean> => {
+  const updateSpoolWeight = async (
+    spoolId: number,
+    update: { weight: number } | { trayId: string; trayUuid: string },
+  ): Promise<boolean> => {
     try {
-      const res = await fetch('/api/spools/measure', {
+      const endpoint = 'trayId' in update ? 'ams-estimate' : 'measure';
+      const res = await fetch(`/api/spools/${endpoint}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ spoolId, weight }),
+        body: JSON.stringify({ spoolId, ...update }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
@@ -392,7 +396,7 @@ export default function Dashboard() {
           ? `Updated spool #${spoolId} to ${remaining}g remaining`
           : `Updated weight for spool #${spoolId}`
       );
-      fetchData();
+      await fetchData();
       return true;
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to update spool weight');
@@ -766,7 +770,8 @@ export default function Dashboard() {
                 onSpoolUnassign={handleSpoolUnassign}
                 onSyncToPrinter={handleSyncToPrinter}
                 onMarkDried={handleMarkDried}
-                onWeighSpool={handleWeighSpool}
+                onWeighSpool={(spoolId, weight) => updateSpoolWeight(spoolId, { weight })}
+                onApplyAmsEstimate={(trayId, trayUuid, spoolId) => updateSpoolWeight(spoolId, { trayId, trayUuid })}
                 onStartDrying={setDryingTarget}
                 onStopDrying={handleStopDrying}
                 runoutWarnings={runoutWarnings.filter((w) => w.printerPrefix === printer.prefix)}
