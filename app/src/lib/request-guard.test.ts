@@ -57,4 +57,19 @@ describe('isCrossSiteApiRequest', () => {
     expect(isCrossSiteApiRequest('/api/spools', 'GET', null, 'http://other.local', '192.168.1.50:3000')).toBe(false);
     expect(isCrossSiteApiRequest('/settings', 'POST', null, 'https://evil.example', '192.168.1.50:3000')).toBe(false);
   });
+
+  it('trusts browser Sec-Fetch-Site same-origin and none even when a reverse proxy rewrites Host without X-Forwarded-Host', () => {
+    for (const method of ['POST', 'PUT', 'PATCH', 'DELETE']) {
+      expect(
+        isCrossSiteApiRequest('/api/settings', method, 'same-origin', 'https://spool.example.com', 'spoolmansync:3000'),
+        `${method} same-origin rewritten host`,
+      ).toBe(false);
+      expect(
+        isCrossSiteApiRequest('/api/settings', method, 'none', 'https://spool.example.com', '127.0.0.1:3000'),
+        `${method} none rewritten host`,
+      ).toBe(false);
+    }
+    expect(isCrossSiteApiRequest('/api/settings', 'POST', 'same-origin', 'https://spool.example.com', null)).toBe(false);
+    expect(isCrossSiteApiRequest('/api/settings', 'POST', 'none', 'https://spool.example.com', null)).toBe(false);
+  });
 });

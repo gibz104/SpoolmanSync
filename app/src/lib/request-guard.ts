@@ -48,6 +48,9 @@ export function isCrossSiteApiRequest(
   if (fetchSite === 'cross-site' || fetchSite === 'same-site') {
     return !(pathname === '/api/auth/ha/callback' && upperMethod === 'GET');
   }
+  if (fetchSite === 'same-origin' || fetchSite === 'none') {
+    return false;
+  }
 
   if (origin !== undefined && origin !== null && MUTATING_METHODS.has(upperMethod)) {
     if (origin === 'null') return true;
