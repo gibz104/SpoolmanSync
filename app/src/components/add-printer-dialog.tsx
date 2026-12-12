@@ -62,10 +62,41 @@ export function AddPrinterDialog({ open, onOpenChange, onSuccess }: AddPrinterDi
   // Resend verification code cooldown (60 seconds)
   const [resendCooldown, setResendCooldown] = useState(0);
   const cooldownIntervalRef = useRef<NodeJS.Timeout | null>(null);
+  // Monotonic session token incremented on close/unmount so in-flight
+  // startFlow/continueFlow responses abort their HA flow and skip setState/toast.
+  const sessionIdRef = useRef(0);
+  const activeFlowIdRef = useRef<string | null>(null);
+  const prevOpenRef = useRef(open);
 
-  // Cleanup cooldown timer on unmount
+  const abortFlow = (flowId?: string | null) => {
+    if (!flowId) return;
+    fetch('/api/printers/setup', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'abort', flowId }),
+    }).catch(() => {});
+  };
+
+  // Handle controlled open -> false transitions from parent
+  useEffect(() => {
+    if (prevOpenRef.current && !open) {
+      sessionIdRef.current += 1;
+      if (activeFlowIdRef.current) {
+        abortFlow(activeFlowIdRef.current);
+        activeFlowIdRef.current = null;
+      }
+    }
+    prevOpenRef.current = open;
+  }, [open]);
+
+  // Cleanup cooldown timer and any open flow on unmount
   useEffect(() => {
     return () => {
+      sessionIdRef.current += 1;
+      if (activeFlowIdRef.current) {
+        abortFlow(activeFlowIdRef.current);
+        activeFlowIdRef.current = null;
+      }
       if (cooldownIntervalRef.current) {
         clearInterval(cooldownIntervalRef.current);
       }
@@ -107,13 +138,15 @@ export function AddPrinterDialog({ open, onOpenChange, onSuccess }: AddPrinterDi
   };
 
   const handleClose = () => {
+    sessionIdRef.current += 1;
     // Abort any in-progress flow (but not completed ones)
-    if (flowState?.flow_id && flowState.type !== 'create_entry' && flowState.type !== 'abort') {
-      fetch('/api/printers/setup', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'abort', flowId: flowState.flow_id }),
-      }).catch(() => {});
+    const flowIdToAbort =
+      (flowState?.flow_id && flowState.type !== 'create_entry' && flowState.type !== 'abort'
+        ? flowState.flow_id
+        : null) || activeFlowIdRef.current;
+    activeFlowIdRef.current = null;
+    if (flowIdToAbort) {
+      abortFlow(flowIdToAbort);
     }
     resetDialog();
     onOpenChange(false);
@@ -130,10 +163,14 @@ export function AddPrinterDialog({ open, onOpenChange, onSuccess }: AddPrinterDi
   };
 
   const startFlow = async (mode: ConnectionMode, brand?: PrinterBrand) => {
+    const sessionId = ++sessionIdRef.current;
     const targetBrand = brand || selectedBrand || 'bambu_lab';
     const domain = targetBrand === 'creality' ? 'ha_creality_ws' : 'bambu_lab';
     setConnectionMode(mode);
     setLoading(true);
+    let startedFlowId: string | null = null;
+
+    const isStale = () => sessionId !== sessionIdRef.current;
 
     try {
       // Start the config flow
@@ -144,11 +181,17 @@ export function AddPrinterDialog({ open, onOpenChange, onSuccess }: AddPrinterDi
       });
 
       if (!res.ok) {
-        const data = await res.json();
+        const data = await res.json().catch(() => ({}));
+        if (isStale()) return;
         throw new Error(data.error || 'Failed to start setup');
       }
 
       let result: ConfigFlowResult = await res.json();
+      startedFlowId = result.type !== 'create_entry' && result.type !== 'abort' ? result.flow_id : null;
+      if (isStale()) {
+        abortFlow(startedFlowId);
+        return;
+      }
 
       // If we get a menu, select the appropriate option
       if (result.type === 'menu' && result.menu_options) {
@@ -164,10 +207,19 @@ export function AddPrinterDialog({ open, onOpenChange, onSuccess }: AddPrinterDi
         });
 
         if (!continueRes.ok) {
+          if (isStale()) {
+            abortFlow(startedFlowId);
+            return;
+          }
           throw new Error('Failed to select connection mode');
         }
 
         result = await continueRes.json();
+        startedFlowId = result.type !== 'create_entry' && result.type !== 'abort' ? result.flow_id : null;
+        if (isStale()) {
+          abortFlow(startedFlowId);
+          return;
+        }
       }
 
       // If we get a form with printer_mode selector, auto-submit based on selected mode
@@ -187,15 +239,25 @@ export function AddPrinterDialog({ open, onOpenChange, onSuccess }: AddPrinterDi
           });
 
           if (!continueRes.ok) {
+            if (isStale()) {
+              abortFlow(startedFlowId);
+              return;
+            }
             throw new Error('Failed to select printer mode');
           }
 
           result = await continueRes.json();
+          startedFlowId = result.type !== 'create_entry' && result.type !== 'abort' ? result.flow_id : null;
+          if (isStale()) {
+            abortFlow(startedFlowId);
+            return;
+          }
         }
       }
 
       // Handle immediate abort (e.g., no printers found right after login)
       if (result.type === 'abort') {
+        activeFlowIdRef.current = null;
         const abortMessage = getAbortMessage(result.reason, mode);
         toast.error(abortMessage.title, {
           description: abortMessage.description,
@@ -205,18 +267,28 @@ export function AddPrinterDialog({ open, onOpenChange, onSuccess }: AddPrinterDi
         return;
       }
 
+      activeFlowIdRef.current = result.type !== 'create_entry' ? result.flow_id : null;
       setFlowState(result);
       setFormData(getFlowFormDefaults(result.data_schema));
       setStep('flow');
     } catch (error) {
+      if (isStale()) {
+        abortFlow(startedFlowId);
+        return;
+      }
       toast.error(error instanceof Error ? error.message : 'Failed to start printer setup');
     } finally {
-      setLoading(false);
+      if (!isStale()) {
+        setLoading(false);
+      }
     }
   };
 
   const continueFlow = async () => {
     if (!flowState?.flow_id) return;
+    const sessionId = sessionIdRef.current;
+    const currentFlowId = flowState.flow_id;
+    const isStale = () => sessionId !== sessionIdRef.current;
 
     setLoading(true);
 
@@ -230,7 +302,7 @@ export function AddPrinterDialog({ open, onOpenChange, onSuccess }: AddPrinterDi
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           action: 'continue',
-          flowId: flowState.flow_id,
+          flowId: currentFlowId,
           userInput,
         }),
       });
@@ -238,9 +310,17 @@ export function AddPrinterDialog({ open, onOpenChange, onSuccess }: AddPrinterDi
       let result: ConfigFlowResult;
 
       if (!res.ok) {
+        if (isStale()) {
+          abortFlow(currentFlowId);
+          return;
+        }
         // Try to get error details from response
         try {
           result = await res.json();
+          if (isStale()) {
+            abortFlow(result?.flow_id || currentFlowId);
+            return;
+          }
           if (result.errors && Object.keys(result.errors).length > 0) {
             const baseError = result.errors['base'];
             if (baseError) {
@@ -264,6 +344,12 @@ export function AddPrinterDialog({ open, onOpenChange, onSuccess }: AddPrinterDi
       }
 
       result = await res.json();
+      if (isStale()) {
+        if (result.type !== 'create_entry' && result.type !== 'abort') {
+          abortFlow(result.flow_id || currentFlowId);
+        }
+        return;
+      }
 
       // Check for validation errors - only show on SAME step or synthetic error responses
       // Don't show errors when successfully transitioning to a new step
@@ -302,6 +388,7 @@ export function AddPrinterDialog({ open, onOpenChange, onSuccess }: AddPrinterDi
         if (isSyntheticError) {
           setFlowState({ ...flowState, errors: result.errors });
         } else {
+          activeFlowIdRef.current = result.flow_id;
           setFlowState(result);
         }
         return;
@@ -309,12 +396,14 @@ export function AddPrinterDialog({ open, onOpenChange, onSuccess }: AddPrinterDi
 
       // Handle different result types
       if (result.type === 'create_entry') {
+        activeFlowIdRef.current = null;
         toast.success(`Printer "${result.title || 'Printer'}" added successfully!`);
         onSuccess();
         // Don't call handleClose() - it would try to abort the completed flow
         resetDialog();
         onOpenChange(false);
       } else if (result.type === 'abort') {
+        activeFlowIdRef.current = null;
         // Show helpful error message based on abort reason
         const abortMessage = getAbortMessage(result.reason, connectionMode, selectedBrand);
         toast.error(abortMessage.title, {
@@ -323,6 +412,7 @@ export function AddPrinterDialog({ open, onOpenChange, onSuccess }: AddPrinterDi
         });
         handleClose();
       } else if (result.type === 'form') {
+        activeFlowIdRef.current = result.flow_id;
         // Check if this is a transition to verification code form
         // (has newCode trigger field and verifyCode input field)
         const hasNewCodeField = result.data_schema?.some(
@@ -375,8 +465,15 @@ export function AddPrinterDialog({ open, onOpenChange, onSuccess }: AddPrinterDi
 
             if (autoRes.ok) {
               const autoResult = await autoRes.json();
+              if (isStale()) {
+                if (autoResult.type !== 'create_entry' && autoResult.type !== 'abort') {
+                  abortFlow(autoResult.flow_id || result.flow_id);
+                }
+                return;
+              }
 
               if (autoResult.type === 'create_entry') {
+                activeFlowIdRef.current = null;
                 toast.success(`Printer "${autoResult.title || 'Bambu Lab'}" added successfully!`);
                 onSuccess();
                 // Don't call handleClose() - it would try to abort the completed flow
@@ -384,21 +481,22 @@ export function AddPrinterDialog({ open, onOpenChange, onSuccess }: AddPrinterDi
                 onOpenChange(false);
                 return;
               } else if (autoResult.type === 'form' && autoResult.step_id !== 'error') {
+                activeFlowIdRef.current = autoResult.flow_id;
                 // If there's another valid form, show it
                 setFlowState({ ...autoResult, errors: {} });
                 setFormData(getFlowFormDefaults(autoResult.data_schema));
                 return;
               }
               // If step_id is 'error', fall through to show the original config form
+            } else if (isStale()) {
+              abortFlow(result.flow_id);
+              return;
             }
             // If auto-submit fails, fall through to show the original config form manually
           }
         }
 
         // If form has no fields or only optional fields with defaults, auto-continue
-        const hasRequiredFields = result.data_schema?.some(
-          (f: { required?: boolean; default?: unknown }) => f.required && f.default === undefined
-        );
         if (result.data_schema && result.data_schema.length === 0) {
           // Auto-submit empty form
           const emptyRes = await fetch('/api/printers/setup', {
@@ -413,7 +511,14 @@ export function AddPrinterDialog({ open, onOpenChange, onSuccess }: AddPrinterDi
 
           if (emptyRes.ok) {
             const emptyResult = await emptyRes.json();
+            if (isStale()) {
+              if (emptyResult.type !== 'create_entry' && emptyResult.type !== 'abort') {
+                abortFlow(emptyResult.flow_id || result.flow_id);
+              }
+              return;
+            }
             if (emptyResult.type === 'create_entry') {
+              activeFlowIdRef.current = null;
               toast.success(`Printer "${emptyResult.title || 'Bambu Lab'}" added successfully!`);
               onSuccess();
               // Don't call handleClose() - it would try to abort the completed flow
@@ -421,7 +526,15 @@ export function AddPrinterDialog({ open, onOpenChange, onSuccess }: AddPrinterDi
               onOpenChange(false);
               return;
             }
+          } else if (isStale()) {
+            abortFlow(result.flow_id);
+            return;
           }
+        }
+
+        if (isStale()) {
+          abortFlow(result.flow_id);
+          return;
         }
 
         // Move to next form step - clear errors
@@ -442,13 +555,19 @@ export function AddPrinterDialog({ open, onOpenChange, onSuccess }: AddPrinterDi
           return newData;
         });
       } else if (result.type === 'menu') {
+        activeFlowIdRef.current = result.flow_id;
         setFlowState(result);
         setFormData({});
       }
     } catch (error) {
+      if (isStale()) {
+        return;
+      }
       toast.error(error instanceof Error ? error.message : 'Failed to continue setup');
     } finally {
-      setLoading(false);
+      if (!isStale()) {
+        setLoading(false);
+      }
     }
   };
 
@@ -489,6 +608,10 @@ export function AddPrinterDialog({ open, onOpenChange, onSuccess }: AddPrinterDi
     const newCodeField = flowState.data_schema.find(f => isNewCodeTriggerField(f.name));
     if (!newCodeField) return;
 
+    const sessionId = sessionIdRef.current;
+    const currentFlowId = flowState.flow_id;
+    const isStale = () => sessionId !== sessionIdRef.current;
+
     setLoading(true);
     try {
       // Submit with ONLY the newCode field set to trigger a resend
@@ -498,27 +621,38 @@ export function AddPrinterDialog({ open, onOpenChange, onSuccess }: AddPrinterDi
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           action: 'continue',
-          flowId: flowState.flow_id,
+          flowId: currentFlowId,
           userInput: { [newCodeField.name]: true },
         }),
       });
 
       if (res.ok) {
         const result = await res.json();
+        if (isStale()) {
+          if (result.type !== 'create_entry' && result.type !== 'abort') {
+            abortFlow(result.flow_id || currentFlowId);
+          }
+          return;
+        }
         // Update flow state but keep the form showing
         if (result.type === 'form') {
+          activeFlowIdRef.current = result.flow_id;
           setFlowState({ ...result, errors: {} });
           setFormData({}); // Clear form data for fresh code entry
         }
         startResendCooldown(); // Restart cooldown
         toast.success('New verification code sent to your email');
-      } else {
+      } else if (!isStale()) {
         toast.error('Failed to resend verification code');
       }
-    } catch (error) {
-      toast.error('Failed to resend verification code');
+    } catch {
+      if (!isStale()) {
+        toast.error('Failed to resend verification code');
+      }
     } finally {
-      setLoading(false);
+      if (!isStale()) {
+        setLoading(false);
+      }
     }
   };
 

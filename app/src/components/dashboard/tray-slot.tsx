@@ -1,7 +1,7 @@
 'use client';
 
 import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
-import { ChevronDown, Droplets, Flame, Link2, Loader2, Nfc, PlusCircle, Scale, Send, Tag } from 'lucide-react';
+import { ChevronDown, Droplets, Flame, Link2, Loader2, Nfc, PlusCircle, RefreshCw, Scale, Send, Tag } from 'lucide-react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
@@ -55,7 +55,8 @@ export interface SyncToPrinterOptions {
   clearProfile?: boolean;
 }
 
-const bambuProfileCache = new Map<string, BambuFilamentProfile[]>();
+const BAMBU_PROFILE_CACHE_TTL_MS = 5 * 60 * 1000;
+const bambuProfileCache = new Map<string, { profiles: BambuFilamentProfile[]; fetchedAt: number }>();
 
 type SortBy = 'id' | 'name' | 'material' | 'vendor';
 
@@ -219,14 +220,41 @@ export function TraySlot({
   if (prevPrinterDeviceId !== printerDeviceId) {
     setPrevPrinterDeviceId(printerDeviceId);
     setBambuProfiles([]);
+    setLoadingProfiles(false);
     setProfilePickerOpen(false);
     setSelectedProfile(null);
     setClearingSavedProfile(false);
   }
 
+  const isMountedRef = useRef(true);
+  const profileFetchSeqRef = useRef(0);
+  const profileFetchAbortRef = useRef<AbortController | null>(null);
+  const printerDeviceIdRef = useRef(printerDeviceId);
+  useEffect(() => {
+    printerDeviceIdRef.current = printerDeviceId;
+    profileFetchSeqRef.current += 1;
+    profileFetchAbortRef.current?.abort();
+    profileFetchAbortRef.current = null;
+  }, [printerDeviceId]);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      profileFetchSeqRef.current += 1;
+      profileFetchAbortRef.current?.abort();
+      profileFetchAbortRef.current = null;
+    };
+  }, []);
+
   const openRef = useRef(open);
   useEffect(() => {
     openRef.current = open;
+    if (!open) {
+      profileFetchSeqRef.current += 1;
+      profileFetchAbortRef.current?.abort();
+      profileFetchAbortRef.current = null;
+    }
   }, [open]);
 
   // On a phone that reads NFC, a spool's tag can pick it (#89).
@@ -243,6 +271,7 @@ export function TraySlot({
   // Closing the dialog stops listening for a tag and resets transient dialog state.
   const close = () => {
     tap.cancel();
+    setLoadingProfiles(false);
     setConfirming(null);
     setWeighOpen(false);
     setWeighInput('');
@@ -417,38 +446,79 @@ export function TraySlot({
     : '';
   const showBambuProfilePicker = Boolean(assignedSpool && onSyncToPrinter && printerBrand === 'bambu_lab');
 
-  const toggleProfilePicker = async () => {
-    if (profilePickerOpen) {
-      setProfilePickerOpen(false);
-      return;
+  const loadBambuProfiles = async (forceRefresh = false) => {
+    const targetDeviceId = printerDeviceId;
+    const cacheKey = targetDeviceId || '_default';
+    if (!forceRefresh) {
+      const cached = bambuProfileCache.get(cacheKey);
+      if (cached && Date.now() - cached.fetchedAt < BAMBU_PROFILE_CACHE_TTL_MS) {
+        setBambuProfiles(cached.profiles);
+        return;
+      }
     }
-    setProfilePickerOpen(true);
-    const cacheKey = printerDeviceId || '_default';
-    const cached = bambuProfileCache.get(cacheKey);
-    if (cached) {
-      setBambuProfiles(cached);
-      return;
-    }
+
+    profileFetchAbortRef.current?.abort();
+    const controller = new AbortController();
+    profileFetchAbortRef.current = controller;
+    const seq = ++profileFetchSeqRef.current;
+
     setLoadingProfiles(true);
     try {
-      const qs = printerDeviceId ? `?deviceId=${encodeURIComponent(printerDeviceId)}` : '';
-      const res = await fetch(`/api/printers/bambu-profiles${qs}`);
+      const qs = targetDeviceId ? `?deviceId=${encodeURIComponent(targetDeviceId)}` : '';
+      const res = await fetch(`/api/printers/bambu-profiles${qs}`, { signal: controller.signal });
+      if (
+        !isMountedRef.current ||
+        seq !== profileFetchSeqRef.current ||
+        printerDeviceIdRef.current !== targetDeviceId
+      ) {
+        return;
+      }
       if (!res.ok) {
         const errData = await res.json().catch(() => ({}));
+        if (!isMountedRef.current || seq !== profileFetchSeqRef.current) return;
         toast.error(errData.error || 'Could not load Bambu filament profiles');
         return;
       }
       const data = await res.json().catch(() => ({}));
+      if (
+        !isMountedRef.current ||
+        seq !== profileFetchSeqRef.current ||
+        printerDeviceIdRef.current !== targetDeviceId
+      ) {
+        return;
+      }
       const list = (data.profiles || []) as BambuFilamentProfile[];
       if (data.source === 'printer') {
-        bambuProfileCache.set(cacheKey, list);
+        bambuProfileCache.set(cacheKey, { profiles: list, fetchedAt: Date.now() });
       }
       setBambuProfiles(list);
-    } catch {
+    } catch (err) {
+      if (controller.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+        return;
+      }
+      if (!isMountedRef.current || seq !== profileFetchSeqRef.current) return;
       toast.error('Could not load Bambu filament profiles');
     } finally {
-      setLoadingProfiles(false);
+      if (profileFetchAbortRef.current === controller) {
+        profileFetchAbortRef.current = null;
+      }
+      if (isMountedRef.current && seq === profileFetchSeqRef.current) {
+        setLoadingProfiles(false);
+      }
     }
+  };
+
+  const toggleProfilePicker = () => {
+    if (profilePickerOpen) {
+      profileFetchSeqRef.current += 1;
+      profileFetchAbortRef.current?.abort();
+      profileFetchAbortRef.current = null;
+      setLoadingProfiles(false);
+      setProfilePickerOpen(false);
+      return;
+    }
+    setProfilePickerOpen(true);
+    void loadBambuProfiles(false);
   };
 
   const handleSyncToPrinter = async () => {
@@ -794,16 +864,32 @@ export function TraySlot({
                             : `Auto (Generic ${assignedSpool.filament.material || 'PLA'})`}
                     </span>
                   </span>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="sm"
-                    className="h-6 px-2 text-xs"
-                    onClick={toggleProfilePicker}
-                  >
-                    {profilePickerOpen ? 'Hide profiles' : 'Choose profile'}
-                    <ChevronDown className={`h-3 w-3 transition-transform ${profilePickerOpen ? 'rotate-180' : ''}`} />
-                  </Button>
+                  <div className="flex items-center gap-1">
+                    {profilePickerOpen && (
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        className="h-6 px-1.5 text-xs"
+                        onClick={() => void loadBambuProfiles(true)}
+                        disabled={loadingProfiles}
+                        title="Refresh profiles from printer"
+                        aria-label="Refresh Bambu filament profiles"
+                      >
+                        <RefreshCw className={`h-3 w-3 ${loadingProfiles ? 'animate-spin' : ''}`} />
+                      </Button>
+                    )}
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      className="h-6 px-2 text-xs"
+                      onClick={toggleProfilePicker}
+                    >
+                      {profilePickerOpen ? 'Hide profiles' : 'Choose profile'}
+                      <ChevronDown className={`h-3 w-3 transition-transform ${profilePickerOpen ? 'rotate-180' : ''}`} />
+                    </Button>
+                  </div>
                 </div>
 
                 {clearingSavedProfile && (

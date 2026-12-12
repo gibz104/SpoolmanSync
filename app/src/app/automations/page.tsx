@@ -98,6 +98,9 @@ function MissingEntitiesAlert({ reports }: { reports: MissingEntityReport[] }) {
 
 export default function AutomationsPage() {
   const router = useRouter();
+  const [initialLoading, setInitialLoading] = useState(true);
+  const [hasLoadedStatus, setHasLoadedStatus] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [automationData, setAutomationData] = useState<AutomationData | null>(null);
   const [registeredAutomations, setRegisteredAutomations] = useState<RegisteredAutomation[]>([]);
@@ -160,15 +163,25 @@ export default function AutomationsPage() {
   const fetchRegistered = async () => {
     try {
       const res = await fetch('/api/automations');
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || `Failed to load automation status (HTTP ${res.status})`);
+      }
+      setLoadError(null);
+      setHasLoadedStatus(true);
       setRegisteredAutomations(data.automations || []);
-      setHaConnected(data.haConnected);
-      setEmbeddedMode(data.embeddedMode || false);
-      setAddonMode(data.addonMode || false);
-      setUseHaSecrets(data.useHaSecrets || false);
-      setConfigured(data.configured || false);
+      setHaConnected(Boolean(data.haConnected));
+      setEmbeddedMode(Boolean(data.embeddedMode));
+      setAddonMode(Boolean(data.addonMode));
+      setUseHaSecrets(Boolean(data.useHaSecrets));
+      setConfigured(Boolean(data.configured));
     } catch (err) {
       console.error('Failed to fetch automations:', err);
+      const message = err instanceof Error ? err.message : 'Failed to load automation status';
+      setLoadError(message);
+      toast.error(message);
+    } finally {
+      setInitialLoading(false);
     }
   };
 
@@ -351,6 +364,47 @@ export default function AutomationsPage() {
     }
   };
 
+  if (initialLoading) {
+    return (
+      <div className="min-h-screen bg-background">
+        <Nav />
+        <main className="w-full max-w-4xl mx-auto py-6 px-3 sm:px-4 md:px-6">
+          <div className="flex items-center justify-center h-64">
+            <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-primary" />
+          </div>
+        </main>
+      </div>
+    );
+  }
+
+  if (!hasLoadedStatus && loadError) {
+    return (
+      <div className="min-h-screen bg-background">
+        <Nav />
+        <main className="w-full max-w-4xl mx-auto py-6 px-3 sm:px-4 md:px-6">
+          <h1 className="text-xl sm:text-2xl font-bold mb-6">Automations</h1>
+          <Card className="border-destructive">
+            <CardHeader>
+              <CardTitle className="text-destructive">Failed to Load Automations</CardTitle>
+            </CardHeader>
+            <CardContent className="space-y-4">
+              <p className="text-sm">{loadError}</p>
+              <Button
+                onClick={() => {
+                  setInitialLoading(true);
+                  setLoadError(null);
+                  void fetchRegistered();
+                }}
+              >
+                Retry
+              </Button>
+            </CardContent>
+          </Card>
+        </main>
+      </div>
+    );
+  }
+
   // Embedded/Addon mode UI - simplified auto-configure
   if (embeddedMode || addonMode) {
     return (
@@ -360,6 +414,16 @@ export default function AutomationsPage() {
           <h1 className="text-xl sm:text-2xl font-bold mb-6">Automations</h1>
 
           <div className="space-y-6">
+            {loadError && (
+              <Alert variant="destructive">
+                <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
+                  <span>{loadError}</span>
+                  <Button variant="outline" size="sm" onClick={() => void fetchRegistered()}>
+                    Retry
+                  </Button>
+                </AlertDescription>
+              </Alert>
+            )}
             <MissingEntitiesAlert reports={missingEntities} />
 
             <Card>
@@ -424,7 +488,7 @@ export default function AutomationsPage() {
                       Go to Settings
                     </Button>
                   </div>
-                ) : checkingPrinters ? (
+                ) : checkingPrinters || (printerCount === null && haConnected) ? (
                   <div className="p-4 bg-muted rounded-lg flex items-center gap-3">
                     <div className="animate-spin rounded-full h-5 w-5 border-b-2 border-primary" />
                     <span className="text-sm text-muted-foreground">Checking for printers...</span>
@@ -458,7 +522,7 @@ export default function AutomationsPage() {
                     </div>
                     <Button
                       onClick={autoConfigure}
-                      disabled={loading || savingSecrets || !haConnected || printerCount === 0}
+                      disabled={loading || savingSecrets || !haConnected || printerCount === null || printerCount === 0}
                       size="lg"
                     >
                       {loading ? 'Configuring...' : 'Configure Automations'}
@@ -578,6 +642,16 @@ export default function AutomationsPage() {
         <h1 className="text-xl sm:text-2xl font-bold mb-6">Automations Setup</h1>
 
         <div className="space-y-6">
+          {loadError && (
+            <Alert variant="destructive">
+              <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
+                <span>{loadError}</span>
+                <Button variant="outline" size="sm" onClick={() => void fetchRegistered()}>
+                  Retry
+                </Button>
+              </AlertDescription>
+            </Alert>
+          )}
           {/* Status Card */}
           <Card>
             <CardHeader>

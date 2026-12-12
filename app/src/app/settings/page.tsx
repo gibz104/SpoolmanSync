@@ -1,6 +1,7 @@
 'use client';
 
 import { useState, useEffect, useRef } from 'react';
+import Link from 'next/link';
 import { useSearchParams } from 'next/navigation';
 import { Suspense } from 'react';
 import { Nav } from '@/components/nav';
@@ -57,6 +58,7 @@ interface Settings {
   locationGranularity?: 'tray' | 'ams';
   webhookConfigured?: boolean;
   hasWebhookSecret?: boolean;
+  webhookTokenRotated?: boolean;
 }
 
 interface ConfigEntry {
@@ -333,7 +335,10 @@ function SettingsContent() {
   const fetchSettings = async () => {
     try {
       const res = await fetch('/api/settings');
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || `Failed to load settings (HTTP ${res.status})`);
+      }
       setSettings(data);
 
       if (data.homeassistant && !seededHaUrl.current) {
@@ -385,8 +390,8 @@ function SettingsContent() {
         setUnassignedSpoolLocation(data.unassignedSpoolLocation);
         setSavedUnassignedLocation(data.unassignedSpoolLocation);
       }
-    } catch {
-      toast.error('Failed to load settings');
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to load settings');
     } finally {
       setLoading(false);
     }
@@ -468,6 +473,7 @@ function SettingsContent() {
         const data = await res.json().catch(() => ({}));
         throw new Error(data.error || 'Failed to regenerate webhook token');
       }
+      await fetchSettings();
       toast.success(
         settings?.embeddedMode
           ? 'Webhook token regenerated. Open Automations and click Reconfigure Automations to apply it.'
@@ -1412,18 +1418,29 @@ function SettingsContent() {
                 </>
               )}
               {(settings?.webhookConfigured || settings?.hasWebhookSecret) && (
-                <div className="flex items-center justify-between gap-3 pt-3 border-t">
-                  <p className="text-xs text-muted-foreground">
-                    Webhook authentication: {settings?.webhookConfigured ? 'enabled' : 'token generated (not enforced yet)'}
-                  </p>
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    onClick={regenerateWebhookToken}
-                    disabled={regeneratingToken}
-                  >
-                    {regeneratingToken ? 'Regenerating...' : 'Regenerate token'}
-                  </Button>
+                <div className="space-y-2 pt-3 border-t">
+                  <div className="flex items-center justify-between gap-3">
+                    <p className="text-xs text-muted-foreground">
+                      Webhook authentication: {settings?.webhookConfigured ? 'enabled' : 'token generated (not enforced yet)'}
+                    </p>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={regenerateWebhookToken}
+                      disabled={regeneratingToken}
+                    >
+                      {regeneratingToken ? 'Regenerating...' : 'Regenerate token'}
+                    </Button>
+                  </div>
+                  {settings?.webhookTokenRotated && (
+                    <div className="rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-800 dark:border-amber-700 dark:bg-amber-950/30 dark:text-amber-200">
+                      The webhook token was regenerated. Open{' '}
+                      <Link href="/automations" className="font-medium underline hover:no-underline">
+                        Automations
+                      </Link>{' '}
+                      and reconfigure{settings.embeddedMode ? '' : ' (then restart Home Assistant)'} so tray-change webhooks continue working.
+                    </div>
+                  )}
                 </div>
               )}
             </CardContent>
