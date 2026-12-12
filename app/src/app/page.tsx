@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState, useCallback, useMemo } from 'react';
+import { useEffect, useState, useCallback, useMemo, useRef } from 'react';
 import { Nav } from '@/components/nav';
 import { PrinterCard } from '@/components/dashboard/printer-card';
 import { AmsDryingDialog, type DryingDialogTarget } from '@/components/dashboard/ams-drying-dialog';
@@ -66,8 +66,30 @@ export default function Dashboard() {
   const [automationsStale, setAutomationsStale] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [refreshError, setRefreshError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
+  const [savingOrder, setSavingOrder] = useState(false);
   const [dryingTarget, setDryingTarget] = useState<DryingDialogTarget | null>(null);
+
+  const hasLoadedRef = useRef(false);
+  const mountedRef = useRef(true);
+  const inFlightRef = useRef<Promise<boolean> | null>(null);
+  const pendingRefreshRef = useRef<{
+    promise: Promise<boolean>;
+    resolve: (ok: boolean) => void;
+  } | null>(null);
+  const followUpTimersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
+  const savingOrderRef = useRef(false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    const timers = followUpTimersRef.current;
+    return () => {
+      mountedRef.current = false;
+      timers.forEach((timer) => clearTimeout(timer));
+      timers.clear();
+    };
+  }, []);
 
   // Track trays that have filament loaded but no spool assigned
   // Returns list with tray label and AMS-reported filament info
@@ -102,13 +124,25 @@ export default function Dashboard() {
     return trays;
   }, [printers]);
 
-  /** Load everything the dashboard shows; false if any of it could not be loaded. */
-  const fetchData = useCallback(async (): Promise<boolean> => {
+  /** Single pass loading everything the dashboard shows; false if any of it could not be loaded. */
+  const runFetchOnce = useCallback(async (): Promise<boolean> => {
     try {
       // Fetch settings first
       const settingsRes = await fetch('/api/settings');
+      if (!settingsRes.ok) {
+        const errData = await settingsRes.json().catch(() => ({}));
+        const msg = errData.error || `Could not load settings (HTTP ${settingsRes.status})`;
+        if (!mountedRef.current) return false;
+        if (!hasLoadedRef.current) {
+          setError(msg);
+        } else {
+          setRefreshError(msg);
+        }
+        return false;
+      }
+
       const settingsData = await settingsRes.json();
-      setError(null);
+      if (!mountedRef.current) return false;
       setSettings(settingsData);
 
       // Only fetch printers and spools if both services are configured
@@ -118,86 +152,214 @@ export default function Dashboard() {
           fetch('/api/spools'),
           fetch('/api/alerts'),
         ]);
+        if (!mountedRef.current) return false;
+
+        const errors: string[] = [];
 
         if (printersRes.ok) {
           const printersData = await printersRes.json();
+          if (!mountedRef.current) return false;
           setPrinters(printersData.printers || []);
           setAutomationsStale(printersData.automationsStale || false);
         } else {
           const errData = await printersRes.json().catch(() => ({}));
-          setError(errData.error || `Could not load printers (HTTP ${printersRes.status})`);
+          errors.push(errData.error || `Could not load printers (HTTP ${printersRes.status})`);
         }
 
         if (spoolsRes.ok) {
           const spoolsData = await spoolsRes.json();
+          if (!mountedRef.current) return false;
           setSpools(spoolsData.spools || []);
+        } else {
+          const errData = await spoolsRes.json().catch(() => ({}));
+          errors.push(errData.error || `Could not load spools (HTTP ${spoolsRes.status})`);
         }
 
         if (alertsRes.ok) {
           const alertsData = await alertsRes.json();
+          if (!mountedRef.current) return false;
           setLowFilamentAlerts(alertsData.alerts || []);
           setRunoutWarnings(alertsData.runoutWarnings || []);
           setHumidityAlerts(alertsData.humidityAlerts || []);
         }
 
+        if (errors.length > 0) {
+          const msg = errors.join('; ');
+          if (!hasLoadedRef.current) {
+            setError(msg);
+          } else {
+            setRefreshError(msg);
+          }
+        } else {
+          hasLoadedRef.current = true;
+          setError(null);
+          setRefreshError(null);
+        }
+
         return printersRes.ok && spoolsRes.ok && alertsRes.ok;
       }
+
+      setError(null);
+      setRefreshError(null);
       return true;
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load data');
+      if (!mountedRef.current) return false;
+      const msg = err instanceof Error ? err.message : 'Failed to load data';
+      if (!hasLoadedRef.current) {
+        setError(msg);
+      } else {
+        setRefreshError(msg);
+      }
       return false;
     } finally {
-      setLoading(false);
+      if (mountedRef.current) {
+        setLoading(false);
+      }
     }
   }, []);
+
+  /**
+   * Coalesced dashboard reload. If a fetch is already in flight, callers share
+   * a single follow-up pass so post-mutation refreshes, SSE events, and manual
+   * Refresh clicks never get dropped behind a stale poll.
+   */
+  const fetchData = useCallback((): Promise<boolean> => {
+    if (inFlightRef.current) {
+      if (!pendingRefreshRef.current) {
+        let resolvePending!: (ok: boolean) => void;
+        const promise = new Promise<boolean>((resolve) => {
+          resolvePending = resolve;
+        });
+        pendingRefreshRef.current = { promise, resolve: resolvePending };
+      }
+      return pendingRefreshRef.current.promise;
+    }
+
+    const execute = (): Promise<boolean> => {
+      const p = runFetchOnce().then((ok) => {
+        inFlightRef.current = null;
+        const pending = pendingRefreshRef.current;
+        if (pending) {
+          pendingRefreshRef.current = null;
+          if (!mountedRef.current) {
+            pending.resolve(ok);
+            return ok;
+          }
+          const next = execute();
+          void next.then(pending.resolve);
+        }
+        return ok;
+      });
+      inFlightRef.current = p;
+      return p;
+    };
+
+    return execute();
+  }, [runFetchOnce]);
+
+  const scheduleFollowUpRefresh = useCallback((delayMs = 2500) => {
+    const timer = setTimeout(() => {
+      followUpTimersRef.current.delete(timer);
+      if (mountedRef.current) {
+        void fetchData();
+      }
+    }, delayMs);
+    followUpTimersRef.current.add(timer);
+  }, [fetchData]);
 
   // The reload is often too quick to see, so the button spins and then says how it went.
   const refresh = async () => {
     setRefreshing(true);
     const ok = await fetchData();
+    if (!mountedRef.current) return;
     setRefreshing(false);
     if (ok) toast.success('Dashboard refreshed');
     else toast.error('Could not refresh everything. Check the connections in Settings.');
   };
 
   useEffect(() => {
-    fetchData();
+    void fetchData();
   }, [fetchData]);
 
   const haConnected = Boolean(settings?.homeassistant?.connected);
   const spoolmanConnected = Boolean(settings?.spoolman);
 
-  // Real-time updates: try SSE first, fall back to polling if SSE doesn't work
-  // (HA's ingress proxy doesn't support SSE streaming)
+  // Real-time updates: try SSE first, fall back to visibility-aware polling if
+  // SSE doesn't work or drops (HA's ingress proxy doesn't support SSE streaming).
   useEffect(() => {
     if (!haConnected || !spoolmanConnected) {
       return;
     }
 
+    const POLL_INTERVAL_MS = 4500;
+    let cancelled = false;
     let eventSource: EventSource | null = null;
-    let reconnectTimeout: NodeJS.Timeout | null = null;
+    let reconnectTimeout: ReturnType<typeof setTimeout> | null = null;
+    let sseCheckTimeout: ReturnType<typeof setTimeout> | null = null;
+    let pollTimeout: ReturnType<typeof setTimeout> | null = null;
+    let polling = false;
     let sseConnected = false;
-    let pollInterval: NodeJS.Timeout | null = null;
-    let sseCheckTimeout: NodeJS.Timeout | null = null;
+    let everConnected = false;
+
+    const clearPollTimer = () => {
+      if (pollTimeout !== null) {
+        clearTimeout(pollTimeout);
+        pollTimeout = null;
+      }
+    };
+
+    const scheduleNextPoll = () => {
+      if (cancelled || !polling || document.hidden) return;
+      clearPollTimer();
+      pollTimeout = setTimeout(async () => {
+        pollTimeout = null;
+        if (cancelled || !polling || document.hidden) return;
+        await fetchData();
+        scheduleNextPoll();
+      }, POLL_INTERVAL_MS);
+    };
 
     const startPolling = () => {
-      if (pollInterval) return; // Already polling
-      console.log('SSE unavailable, falling back to polling every 2s');
-      pollInterval = setInterval(() => {
-        fetchData();
-      }, 2000);
+      if (cancelled || polling) return;
+      polling = true;
+      scheduleNextPoll();
     };
+
+    const stopPolling = () => {
+      polling = false;
+      clearPollTimer();
+    };
+
+    const handleVisibilityChange = () => {
+      if (cancelled) return;
+      if (document.hidden) {
+        clearPollTimer();
+      } else {
+        void fetchData().then(() => {
+          if (!cancelled && polling && !document.hidden) {
+            scheduleNextPoll();
+          }
+        });
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
 
     const handleSSEMessage = (event: MessageEvent) => {
       try {
         const data = JSON.parse(event.data);
 
         if (data.type === 'connected') {
+          const wasDisconnected = everConnected && !sseConnected;
           sseConnected = true;
-          // SSE works — cancel the fallback check
-          if (sseCheckTimeout) {
+          everConnected = true;
+          // SSE works — cancel the fallback check and stop any fallback polling
+          if (sseCheckTimeout !== null) {
             clearTimeout(sseCheckTimeout);
             sseCheckTimeout = null;
+          }
+          stopPolling();
+          if (wasDisconnected) {
+            void fetchData();
           }
           return;
         }
@@ -208,15 +370,20 @@ export default function Dashboard() {
           if (typeof data.deducted === 'number') {
             toast.info(`Filament used: ${data.deducted}g from ${data.spoolName || 'spool'}`);
           }
-          fetchData();
+          void fetchData();
         } else if (data.type === 'assign') {
           toast.success(`Auto-assigned ${data.spoolName || 'spool'} to tray`);
-          fetchData();
+          void fetchData();
         } else if (data.type === 'unassign') {
           toast.info(`Unassigned ${data.spoolName || 'spool'} from tray`);
-          fetchData();
-        } else if (data.type === 'tray_change' || data.type === 'measured' || data.type === 'created') {
-          fetchData();
+          void fetchData();
+        } else if (
+          data.type === 'tray_change' ||
+          data.type === 'measured' ||
+          data.type === 'created' ||
+          data.type === 'refresh'
+        ) {
+          void fetchData();
         } else if (data.type === 'alert_update') {
           setLowFilamentAlerts(data.alerts || []);
         } else if (data.type === 'runout_warning_update') {
@@ -230,22 +397,34 @@ export default function Dashboard() {
     };
 
     const connect = () => {
+      if (cancelled) return;
+      if (reconnectTimeout !== null) {
+        clearTimeout(reconnectTimeout);
+        reconnectTimeout = null;
+      }
       eventSource = new EventSource('/api/events');
       eventSource.onmessage = handleSSEMessage;
 
       eventSource.onerror = () => {
         eventSource?.close();
         eventSource = null;
-        if (!sseConnected) {
+        sseConnected = false;
+        if (!everConnected) {
           // SSE never connected — go straight to polling
-          if (sseCheckTimeout) {
+          if (sseCheckTimeout !== null) {
             clearTimeout(sseCheckTimeout);
             sseCheckTimeout = null;
           }
           startPolling();
         } else {
-          // Was working, try to reconnect after a delay
-          reconnectTimeout = setTimeout(connect, 5000);
+          // Was working — fall back to polling while retrying SSE
+          startPolling();
+          if (!cancelled && reconnectTimeout === null) {
+            reconnectTimeout = setTimeout(() => {
+              reconnectTimeout = null;
+              connect();
+            }, 5000);
+          }
         }
       };
     };
@@ -254,6 +433,7 @@ export default function Dashboard() {
 
     // If SSE doesn't deliver a "connected" message within 4 seconds, fall back to polling
     sseCheckTimeout = setTimeout(() => {
+      sseCheckTimeout = null;
       if (!sseConnected) {
         eventSource?.close();
         eventSource = null;
@@ -262,10 +442,12 @@ export default function Dashboard() {
     }, 4000);
 
     return () => {
+      cancelled = true;
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
       eventSource?.close();
-      if (reconnectTimeout) clearTimeout(reconnectTimeout);
-      if (sseCheckTimeout) clearTimeout(sseCheckTimeout);
-      if (pollInterval) clearInterval(pollInterval);
+      if (reconnectTimeout !== null) clearTimeout(reconnectTimeout);
+      if (sseCheckTimeout !== null) clearTimeout(sseCheckTimeout);
+      stopPolling();
     };
   }, [haConnected, spoolmanConnected, fetchData]);
 
@@ -354,7 +536,8 @@ export default function Dashboard() {
         return;
       }
       toast.success(`Stopped drying on ${printerName}, ${amsName}`);
-      fetchData();
+      void fetchData();
+      scheduleFollowUpRefresh();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to stop drying');
     }
@@ -409,7 +592,10 @@ export default function Dashboard() {
 
   /** Move a printer one place up or down, and remember the order (#105). */
   const handlePrinterMove = async (prefix: string, offset: -1 | 1) => {
+    if (savingOrderRef.current) return;
     const order = movePrinter(printers.map(p => p.prefix), prefix, offset);
+    savingOrderRef.current = true;
+    setSavingOrder(true);
     setPrinters(current => sortPrinters(current, order));
     try {
       const res = await fetch('/api/settings', {
@@ -420,7 +606,12 @@ export default function Dashboard() {
       if (!res.ok) throw new Error('Failed to save the printer order');
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to save the printer order');
-      fetchData();
+      void fetchData();
+    } finally {
+      savingOrderRef.current = false;
+      if (mountedRef.current) {
+        setSavingOrder(false);
+      }
     }
   };
 
@@ -472,6 +663,7 @@ export default function Dashboard() {
                 <Button
                   onClick={() => {
                     setError(null);
+                    setRefreshError(null);
                     setLoading(true);
                     void fetchData();
                   }}
@@ -538,6 +730,25 @@ export default function Dashboard() {
             Refresh
           </Button>
         </div>
+
+        {refreshError && (
+          <Alert variant="destructive" className="mb-4">
+            <AlertTitle>Unable to refresh dashboard</AlertTitle>
+            <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
+              <span>{refreshError}. Showing last loaded data.</span>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={refresh}
+                disabled={refreshing}
+                className="bg-background text-foreground"
+              >
+                Retry
+              </Button>
+            </AlertDescription>
+          </Alert>
+        )}
 
         {printers.length === 0 ? (
           <Card>
@@ -785,8 +996,8 @@ export default function Dashboard() {
                 showSpoolLocation={settings?.showSpoolLocation}
                 neverAutoLearnSerial={Boolean(settings?.neverAutoLearnSerial)}
                 reorder={printers.length > 1 ? {
-                  onMoveUp: index > 0 ? () => handlePrinterMove(printer.prefix, -1) : undefined,
-                  onMoveDown: index < printers.length - 1 ? () => handlePrinterMove(printer.prefix, 1) : undefined,
+                  onMoveUp: !savingOrder && index > 0 ? () => handlePrinterMove(printer.prefix, -1) : undefined,
+                  onMoveDown: !savingOrder && index < printers.length - 1 ? () => handlePrinterMove(printer.prefix, 1) : undefined,
                 } : undefined}
               />
             ))}
@@ -796,7 +1007,10 @@ export default function Dashboard() {
       <AmsDryingDialog
         target={dryingTarget}
         onClose={() => setDryingTarget(null)}
-        onStarted={fetchData}
+        onStarted={() => {
+          void fetchData();
+          scheduleFollowUpRefresh();
+        }}
       />
     </div>
   );

@@ -41,7 +41,7 @@ export function Nav() {
             <path d="M2 12h3" />
             <path d="M19 12h3" />
           </svg>
-          <span className="hidden xs:inline">SpoolmanSync</span>
+          <span className="whitespace-nowrap">SpoolmanSync</span>
         </Link>
 
         {/* Desktop nav */}

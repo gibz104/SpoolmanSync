@@ -79,7 +79,7 @@ function AmsDryingForm({
   const aboveSafeLimit = parsedTemp !== null && tempValid && parsedTemp > recommendation.safeMaxTemp;
 
   const handleStart = async () => {
-    if (!formValid || parsedTemp === null || parsedDuration === null) return;
+    if (submitting || !formValid || parsedTemp === null || parsedDuration === null) return;
     setSubmitting(true);
     try {
       const res = await fetch('/api/printers/drying', {
