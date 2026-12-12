@@ -135,7 +135,7 @@ describe('buildBambuFilamentPayload & resolveBambuTrayColor', () => {
     });
   });
 
-  it('resolves finish-first materials to their base plastic preset (Silk PLA, Matte PETG)', () => {
+  it('resolves finish-first materials to their base plastic preset (Silk PLA, Matte PETG, Matte-ABS, Silk-PETG, Silk-PLA-CF)', () => {
     expect(buildBambuFilamentPayload('sensor.t1', makeSpool({ material: 'Silk PLA' }))).toMatchObject({
       tray_info_idx: 'GFL99',
       tray_type: 'PLA',
@@ -147,6 +147,30 @@ describe('buildBambuFilamentPayload & resolveBambuTrayColor', () => {
       tray_type: 'PETG',
       nozzle_temp_min: 220,
       nozzle_temp_max: 260,
+    });
+    expect(buildBambuFilamentPayload('sensor.t1', makeSpool({ material: 'Matte-ABS' }))).toMatchObject({
+      tray_info_idx: 'GFB99',
+      tray_type: 'ABS',
+      nozzle_temp_min: 240,
+      nozzle_temp_max: 280,
+    });
+    expect(buildBambuFilamentPayload('sensor.t1', makeSpool({ material: 'Silk-PETG' }))).toMatchObject({
+      tray_info_idx: 'GFG99',
+      tray_type: 'PETG',
+      nozzle_temp_min: 220,
+      nozzle_temp_max: 260,
+    });
+    expect(buildBambuFilamentPayload('sensor.t1', makeSpool({ material: 'Silk-PLA-CF' }))).toMatchObject({
+      tray_info_idx: 'GFL98',
+      tray_type: 'PLA-CF',
+      nozzle_temp_min: 210,
+      nozzle_temp_max: 240,
+    });
+    expect(buildBambuFilamentPayload('sensor.t1', makeSpool({ material: 'PLA-Matte' }))).toMatchObject({
+      tray_info_idx: 'GFL99',
+      tray_type: 'PLA',
+      nozzle_temp_min: 190,
+      nozzle_temp_max: 230,
     });
   });
 

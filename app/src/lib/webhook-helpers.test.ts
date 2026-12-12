@@ -37,9 +37,28 @@ describe('filamentWeight (Creality cm → g conversion)', () => {
   });
 
   it('falls back to the material table, then PLA, and to 1.75mm', () => {
-    expect(filamentWeight(100, { material: 'abs' })).toBeCloseTo(2.40528 * MATERIAL_DENSITY.ABS, 3);
+    const vol100 = Math.PI * (1.75 / 20) ** 2 * 100;
+    expect(filamentWeight(100, { material: 'abs' })).toBeCloseTo(vol100 * MATERIAL_DENSITY.ABS, 3);
     expect(filamentWeight(100, { material: 'WoodFill' })).toBeCloseTo(2.9825, 3);
     expect(filamentWeight(100)).toBeCloseTo(2.9825, 3);
+  });
+
+  it('normalizes finish-first, composite, numbered PA/TPU, and hyphen-prefixed materials for density fallback', () => {
+    const vol100 = Math.PI * (1.75 / 20) ** 2 * 100;
+    expect(filamentWeight(100, { material: 'Matte ABS' })).toBeCloseTo(vol100 * MATERIAL_DENSITY.ABS, 4);
+    expect(filamentWeight(100, { material: 'Matte-ABS' })).toBeCloseTo(vol100 * MATERIAL_DENSITY.ABS, 4);
+    expect(filamentWeight(100, { material: 'ABS+' })).toBeCloseTo(vol100 * MATERIAL_DENSITY.ABS, 4);
+    expect(filamentWeight(100, { material: 'ABS-Plus' })).toBeCloseTo(vol100 * MATERIAL_DENSITY.ABS, 4);
+    expect(filamentWeight(100, { material: 'PETG Matte' })).toBeCloseTo(vol100 * MATERIAL_DENSITY.PETG, 4);
+    expect(filamentWeight(100, { material: 'Silk-PETG' })).toBeCloseTo(vol100 * MATERIAL_DENSITY.PETG, 4);
+    expect(filamentWeight(100, { material: 'PA6-CF' })).toBeCloseTo(vol100 * MATERIAL_DENSITY['PA-CF'], 4);
+    expect(filamentWeight(100, { material: 'PAHT-CF' })).toBeCloseTo(vol100 * MATERIAL_DENSITY['PA-CF'], 4);
+    expect(filamentWeight(100, { material: 'PA12-GF' })).toBeCloseTo(vol100 * MATERIAL_DENSITY['PA-GF'], 4);
+    expect(filamentWeight(100, { material: 'PA12' })).toBeCloseTo(vol100 * MATERIAL_DENSITY.PA, 4);
+    expect(filamentWeight(100, { material: 'TPU95A' })).toBeCloseTo(vol100 * MATERIAL_DENSITY.TPU, 4);
+    expect(filamentWeight(100, { material: 'TPU-95A' })).toBeCloseTo(vol100 * MATERIAL_DENSITY.TPU, 4);
+    // Explicit Spoolman density still wins over material table
+    expect(filamentWeight(100, { material: 'Matte-ABS', density: 1.5 })).toBeCloseTo(vol100 * 1.5, 4);
   });
 
   it('scales linearly with length and is zero at zero', () => {

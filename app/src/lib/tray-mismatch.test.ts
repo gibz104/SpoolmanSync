@@ -77,6 +77,23 @@ describe('baseMaterialToken', () => {
     expect(baseMaterialToken('Silk PLA-CF')).toBe('PLA-CF');
   });
 
+  it('strips repeated leading hyphenated finish prefixes without breaking composites or bare suffixes', () => {
+    expect(baseMaterialToken('Matte-ABS')).toBe('ABS');
+    expect(baseMaterialToken('Silk-PETG')).toBe('PETG');
+    expect(baseMaterialToken('Silk-PLA-CF')).toBe('PLA-CF');
+    expect(baseMaterialToken('Silk-Marble-PLA')).toBe('PLA');
+    expect(baseMaterialToken('Silk-Matte PLA')).toBe('PLA');
+    expect(baseMaterialToken('Matte-ABS-GF')).toBe('ABS-GF');
+    // Preserves bare reinforcement suffixes, trailing finish words, empty remainders, and lone finish words
+    expect(baseMaterialToken('Silk-CF')).toBe('SILK-CF');
+    expect(baseMaterialToken('Matte-GF')).toBe('MATTE-GF');
+    expect(baseMaterialToken('Silk-Matte-CF')).toBe('SILK-MATTE-CF');
+    expect(baseMaterialToken('Matte-')).toBe('MATTE-');
+    expect(baseMaterialToken('Silk-Matte')).toBe('SILK-MATTE');
+    expect(baseMaterialToken('PLA-Matte')).toBe('PLA-MATTE');
+    expect(baseMaterialToken('PLA-CF')).toBe('PLA-CF');
+  });
+
   it('keeps a lone finish word rather than returning nothing', () => {
     expect(baseMaterialToken('Silk')).toBe('SILK');
   });

@@ -3,6 +3,7 @@
  * the deduction- and assignment-critical logic can be unit-tested in isolation.
  */
 import { normalizeTag } from '@/lib/api/spoolman';
+import { baseMaterialToken } from '@/lib/material';
 
 /** Returns true if tray_uuid is a real spool identifier (not empty, unknown, or all zeros). */
 export function isValidTrayUuid(tray_uuid: string | undefined | null): boolean {
@@ -32,13 +33,39 @@ export const MATERIAL_DENSITY: Record<string, number> = {
 };
 
 /**
+ * Resolve fallback filament density (g/cm³) from a material string via exact
+ * lookup, base material token, PA/TPU variant normalization, and hyphen-prefix
+ * fallback, defaulting to PLA when unrecognized.
+ */
+function resolveMaterialDensity(material?: string): number {
+  const raw = (material || '').trim().toUpperCase();
+  if (!raw) return MATERIAL_DENSITY.PLA;
+  if (MATERIAL_DENSITY[raw] !== undefined) return MATERIAL_DENSITY[raw];
+
+  const token = baseMaterialToken(raw);
+  if (token) {
+    if (MATERIAL_DENSITY[token] !== undefined) return MATERIAL_DENSITY[token];
+    if (/^PA\d*(?:HT)?-CF$/.test(token)) return MATERIAL_DENSITY['PA-CF'];
+    if (/^PA\d*(?:HT)?-GF$/.test(token)) return MATERIAL_DENSITY['PA-GF'];
+    if (/^PA\d+$/.test(token)) return MATERIAL_DENSITY.PA;
+    if (/^TPU\d+[A-Z]?$/.test(token)) return MATERIAL_DENSITY.TPU;
+    if (token.includes('-')) {
+      const prefix = token.split('-')[0];
+      if (MATERIAL_DENSITY[prefix] !== undefined) return MATERIAL_DENSITY[prefix];
+    }
+  }
+
+  return MATERIAL_DENSITY.PLA;
+}
+
+/**
  * Weight (g) of `lengthCm` of a spool's filament, from the density and diameter
  * Spoolman records for it, falling back to the material table and 1.75mm.
  */
 export function filamentWeight(lengthCm: number, filament?: { density?: number; diameter?: number; material?: string }): number {
   const density = filament?.density && filament.density > 0
     ? filament.density
-    : (filament?.material && MATERIAL_DENSITY[filament.material.toUpperCase()]) || MATERIAL_DENSITY.PLA;
+    : resolveMaterialDensity(filament?.material);
   const radiusCm = (filament?.diameter && filament.diameter > 0 ? filament.diameter : 1.75) / 20;
   return Math.PI * radiusCm * radiusCm * lengthCm * density;
 }
