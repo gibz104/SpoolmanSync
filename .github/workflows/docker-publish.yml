@@ -26,16 +26,21 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         uses: actions/checkout@v7
 
-      - name: Verify addon version matches package.json
+      - name: Verify release tag and addon version match package.json
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
           APP_VERSION=$(node -p "require('./app/package.json').version")
           ADDON_VERSION=$(grep '^version:' spoolmansync-ha-addon/config.yaml | sed 's/version: *"\(.*\)"/\1/')
           if [ "$APP_VERSION" != "$ADDON_VERSION" ]; then
             echo "::error::Version mismatch! package.json=$APP_VERSION, config.yaml=$ADDON_VERSION"
             exit 1
           fi
-          echo "Versions match: $APP_VERSION"
+          if [ "$APP_VERSION" != "$TAG_VERSION" ] || [ "$ADDON_VERSION" != "$TAG_VERSION" ]; then
+            echo "::error::Tag version mismatch! tag=$TAG_VERSION, package.json=$APP_VERSION, config.yaml=$ADDON_VERSION"
+            exit 1
+          fi
+          echo "Versions match tag v$TAG_VERSION: $APP_VERSION"
 
   # Main app image (multi-arch: amd64 + arm64)
   app:
