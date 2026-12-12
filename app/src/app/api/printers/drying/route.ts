@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { HomeAssistantClient } from '@/lib/api/homeassistant';
 import { validateStartDrying } from '@/lib/ams-drying';
 import { createActivityLog } from '@/lib/activity-log';
+import { spoolEvents, SPOOL_UPDATED } from '@/lib/events';
 import { isPathSegment, parseJsonObject } from '@/lib/url-safety';
 
 const BUSY_PRINTER_STATES = new Set([
@@ -72,6 +73,10 @@ export async function POST(request: NextRequest) {
         message: `Stopped filament drying on ${matchedPrinter.name}, ${matchedAms.name}`,
         details: { deviceId: matchedAms.device_id, printer: matchedPrinter.name, ams: matchedAms.name, action: 'stop' },
       });
+      spoolEvents.emit(SPOOL_UPDATED, {
+        type: 'refresh',
+        timestamp: Date.now(),
+      });
       return NextResponse.json({ success: true, action: 'stop' });
     }
 
@@ -103,6 +108,11 @@ export async function POST(request: NextRequest) {
       type: 'ams_drying',
       message: `Started drying on ${matchedPrinter.name}, ${matchedAms.name} (${validated.payload.temp}C for ${validated.payload.duration}h)`,
       details: { ...validated.payload, printer: matchedPrinter.name, ams: matchedAms.name, action: 'start' },
+    });
+
+    spoolEvents.emit(SPOOL_UPDATED, {
+      type: 'refresh',
+      timestamp: Date.now(),
     });
 
     return NextResponse.json({ success: true, action: 'start', payload: validated.payload });

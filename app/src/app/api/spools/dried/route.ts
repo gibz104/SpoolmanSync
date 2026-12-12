@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import prisma from '@/lib/db';
 import { SpoolmanClient } from '@/lib/api/spoolman';
 import { createActivityLog } from '@/lib/activity-log';
+import { spoolEvents, SPOOL_UPDATED } from '@/lib/events';
 import { isPositiveSafeInt, parseJsonObject } from '@/lib/url-safety';
 
 /**
@@ -37,6 +38,13 @@ export async function POST(request: NextRequest) {
     } catch (err) {
       console.warn('Could not log spool dried event:', err);
     }
+
+    spoolEvents.emit(SPOOL_UPDATED, {
+      type: 'refresh',
+      spoolId,
+      spoolName: spool?.filament?.name || spool?.filament?.material,
+      timestamp: Date.now(),
+    });
 
     return NextResponse.json({ success: true, spool, driedAt });
   } catch (error) {

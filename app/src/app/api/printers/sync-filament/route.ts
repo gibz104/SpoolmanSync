@@ -5,6 +5,7 @@ import { SpoolmanClient } from '@/lib/api/spoolman';
 import { syncSpoolToBambuTray, type BambuProfileOverride } from '@/lib/bambu-writeback';
 import { syncSpoolToCrealitySlot } from '@/lib/creality-writeback';
 import { createActivityLog } from '@/lib/activity-log';
+import { spoolEvents, SPOOL_UPDATED } from '@/lib/events';
 import { isPositiveSafeInt, parseJsonObject } from '@/lib/url-safety';
 
 const VALID_PROFILE_ID = /^[A-Za-z0-9_-]{2,32}$/;
@@ -115,6 +116,13 @@ export async function POST(request: NextRequest) {
             message: `Synced spool #${spoolId} (${result.payload?.tray_type || spool.filament.material}) to ${printer.name} (${tray.entity_id})`,
             details: { spoolId, trayId: normalizedTrayId, payload: result.payload, profileSaved, profileCleared },
           });
+          spoolEvents.emit(SPOOL_UPDATED, {
+            type: 'refresh',
+            spoolId,
+            spoolName: spool?.filament?.name || spool?.filament?.material,
+            trayId: normalizedTrayId,
+            timestamp: Date.now(),
+          });
         }
         return NextResponse.json(
           { ...result, brand: 'bambu_lab', profileSaved, ...(profileCleared ? { profileCleared } : {}) },
@@ -129,6 +137,13 @@ export async function POST(request: NextRequest) {
             type: 'creality_writeback',
             message: `Synced spool #${spoolId} (${spool.filament.material}) to ${printer.name} CFS box ${result.payload?.box_id} slot ${(result.payload?.slot_id ?? 0) + 1}`,
             details: { spoolId, trayId: normalizedTrayId, payload: result.payload },
+          });
+          spoolEvents.emit(SPOOL_UPDATED, {
+            type: 'refresh',
+            spoolId,
+            spoolName: spool?.filament?.name || spool?.filament?.material,
+            trayId: normalizedTrayId,
+            timestamp: Date.now(),
           });
         }
         return NextResponse.json({ ...result, brand: 'creality' }, { status: result.ok ? 200 : 400 });

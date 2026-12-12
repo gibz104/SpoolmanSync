@@ -3,6 +3,7 @@ import prisma from '@/lib/db';
 import { SpoolmanClient } from '@/lib/api/spoolman';
 import { HomeAssistantClient, type HAPrinter, type HATray } from '@/lib/api/homeassistant';
 import { createActivityLog } from '@/lib/activity-log';
+import { spoolEvents, SPOOL_UPDATED } from '@/lib/events';
 import { applyLocationSync } from '@/lib/spool-location';
 import { SUGGEST_SPOOLS_KEY, serialSaveRefusal } from '@/lib/spool-suggestions';
 import { BAMBU_WRITEBACK_KEY, syncSpoolToBambuTray, type WritebackResult } from '@/lib/bambu-writeback';
@@ -220,6 +221,13 @@ export async function POST(request: NextRequest) {
     }
 
     if (saveSerial !== true) {
+      spoolEvents.emit(SPOOL_UPDATED, {
+        type: 'refresh',
+        spoolId,
+        spoolName: updatedSpool?.filament?.name || updatedSpool?.filament?.material,
+        trayId,
+        timestamp: Date.now(),
+      });
       return NextResponse.json({
         spool: updatedSpool,
         ...(writeback ? { writeback } : {}),
@@ -250,6 +258,13 @@ export async function POST(request: NextRequest) {
         console.warn('Could not log stored spool serial:', err);
       }
     }
+    spoolEvents.emit(SPOOL_UPDATED, {
+      type: 'refresh',
+      spoolId,
+      spoolName: updatedSpool?.filament?.name || updatedSpool?.filament?.material,
+      trayId,
+      timestamp: Date.now(),
+    });
     return NextResponse.json({
       spool: updatedSpool,
       serialSaved,
@@ -342,6 +357,13 @@ export async function DELETE(request: NextRequest) {
     } catch (err) {
       console.warn('Could not log spool unassignment:', err);
     }
+
+    spoolEvents.emit(SPOOL_UPDATED, {
+      type: 'refresh',
+      spoolId,
+      spoolName: updatedSpool?.filament?.name || updatedSpool?.filament?.material,
+      timestamp: Date.now(),
+    });
 
     return NextResponse.json({ spool: updatedSpool, ...(markedDried ? { markedDried: true } : {}) });
   } catch (error) {

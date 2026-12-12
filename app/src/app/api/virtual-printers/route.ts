@@ -16,6 +16,7 @@ import {
 import { HomeAssistantClient, type HASensorOption } from '@/lib/api/homeassistant';
 import { SpoolmanClient } from '@/lib/api/spoolman';
 import { createActivityLog } from '@/lib/activity-log';
+import { spoolEvents, SPOOL_UPDATED } from '@/lib/events';
 import { isLocationSyncEnabled, applyLocationSync, virtualLocationLabel } from '@/lib/spool-location';
 import { isPositiveSafeInt, parseJsonObject } from '@/lib/url-safety';
 
@@ -138,6 +139,11 @@ export async function POST(request: NextRequest) {
         type: 'virtual_printer_created',
         message: `Created virtual printer "${name}" with ${slotCount} slot(s)`,
         details: { id: printer.id, slotCount },
+      });
+
+      spoolEvents.emit(SPOOL_UPDATED, {
+        type: 'refresh',
+        timestamp: Date.now(),
       });
 
       return NextResponse.json({ success: true, virtualPrinter: printer });
@@ -283,6 +289,10 @@ export async function PATCH(request: NextRequest) {
       }
 
       await saveVirtualPrinters(printers);
+      spoolEvents.emit(SPOOL_UPDATED, {
+        type: 'refresh',
+        timestamp: Date.now(),
+      });
       return NextResponse.json({ success: true, virtualPrinter: printer });
     });
   } catch (error) {
@@ -322,6 +332,11 @@ export async function DELETE(request: NextRequest) {
         type: 'virtual_printer_deleted',
         message: `Deleted virtual printer "${removed.name}"`,
         details: { id: removed.id },
+      });
+
+      spoolEvents.emit(SPOOL_UPDATED, {
+        type: 'refresh',
+        timestamp: Date.now(),
       });
 
       return NextResponse.json({ success: true });

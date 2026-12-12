@@ -47,7 +47,7 @@ export const RUNOUT_WARNING_UPDATED = 'runout_warning_updated';
 export const HUMIDITY_ALERT_UPDATED = 'humidity_alert_updated';
 
 export interface SpoolUpdateEvent {
-  type: 'usage' | 'assign' | 'unassign' | 'tray_change' | 'measured' | 'created';
+  type: 'usage' | 'assign' | 'unassign' | 'tray_change' | 'measured' | 'created' | 'refresh';
   spoolId?: number;
   spoolName?: string;
   deducted?: number;
