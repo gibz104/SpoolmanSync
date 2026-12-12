@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect, use } from 'react';
+import { useState, useEffect, useRef, useSyncExternalStore, use } from 'react';
 import { useRouter } from 'next/navigation';
 import Link from 'next/link';
 import { toast } from 'sonner';
@@ -11,11 +11,13 @@ import { Button } from '@/components/ui/button';
 import { SpoolColorSwatch } from '@/components/spool-color-swatch';
 import { SpoolPickList } from '@/components/spool-pick-list';
 import type { Spool } from '@/lib/api/spoolman';
-import { isKioskMode } from '@/lib/kiosk';
+import { disableKioskMode, isKioskMode } from '@/lib/kiosk';
 import { slotKeyFromSegment } from '@/lib/scan-codes';
 import { assignSpool } from '@/lib/scan-client';
 import { recentSpool, rememberSlot } from '@/lib/scan-memory';
 import { slotLabel, slotOptions, type SlotOption } from '@/lib/slot-options';
+
+const noopSubscribe = () => () => {};
 
 function SpoolRow({ spool }: { spool: Spool }) {
   return (
@@ -48,7 +50,19 @@ export default function SlotPage({ params }: { params: Promise<{ key: string }> 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [assigning, setAssigning] = useState(false);
+  const kioskMode = useSyncExternalStore(noopSubscribe, isKioskMode, () => false);
   const [kioskDone, setKioskDone] = useState<string | null>(null);
+  const [kioskWarning, setKioskWarning] = useState<string | null>(null);
+  const redirectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (redirectTimerRef.current !== null) {
+        clearTimeout(redirectTimerRef.current);
+        redirectTimerRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -87,12 +101,33 @@ export default function SlotPage({ params }: { params: Promise<{ key: string }> 
     if (!slot) return;
     setAssigning(true);
     try {
-      await assignSpool(spool.id, slot.key);
-      if (isKioskMode()) {
+      const result = await assignSpool(spool.id, slot.key);
+      const driedSuffix = result.markedDried ? ' (updated Last Dried date)' : '';
+      const writebackFailed = Boolean(result.writeback?.attempted && !result.writeback.ok);
+      const writebackError = result.writeback?.error || 'printer sync failed';
+
+      if (kioskMode || isKioskMode()) {
         setKioskDone(`${spool.filament.name || spool.filament.material} → ${slot.printer} ${slotLabel(slot)}`);
-        setTimeout(() => router.push('/kiosk'), 1500);
+        setKioskWarning(writebackFailed ? `Printer sync failed: ${writebackError}` : null);
+        if (writebackFailed) {
+          toast.warning(`Spool assigned${driedSuffix}, but printer sync failed: ${writebackError}`);
+        }
+        if (redirectTimerRef.current !== null) {
+          clearTimeout(redirectTimerRef.current);
+        }
+        redirectTimerRef.current = setTimeout(() => {
+          redirectTimerRef.current = null;
+          router.push('/kiosk');
+        }, 1500);
       } else {
-        toast.success(`Spool #${spool.id} is now in ${slot.printer} ${slotLabel(slot)}`);
+        if (writebackFailed) {
+          toast.warning(`Spool #${spool.id} assigned${driedSuffix}, but printer sync failed: ${writebackError}`);
+        } else if (result.writeback?.ok) {
+          const targetLabel = result.writeback.brand === 'creality' ? 'Creality CFS' : 'Bambu tray';
+          toast.success(`Spool #${spool.id} assigned and synced to ${targetLabel}${driedSuffix}`);
+        } else {
+          toast.success(`Spool #${spool.id} is now in ${slot.printer} ${slotLabel(slot)}${driedSuffix}`);
+        }
         router.push('/');
       }
     } catch (err) {
@@ -110,6 +145,107 @@ export default function SlotPage({ params }: { params: Promise<{ key: string }> 
         <p className="text-[clamp(0.75rem,3vw,1rem)] text-muted-foreground text-center mt-[clamp(0.25rem,1vw,0.5rem)]">
           {kioskDone}
         </p>
+        {kioskWarning && (
+          <p className="text-[clamp(0.7rem,2.75vw,0.9rem)] text-amber-600 dark:text-amber-400 text-center mt-2 max-w-md">
+            {kioskWarning}
+          </p>
+        )}
+      </div>
+    );
+  }
+
+  // Kiosk mode: clean touch-friendly layout without desktop navigation.
+  if (kioskMode) {
+    return (
+      <div className="min-h-screen bg-background flex flex-col p-[clamp(0.75rem,3vw,1.5rem)]">
+        {loading && (
+          <div className="flex-1 flex items-center justify-center">
+            <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-primary" />
+          </div>
+        )}
+
+        {!loading && error && (
+          <div className="flex-1 flex flex-col items-center justify-center gap-4 text-center">
+            <p className="text-[clamp(0.875rem,3.5vw,1.125rem)] text-destructive">{error}</p>
+            <Link
+              href="/kiosk"
+              className="text-[clamp(0.75rem,3vw,0.875rem)] text-primary hover:underline"
+            >
+              Back to scanner
+            </Link>
+          </div>
+        )}
+
+        {!loading && !error && slot && (
+          <div className="flex-1 flex flex-col space-y-4">
+            <div className="rounded-lg border bg-muted/50 p-[clamp(0.75rem,3vw,1rem)]">
+              <p className="text-[clamp(1rem,4vw,1.25rem)] font-semibold">{slot.printer}</p>
+              <p className="text-[clamp(0.75rem,3vw,0.95rem)] text-muted-foreground">{slotLabel(slot)}</p>
+              {slot.spool ? (
+                <div className="mt-3 pt-3 border-t space-y-1.5">
+                  <p className="text-xs text-muted-foreground">Currently holds</p>
+                  <SpoolRow spool={slot.spool} />
+                </div>
+              ) : (
+                <p className="text-xs text-muted-foreground mt-2">No spool assigned</p>
+              )}
+            </div>
+
+            {scanned && !picking ? (
+              <div className="rounded-xl border-2 border-primary bg-primary/5 p-[clamp(0.75rem,3vw,1rem)] space-y-4">
+                <div>
+                  <p className="text-[clamp(0.875rem,3.5vw,1.125rem)] font-semibold">
+                    Put the spool you just scanned here?
+                  </p>
+                  {slot.spool && (
+                    <p className="text-xs text-muted-foreground mt-0.5">
+                      Spool #{slot.spool.id} will be unassigned from this slot.
+                    </p>
+                  )}
+                </div>
+                <SpoolRow spool={scanned} />
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <Button size="lg" className="flex-1" onClick={() => assign(scanned)} disabled={assigning}>
+                    {assigning && <Loader2 className="h-4 w-4 mr-2 animate-spin" />}
+                    Put it here
+                  </Button>
+                  <Button size="lg" variant="outline" onClick={() => setPicking(true)} disabled={assigning}>
+                    Pick another
+                  </Button>
+                </div>
+              </div>
+            ) : (
+              <div className="space-y-2 flex-1">
+                <h2 className="text-[clamp(0.75rem,3vw,1rem)] font-medium text-muted-foreground">
+                  Pick a spool for this slot:
+                </h2>
+                <SpoolPickList spools={spools} onPick={assign} disabled={assigning} excludeId={slot.spool?.id} />
+              </div>
+            )}
+          </div>
+        )}
+
+        <div className="flex items-center justify-between pt-[clamp(0.5rem,2vw,0.75rem)] mt-auto">
+          <Link
+            href="/kiosk"
+            className="text-[clamp(0.625rem,2.5vw,0.75rem)] text-muted-foreground/60 hover:text-muted-foreground"
+          >
+            &larr; Back
+          </Link>
+          <button
+            onClick={() => {
+              if (redirectTimerRef.current !== null) {
+                clearTimeout(redirectTimerRef.current);
+                redirectTimerRef.current = null;
+              }
+              disableKioskMode();
+              router.push('/');
+            }}
+            className="text-[clamp(0.625rem,2.5vw,0.75rem)] text-muted-foreground/40 hover:text-muted-foreground"
+          >
+            Exit Kiosk Mode
+          </button>
+        </div>
       </div>
     );
   }

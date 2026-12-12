@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Html5Qrcode } from 'html5-qrcode';
 import { Button } from '@/components/ui/button';
 
@@ -9,14 +9,40 @@ interface QRScannerProps {
   onError?: (error: string) => void;
 }
 
+type LoadCamerasResult =
+  | { cameraId: string; error?: undefined }
+  | { cameraId: null; error: string };
+
 export function QRScanner({ onScan, onError }: QRScannerProps) {
   const [isScanning, setIsScanning] = useState(false);
+  const [isStarting, setIsStarting] = useState(false);
   const [cameras, setCameras] = useState<{ id: string; label: string }[]>([]);
   const [selectedCamera, setSelectedCamera] = useState<string>('');
   const [camerasLoaded, setCamerasLoaded] = useState(false);
   const scannerRef = useRef<Html5Qrcode | null>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const isMountedRef = useRef(true);
+  const startingRef = useRef(false);
+  const scannedRef = useRef(false);
+
+  const stopScanning = useCallback(async () => {
+    // Always attempt to stop the scanner regardless of the isScanning flag.
+    // Html5Qrcode.stop() throws harmlessly when not running, so guarding on
+    // isScanning could leak a stream that started after the flag was read.
+    const scanner = scannerRef.current;
+    scannerRef.current = null;
+    if (scanner) {
+      try {
+        await scanner.stop();
+        scanner.clear();
+      } catch (err) {
+        console.error('Error stopping scanner:', err);
+      }
+    }
+    if (isMountedRef.current) {
+      setIsScanning(false);
+    }
+  }, []);
 
   // Track mounted state and clean up on unmount. A fast navigate-away during
   // async camera startup could otherwise leak the camera stream.
@@ -24,18 +50,21 @@ export function QRScanner({ onScan, onError }: QRScannerProps) {
     isMountedRef.current = true;
     return () => {
       isMountedRef.current = false;
-      stopScanning();
+      void stopScanning();
     };
-  }, []);
+  }, [stopScanning]);
 
   // Load cameras only when user initiates scanning (to avoid camera light on page load)
-  const loadCameras = async (): Promise<string | null> => {
+  const loadCameras = async (): Promise<LoadCamerasResult> => {
     if (camerasLoaded && selectedCamera) {
-      return selectedCamera;
+      return { cameraId: selectedCamera };
     }
 
     try {
       const devices = await Html5Qrcode.getCameras();
+      if (!isMountedRef.current) {
+        return { cameraId: null, error: '' };
+      }
       if (devices && devices.length) {
         setCameras(devices);
         // Prefer back camera on mobile
@@ -45,39 +74,49 @@ export function QRScanner({ onScan, onError }: QRScannerProps) {
         const cameraId = backCamera?.id || devices[0].id;
         setSelectedCamera(cameraId);
         setCamerasLoaded(true);
-        return cameraId;
+        return { cameraId };
       }
-      return null;
+      setCameras([]);
+      setCamerasLoaded(true);
+      return { cameraId: null, error: 'No cameras found. Please ensure camera permissions are granted.' };
     } catch (err) {
       console.error('Error getting cameras:', err);
-      onError?.('Unable to access camera. Please check permissions.');
-      return null;
+      return { cameraId: null, error: 'Unable to access camera. Please check permissions.' };
     }
   };
 
   const startScanning = async () => {
-    if (!containerRef.current) return;
-
-    // Load cameras on first scan attempt (this is when camera permission is requested)
-    const cameraId = await loadCameras();
-    if (!cameraId) {
-      onError?.('No cameras found. Please ensure camera permissions are granted.');
-      return;
-    }
+    if (!containerRef.current || startingRef.current || scannerRef.current) return;
+    startingRef.current = true;
+    scannedRef.current = false;
+    setIsStarting(true);
 
     try {
-      scannerRef.current = new Html5Qrcode('qr-reader');
+      // Load cameras on first scan attempt (this is when camera permission is requested)
+      const cameraResult = await loadCameras();
+      if (!isMountedRef.current) return;
+      if (!cameraResult.cameraId) {
+        if (cameraResult.error) {
+          onError?.(cameraResult.error);
+        }
+        return;
+      }
 
-      await scannerRef.current.start(
-        cameraId,
+      const scanner = new Html5Qrcode('qr-reader');
+      scannerRef.current = scanner;
+
+      await scanner.start(
+        cameraResult.cameraId,
         {
           fps: 10,
           qrbox: { width: 250, height: 250 },
         },
         (decodedText) => {
-          // Successfully scanned
+          // Synchronous guard prevents duplicate callbacks while stopScanning() finishes asynchronously.
+          if (scannedRef.current || !isMountedRef.current) return;
+          scannedRef.current = true;
           onScan(decodedText);
-          stopScanning();
+          void stopScanning();
         },
         () => {
           // Scan error (ignore - this fires continuously when no QR is detected)
@@ -87,31 +126,30 @@ export function QRScanner({ onScan, onError }: QRScannerProps) {
       // If the component unmounted while start() was awaiting (fast
       // navigate-away), immediately tear down so the camera stream isn't leaked.
       if (!isMountedRef.current) {
-        stopScanning();
+        await stopScanning();
         return;
       }
 
       setIsScanning(true);
     } catch (err) {
       console.error('Error starting scanner:', err);
-      onError?.('Failed to start camera. Please check permissions.');
-    }
-  };
-
-  const stopScanning = async () => {
-    // Always attempt to stop the scanner regardless of the isScanning flag.
-    // Html5Qrcode.stop() throws harmlessly when not running, so guarding on
-    // isScanning could leak a stream that started after the flag was read.
-    if (scannerRef.current) {
-      try {
-        await scannerRef.current.stop();
-        scannerRef.current.clear();
-      } catch (err) {
-        console.error('Error stopping scanner:', err);
+      if (scannerRef.current) {
+        try {
+          scannerRef.current.clear();
+        } catch {
+          // Ignore clear errors after a failed start
+        }
+        scannerRef.current = null;
       }
-      scannerRef.current = null;
+      if (isMountedRef.current) {
+        onError?.('Failed to start camera. Please check permissions.');
+      }
+    } finally {
+      startingRef.current = false;
+      if (isMountedRef.current) {
+        setIsStarting(false);
+      }
     }
-    setIsScanning(false);
   };
 
   return (
@@ -125,7 +163,7 @@ export function QRScanner({ onScan, onError }: QRScannerProps) {
             id="camera-select"
             value={selectedCamera}
             onChange={(e) => setSelectedCamera(e.target.value)}
-            disabled={isScanning}
+            disabled={isScanning || isStarting}
             className="flex h-10 rounded-md border border-input bg-background px-3 py-2 text-sm"
           >
             {cameras.map((camera) => (
@@ -146,8 +184,8 @@ export function QRScanner({ onScan, onError }: QRScannerProps) {
 
       <div className="flex justify-center gap-2">
         {!isScanning ? (
-          <Button onClick={startScanning}>
-            Start Scanning
+          <Button onClick={startScanning} disabled={isStarting}>
+            {isStarting ? 'Starting Camera...' : 'Start Scanning'}
           </Button>
         ) : (
           <Button variant="destructive" onClick={stopScanning}>

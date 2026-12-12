@@ -78,13 +78,33 @@ export async function scanOpenPrintTag(
   }
 }
 
+export interface AssignSpoolWriteback {
+  attempted?: boolean;
+  ok?: boolean;
+  brand?: 'bambu_lab' | 'creality';
+  error?: string;
+  skippedReason?: string;
+}
+
+export interface AssignSpoolResult {
+  writeback?: AssignSpoolWriteback;
+  markedDried?: boolean;
+}
+
 /** Assign a spool to a tray or slot. Any scans that led here are used up. */
-export async function assignSpool(spoolId: number, slotKey: string): Promise<void> {
+export async function assignSpool(spoolId: number, slotKey: string): Promise<AssignSpoolResult> {
   const res = await fetch('/api/spools', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ spoolId, trayId: slotKey }),
   });
-  if (!res.ok) throw new Error('Failed to assign spool');
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(typeof data.error === 'string' && data.error ? data.error : 'Failed to assign spool');
+  }
   forgetScans();
+  return {
+    ...(data.writeback ? { writeback: data.writeback as AssignSpoolWriteback } : {}),
+    ...(data.markedDried ? { markedDried: true } : {}),
+  };
 }

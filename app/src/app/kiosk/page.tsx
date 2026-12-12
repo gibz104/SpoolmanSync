@@ -1,7 +1,7 @@
 'use client';
 
 import { useState, useEffect, useRef, useCallback, useSyncExternalStore } from 'react';
-import { useRouter } from 'next/navigation';
+import { useRouter, usePathname } from 'next/navigation';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
@@ -21,6 +21,7 @@ const noopSubscribe = () => () => {};
 
 export default function KioskPage() {
   const router = useRouter();
+  const pathname = usePathname();
   const hydrated = useSyncExternalStore(noopSubscribe, () => true, () => false);
   const [overrideEnabled, setOverrideEnabled] = useState<boolean | null>(null);
   const enabled = overrideEnabled ?? (hydrated ? isKioskMode() : false);
@@ -30,17 +31,57 @@ export default function KioskPage() {
   const [pendingOpenPrintTag, setPendingOpenPrintTag] = useState<RelayTagScan | null>(null);
   const [creatingFromTag, setCreatingFromTag] = useState(false);
   const [createTagError, setCreateTagError] = useState<string | null>(null);
+  const [prevPathname, setPrevPathname] = useState(pathname);
   const inputRef = useRef<HTMLInputElement>(null);
   const creatingFromTagRef = useRef(false);
+  const navResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastRelayScanRef = useRef<{ uid: string; at: number } | null>(null);
   const filamentFetchAbortRef = useRef<AbortController | null>(null);
   const filamentFetchSeqRef = useRef(0);
   const scanSeqRef = useRef(0);
 
-  useEffect(() => () => {
-    filamentFetchAbortRef.current?.abort();
-    scanSeqRef.current += 1;
+  if (prevPathname !== pathname) {
+    setPrevPathname(pathname);
+    setCreatingFromTag(false);
+  }
+
+  const clearNavResetTimer = useCallback(() => {
+    if (navResetTimerRef.current !== null) {
+      clearTimeout(navResetTimerRef.current);
+      navResetTimerRef.current = null;
+    }
   }, []);
+
+  const armNavigationResetFallback = useCallback(() => {
+    clearNavResetTimer();
+    navResetTimerRef.current = setTimeout(() => {
+      navResetTimerRef.current = null;
+      creatingFromTagRef.current = false;
+      setCreatingFromTag(false);
+    }, 4000);
+  }, [clearNavResetTimer]);
+
+  useEffect(() => {
+    creatingFromTagRef.current = false;
+    clearNavResetTimer();
+  }, [pathname, clearNavResetTimer]);
+
+  useEffect(() => {
+    const handlePageShow = (event: PageTransitionEvent) => {
+      if (event.persisted) {
+        clearNavResetTimer();
+        creatingFromTagRef.current = false;
+        setCreatingFromTag(false);
+      }
+    };
+    window.addEventListener('pageshow', handlePageShow);
+    return () => {
+      window.removeEventListener('pageshow', handlePageShow);
+      clearNavResetTimer();
+      filamentFetchAbortRef.current?.abort();
+      scanSeqRef.current += 1;
+    };
+  }, [clearNavResetTimer]);
 
   const cancelFilamentLoad = useCallback(() => {
     filamentFetchAbortRef.current?.abort();
@@ -98,6 +139,7 @@ export default function KioskPage() {
 
     if (scan.matchedSpoolId) {
       creatingFromTagRef.current = true;
+      armNavigationResetFallback();
       router.push(`/scan/spool/${scan.matchedSpoolId}`);
       return;
     }
@@ -110,7 +152,7 @@ export default function KioskPage() {
       return;
     }
     setNotFound(`Tag ${scan.uid} is not linked to a spool in Spoolman yet.`);
-  }, [enabled, router, loadSpoolsForFilament, cancelFilamentLoad]);
+  }, [enabled, router, loadSpoolsForFilament, cancelFilamentLoad, armNavigationResetFallback]);
 
   const relay = useSpoolmanTagRelay(handleRelayScan);
 
@@ -166,6 +208,7 @@ export default function KioskPage() {
       if (result.scan?.matched_spool_id) {
         navigated = true;
         scanSeqRef.current += 1;
+        armNavigationResetFallback();
         router.push(`/scan/spool/${result.scan.matched_spool_id}`);
         return;
       }
@@ -206,6 +249,7 @@ export default function KioskPage() {
           await loadSpoolsForFilament(target.id, target.name);
         } else {
           creatingFromTagRef.current = true;
+          armNavigationResetFallback();
           router.push(scanTargetPath(target));
         }
       } catch {
@@ -214,7 +258,7 @@ export default function KioskPage() {
         if (!relay.selection) inputRef.current?.focus();
       }
     },
-    [scanInput, router, loadSpoolsForFilament, cancelFilamentLoad, relay.selection]
+    [scanInput, router, loadSpoolsForFilament, cancelFilamentLoad, relay.selection, armNavigationResetFallback]
   );
 
   if (!hydrated) return null;

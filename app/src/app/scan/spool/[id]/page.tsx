@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect, use } from 'react';
+import { useState, useEffect, useRef, use } from 'react';
 import { useRouter } from 'next/navigation';
 import { Nav } from '@/components/nav';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
@@ -48,11 +48,22 @@ export default function SpoolAssignPage({
   const [error, setError] = useState<string | null>(null);
   const [kioskMode, setKioskMode] = useState(false);
   const [kioskSuccess, setKioskSuccess] = useState<string | null>(null);
+  const [kioskWarning, setKioskWarning] = useState<string | null>(null);
   // The slot scanned just before this spool, offered first (#97).
   const [scannedSlot, setScannedSlot] = useState<TrayOption | null>(null);
+  const redirectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     setKioskMode(isKioskMode());
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (redirectTimerRef.current !== null) {
+        clearTimeout(redirectTimerRef.current);
+        redirectTimerRef.current = null;
+      }
+    };
   }, []);
 
   useEffect(() => {
@@ -147,13 +158,33 @@ export default function SpoolAssignPage({
     setAssigning(true);
     setPendingTrayId(tray.id);
     try {
-      await assignSpool(spool.id, tray.id);
+      const result = await assignSpool(spool.id, tray.id);
+      const driedSuffix = result.markedDried ? ' (updated Last Dried date)' : '';
+      const writebackFailed = Boolean(result.writeback?.attempted && !result.writeback.ok);
+      const writebackError = result.writeback?.error || 'printer sync failed';
 
       if (kioskMode) {
         setKioskSuccess(slotLabel({ group: tray.amsName, label: tray.label }));
-        setTimeout(() => router.push('/kiosk'), 1500);
+        setKioskWarning(writebackFailed ? `Printer sync failed: ${writebackError}` : null);
+        if (writebackFailed) {
+          toast.warning(`Spool assigned${driedSuffix}, but printer sync failed: ${writebackError}`);
+        }
+        if (redirectTimerRef.current !== null) {
+          clearTimeout(redirectTimerRef.current);
+        }
+        redirectTimerRef.current = setTimeout(() => {
+          redirectTimerRef.current = null;
+          router.push('/kiosk');
+        }, 1500);
       } else {
-        toast.success('Spool assigned successfully!');
+        if (writebackFailed) {
+          toast.warning(`Spool assigned${driedSuffix}, but printer sync failed: ${writebackError}`);
+        } else if (result.writeback?.ok) {
+          const targetLabel = result.writeback.brand === 'creality' ? 'Creality CFS' : 'Bambu tray';
+          toast.success(`Spool assigned and synced to ${targetLabel}${driedSuffix}`);
+        } else {
+          toast.success(`Spool assigned successfully${driedSuffix}`);
+        }
         router.push('/');
       }
     } catch (err) {
@@ -174,6 +205,11 @@ export default function SpoolAssignPage({
         <p className="text-[clamp(0.75rem,3vw,1rem)] text-muted-foreground text-center mt-[clamp(0.25rem,1vw,0.5rem)]">
           {spool?.filament.name || spool?.filament.material} &rarr; {kioskSuccess}
         </p>
+        {kioskWarning && (
+          <p className="text-[clamp(0.7rem,2.75vw,0.9rem)] text-amber-600 dark:text-amber-400 text-center mt-2 max-w-md">
+            {kioskWarning}
+          </p>
+        )}
       </div>
     );
   }
@@ -193,12 +229,12 @@ export default function SpoolAssignPage({
         {!loading && error && (
           <div className="flex-1 flex flex-col items-center justify-center gap-4 text-center">
             <p className="text-[clamp(0.875rem,3.5vw,1.125rem)] text-destructive">{error}</p>
-            <a
+            <Link
               href="/kiosk"
               className="text-[clamp(0.75rem,3vw,0.875rem)] text-primary hover:underline"
             >
               Back to scanner
-            </a>
+            </Link>
           </div>
         )}
 
@@ -219,6 +255,28 @@ export default function SpoolAssignPage({
                 </p>
               </div>
             </div>
+
+            {/* One-tap recently scanned slot */}
+            {scannedSlot && (
+              <div className="mb-[clamp(0.75rem,3vw,1rem)] rounded-xl border-2 border-primary bg-primary/5 p-[clamp(0.75rem,3vw,1rem)]">
+                <p className="text-[clamp(0.625rem,2.5vw,0.875rem)] font-medium text-primary mb-2">
+                  Put it in the slot you just scanned?
+                </p>
+                <button
+                  type="button"
+                  onClick={() => handleAssign(scannedSlot)}
+                  disabled={assigning}
+                  className="w-full flex items-center justify-center gap-2 rounded-lg bg-primary text-primary-foreground py-[clamp(0.625rem,2.5vw,0.875rem)] px-4 text-[clamp(0.875rem,3.5vw,1.125rem)] font-semibold transition-opacity hover:opacity-90 disabled:opacity-50"
+                >
+                  {assigning && pendingTrayId === scannedSlot.id && (
+                    <Loader2 className="h-5 w-5 animate-spin" />
+                  )}
+                  <span>
+                    {scannedSlot.printer} &mdash; {slotLabel({ group: scannedSlot.amsName, label: scannedSlot.label })}
+                  </span>
+                </button>
+              </div>
+            )}
 
             {/* Tray Grid */}
             {trays.length > 0 ? (
@@ -260,12 +318,12 @@ export default function SpoolAssignPage({
                 <p className="text-[clamp(0.75rem,3vw,0.875rem)] text-muted-foreground">
                   No printers or trays found.
                 </p>
-                <a
+                <Link
                   href="/kiosk"
                   className="text-[clamp(0.75rem,3vw,0.875rem)] text-primary hover:underline"
                 >
                   Back to scanner
-                </a>
+                </Link>
               </div>
             )}
           </>
@@ -273,16 +331,20 @@ export default function SpoolAssignPage({
 
         {/* Footer */}
         <div className="flex items-center justify-between pt-[clamp(0.5rem,2vw,0.75rem)] mt-auto">
-          <a
+          <Link
             href="/kiosk"
             className="text-[clamp(0.625rem,2.5vw,0.75rem)] text-muted-foreground/60 hover:text-muted-foreground"
           >
             &larr; Back
-          </a>
+          </Link>
           <button
             onClick={() => {
+              if (redirectTimerRef.current !== null) {
+                clearTimeout(redirectTimerRef.current);
+                redirectTimerRef.current = null;
+              }
               disableKioskMode();
-              window.location.href = '/';
+              router.push('/');
             }}
             className="text-[clamp(0.625rem,2.5vw,0.75rem)] text-muted-foreground/40 hover:text-muted-foreground"
           >

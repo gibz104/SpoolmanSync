@@ -1,7 +1,7 @@
 'use client';
 
-import { useCallback, useRef, useState } from 'react';
-import { useRouter } from 'next/navigation';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { usePathname, useRouter } from 'next/navigation';
 import { toast } from 'sonner';
 import { Link2, Loader2, PlusCircle, Radio, RefreshCw, Tag } from 'lucide-react';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
@@ -29,12 +29,59 @@ const RELAY_DEDUPE_WINDOW_MS = 1500;
  */
 export function SpoolmanTagRelayCard({ spools, spoolsLoading = false }: SpoolmanTagRelayCardProps) {
   const router = useRouter();
+  const pathname = usePathname();
   const [pendingScan, setPendingScan] = useState<RelayTagScan | null>(null);
   const [linking, setLinking] = useState(false);
   const [creating, setCreating] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
+  const [prevPathname, setPrevPathname] = useState(pathname);
   const busyRef = useRef(false);
+  const navResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastScanRef = useRef<{ uid: string; at: number } | null>(null);
+
+  if (prevPathname !== pathname) {
+    setPrevPathname(pathname);
+    setLinking(false);
+    setCreating(false);
+  }
+
+  const clearNavResetTimer = useCallback(() => {
+    if (navResetTimerRef.current !== null) {
+      clearTimeout(navResetTimerRef.current);
+      navResetTimerRef.current = null;
+    }
+  }, []);
+
+  const armNavigationResetFallback = useCallback(() => {
+    clearNavResetTimer();
+    navResetTimerRef.current = setTimeout(() => {
+      navResetTimerRef.current = null;
+      busyRef.current = false;
+      setLinking(false);
+      setCreating(false);
+    }, 4000);
+  }, [clearNavResetTimer]);
+
+  useEffect(() => {
+    busyRef.current = false;
+    clearNavResetTimer();
+  }, [pathname, clearNavResetTimer]);
+
+  useEffect(() => {
+    const handlePageShow = (event: PageTransitionEvent) => {
+      if (event.persisted) {
+        clearNavResetTimer();
+        busyRef.current = false;
+        setLinking(false);
+        setCreating(false);
+      }
+    };
+    window.addEventListener('pageshow', handlePageShow);
+    return () => {
+      window.removeEventListener('pageshow', handlePageShow);
+      clearNavResetTimer();
+    };
+  }, [clearNavResetTimer]);
 
   const handleRelayScan = useCallback((scan: RelayTagScan) => {
     if (busyRef.current) return;
@@ -56,12 +103,13 @@ export function SpoolmanTagRelayCard({ spools, spoolsLoading = false }: Spoolman
     setCreateError(null);
     if (scan.matchedSpoolId) {
       busyRef.current = true;
+      armNavigationResetFallback();
       setPendingScan(null);
       router.push(`/scan/spool/${scan.matchedSpoolId}`);
       return;
     }
     setPendingScan(scan);
-  }, [router]);
+  }, [router, armNavigationResetFallback]);
 
   const relay = useSpoolmanTagRelay(handleRelayScan);
 
@@ -77,6 +125,7 @@ export function SpoolmanTagRelayCard({ spools, spoolsLoading = false }: Spoolman
       const result = await linkTag(spool.id, uid);
       if (result.linked) {
         navigated = true;
+        armNavigationResetFallback();
         toast.success(`Tag linked to spool #${spool.id}`);
         router.push(`/scan/spool/${spool.id}`);
         return;
@@ -100,6 +149,7 @@ export function SpoolmanTagRelayCard({ spools, spoolsLoading = false }: Spoolman
       const result = await scanOpenPrintTag(scan.uid, scan.payloadB64, true);
       if (result.scan?.matched_spool_id) {
         navigated = true;
+        armNavigationResetFallback();
         toast.success(
           result.scan.created === false
             ? `Matched spool #${result.scan.matched_spool_id}`
@@ -117,6 +167,13 @@ export function SpoolmanTagRelayCard({ spools, spoolsLoading = false }: Spoolman
         setCreating(false);
       }
     }
+  };
+
+  const handlePickFilamentSpool = (spool: Spool) => {
+    if (busyRef.current) return;
+    busyRef.current = true;
+    armNavigationResetFallback();
+    router.push(`/scan/spool/${spool.id}`);
   };
 
   const selectionInList = !relay.selection
@@ -219,11 +276,7 @@ export function SpoolmanTagRelayCard({ spools, spoolsLoading = false }: Spoolman
               ) : matchingSpools.length > 0 && (
                 <SpoolPickList
                   spools={matchingSpools}
-                  onPick={spool => {
-                    if (busyRef.current) return;
-                    busyRef.current = true;
-                    router.push(`/scan/spool/${spool.id}`);
-                  }}
+                  onPick={handlePickFilamentSpool}
                 />
               )}
               <Button variant="outline" onClick={() => setPendingScan(null)} className="w-full">
