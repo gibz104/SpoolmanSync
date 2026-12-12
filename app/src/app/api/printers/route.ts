@@ -1,4 +1,4 @@
-import { NextResponse } from 'next/server';
+import { NextRequest, NextResponse } from 'next/server';
 import { renamedTrayUniqueId } from '@/lib/tray-id';
 import prisma from '@/lib/db';
 import { HomeAssistantClient } from '@/lib/api/homeassistant';
@@ -13,21 +13,42 @@ import { PRINTER_ORDER_KEY, parsePrinterOrder, sortPrinters } from '@/lib/printe
 import { isTrayWritebackEligible } from '@/lib/bambu-writeback';
 import { isCrealityTrayWritebackEligible } from '@/lib/creality-writeback';
 import { evaluateUnitMoisture, getMoistureConfig, syncHumidityAlerts, type EnrichedPrinterForMoisture } from '@/lib/moisture';
+import { isNetworkError } from '@/lib/network-error';
 
-export async function GET() {
+export async function GET(request?: NextRequest) {
   try {
+    const discoverOnly = request?.nextUrl?.searchParams.get('discoverOnly') === 'true';
     const haClient = await HomeAssistantClient.fromConnection();
-    const spoolmanConnection = await prisma.spoolmanConnection.findFirst();
+    const spoolmanConnection = discoverOnly ? null : await prisma.spoolmanConnection.findFirst();
 
     if (!haClient) {
       return NextResponse.json({ error: 'Home Assistant not configured' }, { status: 400 });
     }
 
-    const allPrinters = await haClient.discoverPrinters();
+    let allPrinters: Awaited<ReturnType<typeof haClient.discoverPrinters>>;
+    try {
+      allPrinters = await haClient.discoverPrinters();
+    } catch (haError) {
+      console.error('Error discovering printers from Home Assistant:', haError);
+      const rawMsg = haError instanceof Error ? haError.message : '';
+      let message = 'Could not load printers from Home Assistant. Check your Home Assistant connection and logs.';
+      if (isNetworkError(haError)) {
+        message = 'Could not reach Home Assistant to load printers. Check your Home Assistant connection and logs.';
+      } else if (/websocket|auth/i.test(rawMsg)) {
+        message = 'Home Assistant WebSocket or authentication failed while loading printers. Check your Home Assistant connection and logs.';
+      }
+      return NextResponse.json({ error: message }, { status: 502 });
+    }
 
     // Filter out printers removed from SpoolmanSync, by config entry id (#86)
     const hiddenPrintersList = await getHiddenPrinters();
     const printers = filterHiddenPrinters(allPrinters, hiddenPrintersList);
+
+    // Used by the Automations page to check whether real Home Assistant printers
+    // exist without coupling that check to Spoolman availability or virtual printers.
+    if (discoverOnly) {
+      return NextResponse.json({ printers });
+    }
 
     // Merge in user-defined virtual printers (dry boxes / dryers, issue #67).
     // They have no HA printer entity and no automation record, so they're enriched
@@ -49,12 +70,27 @@ export async function GET() {
     if (spoolmanConnection) {
       const spoolmanClient = new SpoolmanClient(spoolmanConnection.url);
 
-      // One-time: migrate legacy virtual-slot keys to the friendly format before
-      // we match assignments, so re-keyed spools resolve to their virtual slots.
-      // Serialized so it can't clobber a concurrent virtual-printer mutation.
-      await withVirtualLock(() => migrateVirtualKeys(spoolmanClient));
+      let spools: Awaited<ReturnType<typeof spoolmanClient.getSpools>>;
+      try {
+        // One-time: migrate legacy virtual-slot keys to the friendly format before
+        // we match assignments, so re-keyed spools resolve to their virtual slots.
+        // Serialized so it can't clobber a concurrent virtual-printer mutation.
+        await withVirtualLock(() => migrateVirtualKeys(spoolmanClient));
 
-      const spools = await spoolmanClient.getSpools();
+        spools = await spoolmanClient.getSpools();
+      } catch (spoolmanError) {
+        console.error('Error loading spools from Spoolman:', spoolmanError);
+        const rawMsg = spoolmanError instanceof Error ? spoolmanError.message : '';
+        const hostGuard = /SPOOLMAN_ALLOWED_HOSTS|unknown host|does not answer to/i.test(rawMsg);
+        return NextResponse.json(
+          {
+            error: hostGuard
+              ? 'Spoolman refused this hostname. Add it to SPOOLMAN_ALLOWED_HOSTS in Spoolman and refresh.'
+              : 'Could not load spools from Spoolman. Check your Spoolman URL and connection in Settings.',
+          },
+          { status: 502 }
+        );
+      }
 
       // Build entity_id → unique_id map from discovered trays for migration.
       // This map includes CURRENT entity_ids only. For renamed entities,

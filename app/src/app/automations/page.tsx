@@ -112,6 +112,7 @@ export default function AutomationsPage() {
   const [copiedConfig, setCopiedConfig] = useState(false);
   const [copiedAutomations, setCopiedAutomations] = useState(false);
   const [printerCount, setPrinterCount] = useState<number | null>(null);
+  const [printerError, setPrinterError] = useState<string | null>(null);
   const [checkingPrinters, setCheckingPrinters] = useState(false);
   const [webhookUrl, setWebhookUrl] = useState('');
   const [showRestartModal, setShowRestartModal] = useState(false);
@@ -130,20 +131,27 @@ export default function AutomationsPage() {
 
   // Check for printers when HA is connected in embedded or addon mode
   useEffect(() => {
-    if ((embeddedMode || addonMode) && haConnected && printerCount === null) {
+    if ((embeddedMode || addonMode) && haConnected && printerCount === null && !printerError && !checkingPrinters) {
       checkForPrinters();
     }
-  }, [embeddedMode, addonMode, haConnected, printerCount]);
+  }, [embeddedMode, addonMode, haConnected, printerCount, printerError, checkingPrinters]);
 
   const checkForPrinters = async () => {
     setCheckingPrinters(true);
+    setPrinterError(null);
     try {
-      const res = await fetch('/api/printers');
-      const data = await res.json();
-      setPrinterCount(data.printers?.length || 0);
+      const res = await fetch('/api/printers?discoverOnly=true');
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setPrinterError(data.error || `Could not check Home Assistant printers (HTTP ${res.status})`);
+        setPrinterCount(null);
+        return;
+      }
+      setPrinterCount(Array.isArray(data.printers) ? data.printers.length : 0);
     } catch (err) {
       console.error('Failed to check printers:', err);
-      setPrinterCount(0);
+      setPrinterError(err instanceof Error ? err.message : 'Could not check Home Assistant printers');
+      setPrinterCount(null);
     } finally {
       setCheckingPrinters(false);
     }
@@ -382,6 +390,21 @@ export default function AutomationsPage() {
                       SpoolmanSync is watching your printer trays: when you swap a spool, its assignment is updated automatically.
                     </p>
                   </div>
+                ) : printerError ? (
+                  <Alert variant="destructive">
+                    <AlertDescription className="space-y-3">
+                      <p className="font-medium">Could not check Home Assistant printers</p>
+                      <p className="text-sm">{printerError}</p>
+                      <div className="flex flex-wrap gap-2">
+                        <Button variant="outline" size="sm" onClick={checkForPrinters} disabled={checkingPrinters}>
+                          Retry
+                        </Button>
+                        <Button variant="outline" size="sm" onClick={() => router.push('/settings')}>
+                          Go to Settings
+                        </Button>
+                      </div>
+                    </AlertDescription>
+                  </Alert>
                 ) : printerCount === 0 ? (
                   <div className="p-4 bg-amber-50 dark:bg-amber-950 rounded-lg border border-amber-200 dark:border-amber-800">
                     <div className="flex items-center gap-2 text-amber-700 dark:text-amber-300 mb-2">

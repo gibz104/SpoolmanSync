@@ -864,6 +864,22 @@ export class HomeAssistantClient {
       getEffectiveTranslationKey(e) === 'print_status'
     );
 
+    if (printerEntities.length === 0) {
+      const allBambuEntities = entities.filter(e => e.platform === 'bambu_lab');
+      const disabledPrintStatus = allBambuEntities.filter(
+        e => Boolean(e.disabled_by) && getEffectiveTranslationKey(e) === 'print_status'
+      );
+      if (disabledPrintStatus.length > 0) {
+        console.warn(
+          `[HA Discovery] Found ${disabledPrintStatus.length} disabled bambu_lab print_status entity(ies) (${disabledPrintStatus.map(e => e.entity_id).join(', ')}). Enable the print_status sensor in Home Assistant so SpoolmanSync can discover the printer.`
+        );
+      } else if (allBambuEntities.length > 0) {
+        console.warn(
+          `[HA Discovery] Found ${allBambuEntities.length} bambu_lab entity(ies) in Home Assistant, but none with translation_key="print_status".`
+        );
+      }
+    }
+
     // Deduplicate by device_id — ha-bambulab may create versioned entities
     const seenDevices = new Set<string>();
     const printers: HAPrinter[] = [];

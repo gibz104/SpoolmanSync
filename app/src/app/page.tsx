@@ -123,6 +123,9 @@ export default function Dashboard() {
           const printersData = await printersRes.json();
           setPrinters(printersData.printers || []);
           setAutomationsStale(printersData.automationsStale || false);
+        } else {
+          const errData = await printersRes.json().catch(() => ({}));
+          setError(errData.error || `Could not load printers (HTTP ${printersRes.status})`);
         }
 
         if (spoolsRes.ok) {
@@ -465,16 +468,20 @@ export default function Dashboard() {
             </CardHeader>
             <CardContent>
               <p>{error}</p>
-              <Button
-                onClick={() => {
-                  setError(null);
-                  setLoading(true);
-                  void fetchData();
-                }}
-                className="mt-4"
-              >
-                Retry
-              </Button>
+              <div className="mt-4 flex flex-wrap gap-2">
+                <Button
+                  onClick={() => {
+                    setError(null);
+                    setLoading(true);
+                    void fetchData();
+                  }}
+                >
+                  Retry
+                </Button>
+                <Link href="/settings">
+                  <Button variant="outline">Settings</Button>
+                </Link>
+              </div>
             </CardContent>
           </Card>
         </main>
