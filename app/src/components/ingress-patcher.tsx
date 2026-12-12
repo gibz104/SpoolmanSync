@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect } from 'react';
+import { rewriteIngressUrl } from '@/lib/ingress-path';
 
 /**
  * Patches fetch(), EventSource, and navigation to work through HA ingress proxy.
@@ -17,39 +18,26 @@ import { useEffect } from 'react';
  */
 export function IngressPatcher({ ingressPath }: { ingressPath: string }) {
   useEffect(() => {
-    const base = ingressPath.endsWith('/') ? ingressPath : `${ingressPath}/`;
+    const normalizedIngress = ingressPath.replace(/\/+$/, '');
+    if (!normalizedIngress || !normalizedIngress.startsWith('/')) {
+      return;
+    }
     const origin = window.location.origin;
 
-    // Rewrite a URL string to go through ingress.
-    // Handles absolute paths (/settings) and full URLs (http://origin/settings).
-    const rewriteUrl = (url: string): string => {
-      if (url.startsWith('/') && !url.startsWith(ingressPath)) {
-        return base + url.slice(1);
-      }
-      if (url.startsWith(origin + '/')) {
-        const pathAndQuery = url.slice(origin.length);
-        if (!pathAndQuery.startsWith(ingressPath)) {
-          return origin + base + pathAndQuery.slice(1);
-        }
-      }
-      return url;
-    };
+    const rewriteUrlInput = <T extends string | URL>(url: T): T =>
+      rewriteIngressUrl(url, normalizedIngress, origin);
 
     // Patch fetch to rewrite URLs through ingress.
     // Handles string URLs, URL objects, and Request objects.
     const originalFetch = window.fetch;
     window.fetch = function (input: RequestInfo | URL, init?: RequestInit) {
-      if (typeof input === 'string') {
-        input = rewriteUrl(input);
-      } else if (input instanceof URL) {
-        if (input.origin === origin && !input.pathname.startsWith(ingressPath)) {
-          input = new URL(origin + base + input.pathname.slice(1) + input.search + input.hash);
-        }
+      if (typeof input === 'string' || input instanceof URL) {
+        input = rewriteUrlInput(input);
       } else if (input instanceof Request) {
         const url = new URL(input.url);
-        if (url.origin === origin && !url.pathname.startsWith(ingressPath)) {
-          const newUrl = origin + base + url.pathname.slice(1) + url.search + url.hash;
-          input = new Request(newUrl, input);
+        const rewritten = rewriteUrlInput(url);
+        if (rewritten.href !== input.url) {
+          input = new Request(rewritten.href, input);
         }
       }
       return originalFetch.call(this, input, init);
@@ -63,7 +51,7 @@ export function IngressPatcher({ ingressPath }: { ingressPath: string }) {
     const OriginalEventSource = window.EventSource;
     class PatchedEventSource extends OriginalEventSource {
       constructor(url: string | URL, config?: EventSourceInit) {
-        super(typeof url === 'string' ? rewriteUrl(url) : url, config);
+        super(rewriteUrlInput(url), config);
       }
     }
     window.EventSource = PatchedEventSource as unknown as typeof EventSource;
@@ -74,15 +62,15 @@ export function IngressPatcher({ ingressPath }: { ingressPath: string }) {
     const originalReplaceState = window.history.replaceState.bind(window.history);
 
     window.history.pushState = function (data: unknown, unused: string, url?: string | URL | null) {
-      if (typeof url === 'string' && url.startsWith('/') && !url.startsWith(ingressPath)) {
-        url = base + url.slice(1);
+      if (url !== undefined && url !== null && url !== '') {
+        url = rewriteUrlInput(url);
       }
       return originalPushState(data, unused, url);
     };
 
     window.history.replaceState = function (data: unknown, unused: string, url?: string | URL | null) {
-      if (typeof url === 'string' && url.startsWith('/') && !url.startsWith(ingressPath)) {
-        url = base + url.slice(1);
+      if (url !== undefined && url !== null && url !== '') {
+        url = rewriteUrlInput(url);
       }
       return originalReplaceState(data, unused, url);
     };
@@ -95,8 +83,11 @@ export function IngressPatcher({ ingressPath }: { ingressPath: string }) {
       if (!link) return;
 
       const href = link.getAttribute('href');
-      if (href && href.startsWith('/') && !href.startsWith(ingressPath)) {
-        link.setAttribute('href', base + href.slice(1));
+      if (href) {
+        const rewritten = rewriteUrlInput(href);
+        if (rewritten !== href) {
+          link.setAttribute('href', rewritten);
+        }
       }
     };
     document.addEventListener('click', handleClick, true);

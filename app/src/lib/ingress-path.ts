@@ -23,8 +23,85 @@ export function getIngressPath(): string {
     return '';
   }
 
-  const match = document.cookie.match(/ha-ingress-path=([^;]+)/);
-  return match ? decodeURIComponent(match[1]) : '';
+  const match = document.cookie.match(/(?:^|;\s*)ha-ingress-path=([^;]+)/);
+  if (!match) {
+    return '';
+  }
+
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(match[1]);
+  } catch {
+    return '';
+  }
+
+  const p = decoded.replace(/\/+$/, '');
+  if (!p || !p.startsWith('/')) {
+    return '';
+  }
+
+  // Only treat the cookie as active when the current URL pathname is actually
+  // under the ingress prefix, so a stale host-scoped cookie never downgrades
+  // direct HTTPS URLs on the same host.
+  const pathname = window.location.pathname;
+  if (pathname === p || pathname.startsWith(`${p}/`)) {
+    return p;
+  }
+
+  return '';
+}
+
+function hasIngressPrefix(pathAndQuery: string, normalizedIngress: string, base: string): boolean {
+  return (
+    pathAndQuery === normalizedIngress ||
+    pathAndQuery.startsWith(base) ||
+    pathAndQuery.startsWith(`${normalizedIngress}?`) ||
+    pathAndQuery.startsWith(`${normalizedIngress}#`)
+  );
+}
+
+/**
+ * Rewrite a root-relative path, same-origin URL string, or same-origin URL
+ * object to include the HA ingress base path. Leaves empty, hash-only,
+ * query-only, relative, protocol-relative (`//...`), cross-origin, and
+ * already-prefixed URLs untouched.
+ */
+export function rewriteIngressUrl<T extends string | URL>(
+  url: T,
+  ingressPath: string,
+  origin: string
+): T {
+  const normalizedIngress = ingressPath.replace(/\/+$/, '');
+  if (!normalizedIngress || !normalizedIngress.startsWith('/')) {
+    return url;
+  }
+  const base = `${normalizedIngress}/`;
+
+  if (typeof url === 'string') {
+    if (!url) return url;
+    if (url.startsWith('/') && !url.startsWith('//')) {
+      if (!hasIngressPrefix(url, normalizedIngress, base)) {
+        return (base + url.slice(1)) as T;
+      }
+      return url;
+    }
+    if (origin && url.startsWith(`${origin}/`)) {
+      const pathAndQuery = url.slice(origin.length);
+      if (!hasIngressPrefix(pathAndQuery, normalizedIngress, base)) {
+        return (origin + base + pathAndQuery.slice(1)) as T;
+      }
+      return url;
+    }
+    return url;
+  }
+
+  if (url instanceof URL) {
+    if (origin && url.origin === origin && !hasIngressPrefix(url.pathname, normalizedIngress, base)) {
+      return new URL(origin + base + url.pathname.slice(1) + url.search + url.hash) as T;
+    }
+  }
+
+  return url;
 }
 
 /**
