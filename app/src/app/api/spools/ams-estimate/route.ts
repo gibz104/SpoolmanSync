@@ -40,7 +40,7 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: 'The AMS tray has no current weight estimate' }, { status: 409 });
     }
     const trayTag = normalizeTag(tray.tray_uuid);
-    if (trayTag !== normalizeTag(trayUuid)) {
+    if (!trayTag || trayTag !== normalizeTag(trayUuid)) {
       return NextResponse.json({ error: 'The spool in the AMS tray changed. Refresh the dashboard and try again.' }, { status: 409 });
     }
 

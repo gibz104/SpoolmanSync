@@ -517,11 +517,19 @@ export function TraySlot({
     if (!assignedSpool || !onApplyAmsEstimate || !tray.tray_uuid) return;
     setApplyingEstimate(true);
     try {
-      await onApplyAmsEstimate(tray.entity_id, tray.tray_uuid, assignedSpool.id);
+      await onApplyAmsEstimate(tray.unique_id || tray.entity_id, tray.tray_uuid, assignedSpool.id);
     } finally {
       setApplyingEstimate(false);
     }
   };
+
+  const canApplyAmsEstimate = Boolean(
+    assignedSpool &&
+    !assignedSpool.archived &&
+    tray.remaining_weight_g !== undefined &&
+    tray.tray_uuid &&
+    onApplyAmsEstimate
+  );
 
   // Check if any enabled filters have values to show
   const hasFilterOptions = enabledFields.some(f => f.values.length > 0);
@@ -534,10 +542,12 @@ export function TraySlot({
         else if (!creatingFromTag && !creatingFromTagRef.current) close();
       }}
     >
-      <div className="relative flex h-full flex-col">
+      {/* h-full on both: the grid stretches this wrapper to the row's tallest
+          card, and the button fills it, so every card in a row is one height. */}
+      <div className="relative h-full">
       <DialogTrigger asChild>
         <button
-          className={`@container relative flex w-full flex-1 flex-col rounded-lg border-2 p-3 transition-colors hover:border-primary hover:bg-accent text-left ${
+          className={`@container relative flex h-full w-full flex-col rounded-lg border-2 p-3 transition-colors hover:border-primary hover:bg-accent text-left ${
             runoutWarning
               ? 'border-destructive/70 bg-destructive/5'
               : 'border-border'
@@ -613,27 +623,8 @@ export function TraySlot({
               </div>
             </div>
           )}
-          {tray.remaining_weight_g !== undefined && (
-            <p className="mt-2 text-xs text-muted-foreground">
-              AMS estimate <span className="font-medium text-foreground">{tray.remaining_weight_g} g</span>
-            </p>
-          )}
         </button>
       </DialogTrigger>
-      {tray.remaining_weight_g !== undefined && assignedSpool && !assignedSpool.archived && onApplyAmsEstimate && (
-        <Button
-          type="button"
-          variant="outline"
-          size="sm"
-          className="mt-1.5 h-auto min-h-8 whitespace-normal px-1 text-xs"
-          onClick={handleApplyEstimate}
-          disabled={applyingEstimate}
-          aria-label={`Use AMS estimate for spool #${assignedSpool.id}`}
-        >
-          {applyingEstimate && <Loader2 className="size-3 animate-spin" />}
-          Use AMS estimate
-        </Button>
-      )}
       {/* Unassign control — a separately-focusable overlay rendered as a
           sibling of the trigger button (not nested inside it, which would be
           invalid DOM). Keyboard-accessible via role/tabIndex/onKeyDown. */}
@@ -672,8 +663,8 @@ export function TraySlot({
           </DialogDescription>
         </DialogHeader>
 
-        {/* Currently assigned spool actions (Weigh, Mark dried, Sync to printer, Bambu profile picker) */}
-        {assignedSpool && (onSyncToPrinter || onMarkDried || onWeighSpool) && (
+        {/* Currently assigned spool actions (Weigh, AMS estimate, Mark dried, Sync to printer, Bambu profile picker) */}
+        {assignedSpool && (onSyncToPrinter || onMarkDried || onWeighSpool || canApplyAmsEstimate) && (
           <div className="min-w-0 space-y-2 rounded-lg border bg-muted/40 px-3 py-2 text-xs">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2 min-w-0">
@@ -699,6 +690,21 @@ export function TraySlot({
                   >
                     <Scale className="h-3 w-3" />
                     Weigh
+                  </Button>
+                )}
+                {canApplyAmsEstimate && (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    className="h-7 px-2 text-xs"
+                    onClick={handleApplyEstimate}
+                    disabled={applyingEstimate}
+                    title="Set this spool's remaining weight in Spoolman to the Bambu AMS estimate"
+                    aria-label={`Use AMS estimate (${Math.round(tray.remaining_weight_g!)}g) for spool #${assignedSpool.id}`}
+                  >
+                    {applyingEstimate ? <Loader2 className="h-3 w-3 animate-spin" /> : <Scale className="h-3 w-3" />}
+                    Use AMS est. ({Math.round(tray.remaining_weight_g!)}g)
                   </Button>
                 )}
                 {onMarkDried && (

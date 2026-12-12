@@ -1938,7 +1938,7 @@ export function amsRemainingWeightGrams(tray: HAState | undefined): number | und
   if (empty === true || unknown === true || remain_enabled === false) return undefined;
   if (typeof tray_uuid !== 'string' || !isValidTrayUuid(tray_uuid.trim().toLowerCase())) return undefined;
   return typeof remaining_weight_g === 'number' && Number.isFinite(remaining_weight_g) && remaining_weight_g >= 0
-    ? remaining_weight_g
+    ? Math.round(remaining_weight_g * 10) / 10
     : undefined;
 }
 

@@ -27,9 +27,10 @@ function trayState(attributes: Record<string, unknown> = {}, state = 'Bambu PLA 
 }
 
 describe('AMS weight estimate', () => {
-  it('uses the gram estimate, including zero on a Bambu RFID spool', () => {
+  it('uses the gram estimate, including zero on a Bambu RFID spool, rounded to 0.1g', () => {
     expect(amsRemainingWeightGrams(trayState())).toBe(165);
     expect(amsRemainingWeightGrams(trayState({ remaining_weight_g: 0 }))).toBe(0);
+    expect(amsRemainingWeightGrams(trayState({ remaining_weight_g: 165.34 }))).toBe(165.3);
   });
 
   it.each([
@@ -74,10 +75,10 @@ describe('applying an AMS estimate', () => {
     }]);
   }
 
-  function post() {
+  function post(overrides: Record<string, unknown> = {}) {
     return POST(new NextRequest('http://app/api/spools/ams-estimate', {
       method: 'POST',
-      body: JSON.stringify({ spoolId: 7, trayId: entityId, trayUuid: serial }),
+      body: JSON.stringify({ spoolId: 7, trayId: entityId, trayUuid: serial, ...overrides }),
     }));
   }
 
@@ -130,6 +131,25 @@ describe('applying an AMS estimate', () => {
 
   it('rejects a generic spool even when HA reports a zero gram reading', async () => {
     discoverTray({ tray_uuid: '00000000', remaining_weight_g: 0 });
+    expect((await post()).status).toBe(409);
+    expect(updateSpool).not.toHaveBeenCalled();
+  });
+
+  it('matches trays by stable unique_id as well as entity_id', async () => {
+    const response = await post({ trayId: uniqueId });
+    expect(response.status).toBe(200);
+    expect(updateSpool).toHaveBeenCalledExactlyOnceWith(7, { remaining_weight: 165 });
+  });
+
+  it('skips Spoolman PATCH when remaining_weight already matches the estimate', async () => {
+    getSpool.mockResolvedValue({ ...spool, remaining_weight: 165 });
+    const response = await post();
+    expect(response.status).toBe(200);
+    expect(updateSpool).not.toHaveBeenCalled();
+  });
+
+  it('rejects when the assigned spool has a different saved serial tag', async () => {
+    getSpool.mockResolvedValue({ ...spool, extra: { active_tray: JSON.stringify(uniqueId), tag: JSON.stringify('deadbeef') } });
     expect((await post()).status).toBe(409);
     expect(updateSpool).not.toHaveBeenCalled();
   });
