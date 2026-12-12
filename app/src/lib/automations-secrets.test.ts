@@ -7,6 +7,14 @@ import * as realFs from 'node:fs/promises';
 import type { NextRequest } from 'next/server';
 import prisma from '@/lib/db';
 import type { HAPrinter } from './api/homeassistant';
+import {
+  enableWebhookAuth,
+  getOrCreateWebhookSecret,
+  isWebhookAuthEnabled,
+  isWebhookAuthPending,
+  isWebhookTokenRotated,
+  setWebhookTokenRotated,
+} from './webhook-secret';
 
 /**
  * End-to-end tests for !secret webhook token support in /api/automations (#110):
@@ -19,7 +27,9 @@ let writeFileHook: ((path: string) => void) | null = null;
 const redirectPath = (p: string) =>
   p.startsWith('/config/') || p === '/config'
     ? join(tmpRoot, p.slice('/config'.length))
-    : p;
+    : p.startsWith('/ha-config/') || p === '/ha-config'
+      ? join(tmpRoot, p.slice('/ha-config'.length))
+      : p;
 
 const { fromConnection, isAddonMode, isEmbeddedMode, checkConfig } = vi.hoisted(() => ({
   fromConnection: vi.fn(),
@@ -290,5 +300,111 @@ describe('/api/automations !secret support (#110)', () => {
     await expect(realFs.access(join(tmpRoot, 'automations.yaml'))).rejects.toThrow();
     await expect(realFs.access(join(tmpRoot, 'packages', 'spoolmansync.yaml'))).rejects.toThrow();
     await expect(realFs.access(join(tmpRoot, 'secrets.yaml'))).rejects.toThrow();
+  });
+
+  it('defers webhook auth via webhook_auth_pending on add-on auto-configure and activates it on restart-ha', async () => {
+    isAddonMode.mockReturnValue(true);
+    await realFs.writeFile(join(tmpRoot, 'configuration.yaml'), 'homeassistant:\n  packages: !include_dir_named packages\n');
+
+    const cfgRes = await post({ action: 'auto-configure' });
+    expect(cfgRes.status).toBe(200);
+    expect(cfgRes.body.needsRestart).toBe(true);
+    expect(await isWebhookAuthEnabled()).toBe(false);
+    expect(await isWebhookAuthPending()).toBe(true);
+
+    // Simulate HA dropping the connection when restart is triggered (normal behavior).
+    fromConnection.mockResolvedValue({
+      discoverPrinters: async () => [samplePrinter()],
+      checkConfig,
+      callService: vi.fn(async () => { throw new Error('ECONNRESET'); }),
+    });
+
+    const restartRes = await post({ action: 'restart-ha' });
+    expect(restartRes.status).toBe(200);
+    expect(await isWebhookAuthEnabled()).toBe(true);
+    expect(await isWebhookAuthPending()).toBe(false);
+  });
+
+  it('does not enable webhook auth on restart-ha when auth is not pending', async () => {
+    await getOrCreateWebhookSecret();
+    isAddonMode.mockReturnValue(true);
+
+    expect(await isWebhookAuthEnabled()).toBe(false);
+    expect(await isWebhookAuthPending()).toBe(false);
+
+    const restartRes = await post({ action: 'restart-ha' });
+    expect(restartRes.status).toBe(200);
+    expect(await isWebhookAuthEnabled()).toBe(false);
+    expect(await isWebhookAuthPending()).toBe(false);
+  });
+
+  it('keeps webhook auth enabled when re-running add-on auto-configure with auth already on', async () => {
+    isAddonMode.mockReturnValue(true);
+    await enableWebhookAuth();
+    await realFs.writeFile(join(tmpRoot, 'configuration.yaml'), 'homeassistant:\n  packages: !include_dir_named packages\n');
+
+    const res = await post({ action: 'auto-configure' });
+    expect(res.status).toBe(200);
+    expect(await isWebhookAuthEnabled()).toBe(true);
+    expect(await isWebhookAuthPending()).toBe(false);
+  });
+
+  it('enables webhook auth immediately in embedded auto-configure', async () => {
+    isEmbeddedMode.mockReturnValue(true);
+    await realFs.writeFile(join(tmpRoot, 'configuration.yaml'), 'homeassistant:\n  packages: !include_dir_named packages\n');
+
+    const res = await post({ action: 'auto-configure' });
+    expect(res.status).toBe(200);
+    expect(res.body.needsRestart).toBe(false);
+    expect(await isWebhookAuthEnabled()).toBe(true);
+    expect(await isWebhookAuthPending()).toBe(false);
+  });
+
+  it('returns a generic 500 error when writing config files fails without leaking raw fs errors', async () => {
+    isAddonMode.mockReturnValue(true);
+    await realFs.writeFile(join(tmpRoot, 'configuration.yaml'), 'homeassistant:\n  packages: !include_dir_named packages\n');
+    writeFileHook = (path) => {
+      if (path === '/config/secrets.yaml') {
+        throw new Error('EACCES: permission denied, open /config/secrets.yaml');
+      }
+    };
+
+    const res = await post({ action: 'auto-configure', useSecrets: true });
+    expect(res.status).toBe(500);
+    expect(res.body.error).not.toContain('EACCES');
+    expect(res.body.error).not.toContain('/config/secrets.yaml');
+  });
+
+  it('clears webhook_token_rotated on auto-configure and register, but not on discover or failed auto-configure', async () => {
+    await setWebhookTokenRotated(true);
+
+    // Previewing YAML must not clear the rotated reminder.
+    const discoverRes = await post({ action: 'discover', webhookUrl: 'http://192.168.1.5:3000/api/webhook' });
+    expect(discoverRes.status).toBe(200);
+    expect(await isWebhookTokenRotated()).toBe(true);
+
+    // Registering (manual apply) clears the reminder and enables auth.
+    const regRes = await post({
+      action: 'register',
+      printerRegistrations: [{ prefix: 'x1c', name: 'X1C', trayIds: ['sensor.x1c_ams_1_tray_1'] }],
+    });
+    expect(regRes.status).toBe(200);
+    expect(await isWebhookTokenRotated()).toBe(false);
+    expect(await isWebhookAuthEnabled()).toBe(true);
+
+    // Failed add-on auto-configure must not clear the rotated reminder.
+    await setWebhookTokenRotated(true);
+    isAddonMode.mockReturnValue(true);
+    await realFs.writeFile(join(tmpRoot, 'configuration.yaml'), 'homeassistant:\n  packages: !include_dir_named packages\n');
+    checkConfig.mockResolvedValue({ result: 'invalid', errors: 'Bad config' });
+    const failedCfg = await post({ action: 'auto-configure', useSecrets: true });
+    expect(failedCfg.status).toBe(400);
+    expect(await isWebhookTokenRotated()).toBe(true);
+
+    // Successful add-on auto-configure clears the rotated reminder.
+    checkConfig.mockResolvedValue({ result: 'valid', errors: null });
+    const okCfg = await post({ action: 'auto-configure', useSecrets: true });
+    expect(okCfg.status).toBe(200);
+    expect(await isWebhookTokenRotated()).toBe(false);
   });
 });

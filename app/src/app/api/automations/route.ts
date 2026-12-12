@@ -14,7 +14,11 @@ import { getHiddenPrinters } from '@/app/api/printers/setup/route';
 import { filterHiddenPrinters } from '@/lib/hidden-printers';
 import {
   getOrCreateWebhookSecret,
+  isWebhookAuthEnabled,
   enableWebhookAuth,
+  isWebhookAuthPending,
+  setWebhookAuthPending,
+  setWebhookTokenRotated,
   getUseHaSecrets,
   setUseHaSecrets,
 } from '@/lib/webhook-secret';
@@ -267,6 +271,8 @@ export async function POST(request: NextRequest) {
       // The token-carrying automations are now applied — begin enforcing the
       // webhook secret. (Done here, not at preview time, so deductions never break.)
       await enableWebhookAuth();
+      await setWebhookAuthPending(false);
+      await setWebhookTokenRotated(false);
 
       const totalTrays = printerRegistrations.reduce((sum: number, r: { trayIds: string[] }) => sum + r.trayIds.length, 0);
       await createActivityLog({
@@ -533,7 +539,7 @@ export async function POST(request: NextRequest) {
           await rollback();
         }
         return NextResponse.json({
-          error: `Failed to write configuration files: ${writeError instanceof Error ? writeError.message : 'Unknown error'}`,
+          error: 'Failed to write Home Assistant configuration files. Check server logs for details.',
         }, { status: 500 });
       }
 
@@ -596,9 +602,23 @@ export async function POST(request: NextRequest) {
         console.log(`Cleaned up ${staleRecords.length} stale automation record(s)`);
       }
 
-      // Token-carrying automations have been written and HA (re)started: begin
-      // enforcing the webhook secret now that the applied automations carry it.
-      await enableWebhookAuth();
+      const addonMode = isAddonMode();
+
+      // In embedded mode, HA was just restarted above so the token-carrying
+      // automations are live immediately. In add-on mode, HA restart is deferred
+      // (`needsRestart: true`): keep auth enabled if already on, otherwise mark
+      // it pending until HA restarts so existing tokenless rest_commands do not 401.
+      if (addonMode) {
+        if (await isWebhookAuthEnabled()) {
+          await setWebhookAuthPending(false);
+        } else {
+          await setWebhookAuthPending(true);
+        }
+      } else {
+        await enableWebhookAuth();
+        await setWebhookAuthPending(false);
+      }
+      await setWebhookTokenRotated(false);
 
       const allTrayIds = printers.flatMap(p => [
         ...p.ams_units.flatMap(ams => ams.trays.map(t => t.entity_id)),
@@ -613,7 +633,6 @@ export async function POST(request: NextRequest) {
 
       await logMissingEntities(config.missingEntities);
 
-      const addonMode = isAddonMode();
       return NextResponse.json({
         success: true,
         printerCount: config.printerCount,
@@ -642,6 +661,11 @@ export async function POST(request: NextRequest) {
         // connection drops before a response is sent (504, ECONNRESET, etc).
         // This confirms the restart is working, not an actual failure.
         console.log('HA restart initiated (connection dropped as expected)');
+      }
+
+      if (await isWebhookAuthPending()) {
+        await enableWebhookAuth();
+        await setWebhookAuthPending(false);
       }
 
       return NextResponse.json({

@@ -16,6 +16,8 @@ import prisma from '@/lib/db';
 
 export const WEBHOOK_SECRET_KEY = 'webhook_secret';
 export const WEBHOOK_AUTH_ENABLED_KEY = 'webhook_auth_enabled';
+export const WEBHOOK_AUTH_PENDING_KEY = 'webhook_auth_pending';
+export const WEBHOOK_TOKEN_ROTATED_KEY = 'webhook_token_rotated';
 export const USE_HA_SECRETS_KEY = 'use_ha_secrets';
 export const WEBHOOK_TOKEN_HEADER = 'x-spoolmansync-token';
 
@@ -44,6 +46,39 @@ export async function enableWebhookAuth(): Promise<void> {
     where: { key: WEBHOOK_AUTH_ENABLED_KEY },
     create: { key: WEBHOOK_AUTH_ENABLED_KEY, value: 'true' },
     update: { value: 'true' },
+  });
+}
+
+/**
+ * Whether webhook auth enforcement is deferred waiting for Home Assistant to restart
+ * (add-on auto-configure writes config files without restarting HA automatically).
+ */
+export async function isWebhookAuthPending(): Promise<boolean> {
+  const setting = await prisma.settings.findUnique({ where: { key: WEBHOOK_AUTH_PENDING_KEY } });
+  return setting?.value === 'true';
+}
+
+/** Mark or clear deferred webhook auth enforcement pending a Home Assistant restart. */
+export async function setWebhookAuthPending(pending: boolean): Promise<void> {
+  await prisma.settings.upsert({
+    where: { key: WEBHOOK_AUTH_PENDING_KEY },
+    create: { key: WEBHOOK_AUTH_PENDING_KEY, value: String(pending) },
+    update: { value: String(pending) },
+  });
+}
+
+/** Whether the webhook secret was rotated and automations still need to be reconfigured. */
+export async function isWebhookTokenRotated(): Promise<boolean> {
+  const setting = await prisma.settings.findUnique({ where: { key: WEBHOOK_TOKEN_ROTATED_KEY } });
+  return setting?.value === 'true';
+}
+
+/** Persist whether the webhook secret has been rotated since automations were last applied. */
+export async function setWebhookTokenRotated(rotated: boolean): Promise<void> {
+  await prisma.settings.upsert({
+    where: { key: WEBHOOK_TOKEN_ROTATED_KEY },
+    create: { key: WEBHOOK_TOKEN_ROTATED_KEY, value: String(rotated) },
+    update: { value: String(rotated) },
   });
 }
 

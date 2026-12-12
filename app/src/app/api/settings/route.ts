@@ -11,7 +11,13 @@ import {
 } from '@/lib/api/homeassistant';
 import { createActivityLog } from '@/lib/activity-log';
 import { reconnectUsageTracker, NEVER_AUTO_LEARN_SERIAL_KEY } from '@/lib/usage/tracker';
-import { getWebhookSecret, isWebhookAuthEnabled, regenerateWebhookSecret } from '@/lib/webhook-secret';
+import {
+  getWebhookSecret,
+  isWebhookAuthEnabled,
+  isWebhookTokenRotated,
+  regenerateWebhookSecret,
+  setWebhookTokenRotated,
+} from '@/lib/webhook-secret';
 import { parseJsonObject, parseServiceUrl, trimTrailingSlashes } from '@/lib/url-safety';
 import { PRINTER_ORDER_KEY, isPrinterOrder, mergePrinterOrder, parsePrinterOrder } from '@/lib/printer-order';
 import {
@@ -73,6 +79,7 @@ export async function GET() {
       const locationGranularitySetting = await prisma.settings.findUnique({ where: { key: LOCATION_GRANULARITY_KEY } });
       const webhookAuthEnabled = await isWebhookAuthEnabled();
       const hasWebhookSecret = !!(await getWebhookSecret());
+      const webhookTokenRotated = await isWebhookTokenRotated();
 
       return NextResponse.json({
         embeddedMode: false,
@@ -99,6 +106,7 @@ export async function GET() {
         locationGranularity: parseLocationGranularity(locationGranularitySetting?.value),
         webhookConfigured: webhookAuthEnabled,
         hasWebhookSecret,
+        webhookTokenRotated,
       });
     }
 
@@ -294,6 +302,7 @@ export async function GET() {
     const locationGranularitySetting = await prisma.settings.findUnique({ where: { key: LOCATION_GRANULARITY_KEY } });
     const webhookAuthEnabled = await isWebhookAuthEnabled();
     const hasWebhookSecret = !!(await getWebhookSecret());
+    const webhookTokenRotated = await isWebhookTokenRotated();
 
     return NextResponse.json({
       embeddedMode,
@@ -316,6 +325,7 @@ export async function GET() {
       locationGranularity: parseLocationGranularity(locationGranularitySetting?.value),
       webhookConfigured: webhookAuthEnabled,
       hasWebhookSecret,
+      webhookTokenRotated,
     });
   } catch (error) {
     console.error('Error fetching settings:', error);
@@ -560,6 +570,7 @@ export async function POST(request: NextRequest) {
       // Rotate the webhook shared secret if it was exposed (#110).
       // Do not echo the new secret here; Automations renders it when needed.
       await regenerateWebhookSecret();
+      await setWebhookTokenRotated(true);
       await createActivityLog({
         type: 'connection',
         message: isEmbeddedMode()
