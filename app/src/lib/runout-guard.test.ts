@@ -265,6 +265,105 @@ describe('evaluateRunoutRisk (Bambu)', () => {
     expect(warnings[0].spoolId).toBe(1);
     expect(warnings[0].trayKey).toBe('x1c_ams1_tray_1');
   });
+
+  it('avoids false urgent alerts on 95% auto-refill onto Tray B for unsplit plates', () => {
+    // 200g unsplit plate: Tray 1 ran out at 95% (190g used) and auto-refilled onto Tray 2
+    // which has 50g remaining (plenty for the remaining 5% = 10g / 11g with 10% margin).
+    const spools = [
+      makeSpool(1, { tray: 'x1c_ams1_tray_1', remaining: 0, material: 'PLA', color: '222222' }),
+      makeSpool(2, { tray: 'x1c_ams1_tray_2', remaining: 50, material: 'PLA', color: '222222' }),
+    ];
+    const session = makeSession({
+      progress: 95,
+      lastTray: 'x1c_ams1_tray_2',
+      used: { x1c_ams1_tray_1: 190 },
+      plate: { grams: 200, trays: null, fresh: true },
+    });
+
+    const result = evaluateRunoutRiskWithScope(makeBambuWatch(), session, spools, cfg);
+    expect(result.scope).toEqual({ kind: 'tray', trayKey: 'x1c_ams1_tray_2' });
+    expect(result.warnings).toEqual([]);
+  });
+
+  it('still warns on genuine low filament on unsplit plates without double-subtracting session.used', () => {
+    // 200g unsplit plate at 60% progress -> 40% (80g, 88g w/ 10% margin) remains.
+    // Even though session.used already recorded 120g on Tray 1, Tray 1 only has 50g left
+    // and must still warn for the 38g shortfall (no double subtraction of session.used).
+    const spools = [
+      makeSpool(1, { tray: 'x1c_ams1_tray_1', remaining: 50, material: 'PLA', color: '222222' }),
+    ];
+    const session = makeSession({
+      progress: 60,
+      lastTray: 'x1c_ams1_tray_1',
+      used: { x1c_ams1_tray_1: 120 },
+      plate: { grams: 200, trays: null, fresh: true },
+    });
+
+    const warnings = evaluateRunoutRisk(makeBambuWatch(), session, spools, cfg);
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toMatchObject({
+      trayKey: 'x1c_ams1_tray_1',
+      slicerGrams: 80,
+      neededGrams: 88,
+      remainingGrams: 50,
+      shortfallGrams: 38,
+    });
+
+    // Late auto-refill at 95% onto Tray 2 with only 5g left (needs 10g * 1.1 = 11g) still fires
+    const lateShortSpools = [
+      makeSpool(1, { tray: 'x1c_ams1_tray_1', remaining: 0, material: 'PLA', color: '222222' }),
+      makeSpool(2, { tray: 'x1c_ams1_tray_2', remaining: 5, material: 'PLA', color: '222222' }),
+    ];
+    const lateSession = makeSession({
+      progress: 95,
+      lastTray: 'x1c_ams1_tray_2',
+      used: { x1c_ams1_tray_1: 190 },
+      plate: { grams: 200, trays: null, fresh: true },
+    });
+    const lateWarnings = evaluateRunoutRisk(makeBambuWatch(), lateSession, lateShortSpools, cfg);
+    expect(lateWarnings).toHaveLength(1);
+    expect(lateWarnings[0]).toMatchObject({
+      trayKey: 'x1c_ams1_tray_2',
+      slicerGrams: 10,
+      neededGrams: 11,
+      shortfallGrams: 6,
+    });
+  });
+
+  it('evaluates full plate at 4-color AMS 3H start (unsplit plate at 0% / preparing)', () => {
+    const ams3hWatch: PrinterWatch = {
+      ...makeBambuWatch(),
+      trays: [1, 2, 3, 4].map((n) => ({
+        key: `h3c_ams3h_tray_${n}`,
+        entityId: `sensor.h3c_ams_3h_tray_${n}`,
+        label: `AMS 3H Tray ${n}`,
+        external: false,
+      })),
+    };
+    const spools = [
+      makeSpool(1, { tray: 'h3c_ams3h_tray_1', remaining: 40, material: 'PLA', color: 'aa0000' }),
+      makeSpool(2, { tray: 'h3c_ams3h_tray_2', remaining: 800, material: 'PLA', color: '00aa00' }),
+      makeSpool(3, { tray: 'h3c_ams3h_tray_3', remaining: 700, material: 'PLA', color: '0000aa' }),
+      makeSpool(4, { tray: 'h3c_ams3h_tray_4', remaining: 600, material: 'PLA', color: 'aaaa00' }),
+    ];
+    // Preparing (printingFrom: null, progress: 2 during leveling) must still demand 100% of plate
+    const session = makeSession({
+      progress: 2,
+      printingFrom: null,
+      lastTray: 'h3c_ams3h_tray_1',
+      plate: { grams: 120, trays: null, fresh: true },
+    });
+
+    const result = evaluateRunoutRiskWithScope(ams3hWatch, session, spools, cfg);
+    expect(result.scope).toEqual({ kind: 'tray', trayKey: 'h3c_ams3h_tray_1' });
+    expect(result.warnings).toHaveLength(1);
+    expect(result.warnings[0]).toMatchObject({
+      trayKey: 'h3c_ams3h_tray_1',
+      slicerGrams: 120,
+      neededGrams: 132,
+      shortfallGrams: 92,
+    });
+  });
 });
 
 describe('evaluateRunoutRisk (Creality)', () => {

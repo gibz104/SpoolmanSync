@@ -140,6 +140,14 @@ function spoolLabel(spool: Spool): string {
   return parts.join(' ') || `Spool #${spool.id}`;
 }
 
+/** Share of a Bambu plate printed by `pct`%, matching session.ts's `printedShare`. */
+function printedShare(session: SessionState, pct: number): number {
+  if (session.printingFrom === null) return 0;
+  const from = session.printingFrom ?? 0;
+  if (pct >= 100) return 1;
+  return from >= 100 ? 0 : Math.max(0, pct - from) / (100 - from);
+}
+
 export type RunoutEvaluationScope =
   | { kind: 'full' }
   | { kind: 'tray'; trayKey: string }
@@ -198,25 +206,15 @@ export function evaluateRunoutRiskWithScope(
     const plate = session.plate;
     if (!plate || plate.grams <= 0) return { scope: { kind: 'none' }, warnings: [] };
 
-    // Power-loss resumed Bambu prints only owe the remaining share of the plate.
-    const resumedPct = session.resumedFrom ?? 0;
-    let remainingShare = 1;
-    if (resumedPct > 0) {
-      const from = session.printingFrom ?? 0;
-      const resumedShare = resumedPct >= 100
-        ? 1
-        : from >= 100
-          ? 0
-          : Math.max(0, resumedPct - from) / (100 - from);
-      remainingShare = Math.max(0, 1 - resumedShare);
-    }
-
     const hasPerTraySplit = Boolean(plate.trays && Object.keys(plate.trays).length > 0);
     let scope: RunoutEvaluationScope;
     const neededByTray = new Map<string, number>();
 
     if (hasPerTraySplit) {
       scope = { kind: 'full' };
+      // Power-loss resumed Bambu prints only owe the remaining share of the plate.
+      const resumedPct = session.resumedFrom ?? 0;
+      const remainingShare = resumedPct > 0 ? Math.max(0, 1 - printedShare(session, resumedPct)) : 1;
       if (remainingShare <= 0) return { scope, warnings: [] };
       for (const [key, grams] of Object.entries(plate.trays!)) {
         if (grams > 0) neededByTray.set(key, grams * remainingShare);
@@ -230,6 +228,10 @@ export function evaluateRunoutRiskWithScope(
         })();
       if (!singleTrayKey) return { scope: { kind: 'none' }, warnings: [] };
       scope = { kind: 'tray', trayKey: singleTrayKey };
+      // For unsplit plates (e.g. AMS 3H / AMS 3P or late auto-refill), scale remaining
+      // plate weight by current print progress (or resumedFrom) so a tray switching in
+      // mid-print or near completion is evaluated only against what remains to be printed.
+      const remainingShare = Math.max(0, 1 - printedShare(session, Math.max(session.progress, session.resumedFrom ?? 0)));
       if (remainingShare <= 0) return { scope, warnings: [] };
       neededByTray.set(singleTrayKey, plate.grams * remainingShare);
     }
@@ -240,13 +242,15 @@ export function evaluateRunoutRiskWithScope(
 
     // Pre-compute each non-external tray's mutable spare weight beyond its own need
     // in this print so backup spools cannot be double-counted across multiple short trays.
+    // For unsplit plates `neededByTray` already reflects remaining plate grams from
+    // `progress`, so do NOT subtract `session.used[tray.key]` a second time.
     const remainingSpare = new Map<string, number>();
     for (const tray of watch.trays) {
       if (tray.external) continue;
       const spool = traySpool.get(tray.key);
       if (!spool) continue;
       const ownSlicer = neededByTray.get(tray.key) ?? 0;
-      const ownUsed = session.used[tray.key] ?? 0;
+      const ownUsed = hasPerTraySplit ? (session.used[tray.key] ?? 0) : 0;
       const ownRemainingNeed = Math.max(0, ownSlicer * factor - ownUsed);
       remainingSpare.set(tray.key, Math.max(0, spool.remaining_weight - ownRemainingNeed));
     }
@@ -255,7 +259,7 @@ export function evaluateRunoutRiskWithScope(
       const spool = traySpool.get(trayKey);
       if (!spool) continue;
       const meta = trayMeta.get(trayKey);
-      const alreadyUsed = session.used[trayKey] ?? 0;
+      const alreadyUsed = hasPerTraySplit ? (session.used[trayKey] ?? 0) : 0;
       const neededWithMargin = slicerGrams * factor;
       const remainingNeeded = Math.max(0, neededWithMargin - alreadyUsed);
       const remaining = Math.max(0, spool.remaining_weight);
