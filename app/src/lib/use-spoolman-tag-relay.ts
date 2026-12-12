@@ -12,6 +12,10 @@ export type TagReaderSelection = '' | 'any' | string;
 export type TagRelayStatus = 'idle' | 'connecting' | 'connected' | 'error';
 
 const CONNECT_TIMEOUT_MS = 12_000;
+const PROBE_RETRY_BASE_MS = 2_000;
+const PROBE_RETRY_MAX_MS = 30_000;
+
+type SupportStatus = 'unknown' | 'supported' | 'unsupported' | 'transient_error';
 
 function readSavedSelection(): TagReaderSelection {
   try {
@@ -21,11 +25,17 @@ function readSavedSelection(): TagReaderSelection {
   }
 }
 
+function probeBackoffMs(attempt: number): number {
+  return Math.min(PROBE_RETRY_MAX_MS, PROBE_RETRY_BASE_MS * 2 ** Math.min(attempt, 4));
+}
+
 export function useSpoolmanTagRelay(onScan: (scan: RelayTagScan) => void) {
-  const [supported, setSupported] = useState(false);
+  const [supportStatus, setSupportStatus] = useState<SupportStatus>('unknown');
+  const [everSupported, setEverSupported] = useState(false);
   const [readers, setReaders] = useState<SpoolmanTagReader[]>([]);
   const [loadingReaders, setLoadingReaders] = useState(true);
   const [selection, setSelectionState] = useState<TagReaderSelection>('');
+  const [reconnectNonce, setReconnectNonce] = useState(0);
   const [streamState, setStreamState] = useState<{
     key: string;
     status: Exclude<TagRelayStatus, 'idle'>;
@@ -37,7 +47,112 @@ export function useSpoolmanTagRelay(onScan: (scan: RelayTagScan) => void) {
     onScanRef.current = onScan;
   }, [onScan]);
 
+  const mountedRef = useRef(true);
+  const probeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const probeAbortRef = useRef<AbortController | null>(null);
+  const probeSeqRef = useRef(0);
+  const reprobeAttemptsRef = useRef(0);
+
+  const clearProbeTimer = useCallback(() => {
+    if (probeTimerRef.current !== null) {
+      clearTimeout(probeTimerRef.current);
+      probeTimerRef.current = null;
+    }
+  }, []);
+
+  const probeReadersRef = useRef<
+    (attempt: number, options?: { showLoading?: boolean; bumpReconnect?: boolean }) => Promise<void>
+  >(async () => {});
+
+  const probeReaders = useCallback(
+    async (attempt: number, options: { showLoading?: boolean; bumpReconnect?: boolean } = {}) => {
+      const { showLoading = false, bumpReconnect = false } = options;
+      clearProbeTimer();
+      probeAbortRef.current?.abort();
+      const controller = new AbortController();
+      probeAbortRef.current = controller;
+      const seq = ++probeSeqRef.current;
+
+      if (showLoading) {
+        setLoadingReaders(true);
+      }
+
+      const scheduleRetry = () => {
+        if (!mountedRef.current || seq !== probeSeqRef.current) return;
+        setSupportStatus('transient_error');
+        const delay = probeBackoffMs(attempt);
+        probeTimerRef.current = setTimeout(() => {
+          probeTimerRef.current = null;
+          if (mountedRef.current) {
+            void probeReadersRef.current(attempt + 1);
+          }
+        }, delay);
+      };
+
+      try {
+        const res = await fetch('/api/spools/tag-readers', { signal: controller.signal });
+        if (!mountedRef.current || seq !== probeSeqRef.current) return;
+
+        if (res.ok) {
+          const data = await res.json();
+          if (!mountedRef.current || seq !== probeSeqRef.current) return;
+          if (data.supported === true) {
+            setSupportStatus('supported');
+            setEverSupported(true);
+            setReaders(Array.isArray(data.readers) ? data.readers : []);
+            if (bumpReconnect) {
+              setReconnectNonce((n) => n + 1);
+            }
+          } else {
+            // Spoolman <0.27 or unconfigured: stay hidden permanently with zero retries.
+            setSupportStatus('unsupported');
+            setReaders([]);
+            setStreamState(null);
+          }
+          return;
+        }
+
+        if (res.status === 503 || res.status >= 500) {
+          scheduleRetry();
+        }
+      } catch (err) {
+        if (controller.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+          return;
+        }
+        scheduleRetry();
+      } finally {
+        if (probeAbortRef.current === controller) {
+          probeAbortRef.current = null;
+        }
+        if (mountedRef.current && seq === probeSeqRef.current) {
+          setLoadingReaders(false);
+        }
+      }
+    },
+    [clearProbeTimer]
+  );
+
+  useEffect(() => {
+    probeReadersRef.current = probeReaders;
+  }, [probeReaders]);
+
+  const scheduleReprobe = useCallback(() => {
+    if (!mountedRef.current) return;
+    clearProbeTimer();
+    const attempt = reprobeAttemptsRef.current;
+    reprobeAttemptsRef.current = Math.min(attempt + 1, 4);
+    setSupportStatus('transient_error');
+    const delay = probeBackoffMs(attempt);
+    probeTimerRef.current = setTimeout(() => {
+      probeTimerRef.current = null;
+      if (mountedRef.current) {
+        void probeReadersRef.current(attempt + 1);
+      }
+    }, delay);
+  }, [clearProbeTimer]);
+
   const setSelection = useCallback((next: TagReaderSelection) => {
+    reprobeAttemptsRef.current = 0;
     setSelectionState(next);
     setStreamState(null);
     try {
@@ -49,47 +164,35 @@ export function useSpoolmanTagRelay(onScan: (scan: RelayTagScan) => void) {
   }, []);
 
   const refreshReaders = useCallback(async () => {
-    setLoadingReaders(true);
-    try {
-      const res = await fetch('/api/spools/tag-readers');
-      if (!res.ok) return;
-      const data = await res.json();
-      setSupported(data.supported === true);
-      setReaders(Array.isArray(data.readers) ? data.readers : []);
-    } catch {
-      // Non-fatal: Spoolman may be unreachable or pre-0.27.
-    } finally {
-      setLoadingReaders(false);
-    }
+    reprobeAttemptsRef.current = 0;
+    await probeReadersRef.current(0, { showLoading: true, bumpReconnect: true });
   }, []);
 
   // Load reader support and restore this browser's saved selection asynchronously.
   useEffect(() => {
+    mountedRef.current = true;
     let active = true;
     (async () => {
-      try {
-        const res = await fetch('/api/spools/tag-readers');
-        if (!active) return;
-        const saved = readSavedSelection();
-        if (saved) setSelectionState(saved);
-        if (res.ok) {
-          const data = await res.json();
-          if (!active) return;
-          setSupported(data.supported === true);
-          setReaders(Array.isArray(data.readers) ? data.readers : []);
-        }
-      } catch {
-        // Non-fatal: Spoolman may be unreachable or pre-0.27.
-      } finally {
-        if (active) setLoadingReaders(false);
-      }
+      await Promise.resolve();
+      if (!active) return;
+      const saved = readSavedSelection();
+      if (saved) setSelectionState(saved);
+      await probeReadersRef.current(0);
     })();
     return () => {
       active = false;
+      mountedRef.current = false;
+      clearProbeTimer();
+      probeAbortRef.current?.abort();
+      probeAbortRef.current = null;
     };
-  }, []);
+  }, [clearProbeTimer]);
 
-  const activeKey = supported && selection ? selection : '';
+  const supported =
+    supportStatus === 'supported' ||
+    (supportStatus === 'transient_error' && (everSupported || Boolean(selection)));
+
+  const activeKey = supportStatus === 'supported' && selection ? selection : '';
 
   // Subscribe to Spoolman's tag relay via our backend SSE bridge when enabled.
   useEffect(() => {
@@ -139,6 +242,7 @@ export function useSpoolmanTagRelay(onScan: (scan: RelayTagScan) => void) {
               errorMessage: data.error.trim(),
             });
           } else if (data.connected === true) {
+            reprobeAttemptsRef.current = 0;
             clearConnectTimer();
             setStreamState({
               key: activeKey,
@@ -165,11 +269,13 @@ export function useSpoolmanTagRelay(onScan: (scan: RelayTagScan) => void) {
       if (eventSource.readyState === EventSource.CLOSED) {
         closed = true;
         clearConnectTimer();
+        eventSource.close();
         setStreamState({
           key: activeKey,
-          status: 'error',
-          errorMessage: 'Tag relay connection closed.',
+          status: 'connecting',
+          errorMessage: null,
         });
+        scheduleReprobe();
       } else {
         armConnectTimer();
         setStreamState((prev) => {
@@ -184,13 +290,17 @@ export function useSpoolmanTagRelay(onScan: (scan: RelayTagScan) => void) {
       clearConnectTimer();
       eventSource.close();
     };
-  }, [activeKey]);
+  }, [activeKey, reconnectNonce, scheduleReprobe]);
 
-  const status: TagRelayStatus = !activeKey
+  const status: TagRelayStatus = !selection
     ? 'idle'
-    : streamState?.key === activeKey
-      ? streamState.status
-      : 'connecting';
+    : supportStatus === 'transient_error'
+      ? 'connecting'
+      : !activeKey
+        ? 'idle'
+        : streamState?.key === activeKey
+          ? streamState.status
+          : 'connecting';
   const errorMessage = activeKey && streamState?.key === activeKey ? streamState.errorMessage : null;
   const connected = status === 'connected';
 
