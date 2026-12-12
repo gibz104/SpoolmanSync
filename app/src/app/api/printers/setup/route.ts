@@ -51,28 +51,40 @@ export async function GET() {
 
     // Fetch config entries for all supported printer domains
     let allEntries = [];
+    let anyDomainFailed = false;
+    let succeededDomains = 0;
     for (const domain of SUPPORTED_DOMAINS) {
       try {
         const entries = await client.getConfigEntries(domain);
+        succeededDomains++;
         // Tag each entry with its domain for the frontend
         allEntries.push(...entries.map(e => ({ ...e, domain })));
       } catch (err) {
-        // Domain not installed - skip silently
-        console.log(`[Printers] Domain ${domain} not found or error:`, err);
+        anyDomainFailed = true;
+        console.warn(`[Printers] Failed to fetch config entries for domain ${domain}:`, err);
       }
+    }
+
+    if (succeededDomains === 0) {
+      return NextResponse.json(
+        { error: 'Failed to fetch printer configurations from Home Assistant' },
+        { status: 502 },
+      );
     }
 
     // Prune stale hidden entries against the raw HA config entries BEFORE filtering
     // non-printer Bambu entries, so a transiently misclassified or unloaded printer is never lost.
+    // Skip pruning when any domain query failed so a transient HA error cannot drop hidden printers.
     const rawEntryIds = new Set(allEntries.map(e => e.entry_id));
     const hidden = await getHiddenPrinters();
-    const staleHidden = hidden.filter(h => !rawEntryIds.has(h.entryId));
-    const activeHidden = staleHidden.length > 0
-      ? hidden.filter(h => rawEntryIds.has(h.entryId))
-      : hidden;
-    if (staleHidden.length > 0) {
-      await saveHiddenPrinters(activeHidden);
-      console.log(`[Printers] Cleaned up ${staleHidden.length} stale hidden entry(ies)`);
+    let activeHidden = hidden;
+    if (!anyDomainFailed) {
+      const staleHidden = hidden.filter(h => !rawEntryIds.has(h.entryId));
+      if (staleHidden.length > 0) {
+        activeHidden = hidden.filter(h => rawEntryIds.has(h.entryId));
+        await saveHiddenPrinters(activeHidden);
+        console.log(`[Printers] Cleaned up ${staleHidden.length} stale hidden entry(ies)`);
+      }
     }
 
     // Exclude non-printer bambu_lab config entries (standalone MakerWorld / Filament Inventory)
@@ -181,8 +193,7 @@ export async function POST(request: NextRequest) {
     }
   } catch (error) {
     console.error('Error in printer setup:', error);
-    const message = error instanceof Error ? error.message : 'Failed to process request';
-    return NextResponse.json({ error: message }, { status: 500 });
+    return NextResponse.json({ error: 'Failed to process printer setup request' }, { status: 500 });
   }
 }
 
