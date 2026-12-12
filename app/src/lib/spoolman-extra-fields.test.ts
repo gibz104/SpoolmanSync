@@ -7,6 +7,7 @@ const routeMocks = vi.hoisted(() => ({
   findFirstSpoolman: vi.fn(),
   settingsFindUnique: vi.fn(),
   settingsUpsert: vi.fn(),
+  printSessionFindMany: vi.fn<() => Promise<Array<{ state: string }>>>(async () => []),
   activityLogFindMany: vi.fn(async () => []),
   activityLogCount: vi.fn(async () => 0),
   createActivityLog: vi.fn(),
@@ -25,6 +26,7 @@ vi.mock('@/lib/db', () => ({
       upsert: routeMocks.settingsUpsert,
       deleteMany: vi.fn(),
     },
+    printSession: { findMany: routeMocks.printSessionFindMany },
     automation: { findMany: vi.fn(async () => []), upsert: vi.fn(), deleteMany: vi.fn() },
     activityLog: {
       findMany: routeMocks.activityLogFindMany,
@@ -238,6 +240,52 @@ describe('tray writes preserve unrelated extra fields', () => {
       custom_note: JSON.stringify('old note'),
     });
   });
+
+  it('assignSpoolToTray resolves entity_id upfront, unassigns both unique_id and legacy entity_id holders, and passes unique_id to locationResolver', async () => {
+    const spool1 = { id: 1, extra: { active_tray: JSON.stringify('x1c_ams1_tray_1') } };
+    const spool2 = { id: 2, extra: { active_tray: JSON.stringify('sensor.x1c_ams_1_tray_1') } };
+    const spool3 = { id: 3, extra: {} };
+    const patches: Array<{ id: number; body: Record<string, unknown> }> = [];
+
+    vi.stubGlobal('fetch', vi.fn(async (url: string, opts: RequestInit = {}) => {
+      if (url.endsWith('/info')) return Response.json({ version: '0.27.1' });
+      if (url.endsWith('/spool')) return Response.json([spool1, spool2, spool3]);
+      const match = url.match(/\/spool\/(\d+)$/);
+      if (match) {
+        const id = Number(match[1]);
+        const target = [spool1, spool2, spool3].find((s) => s.id === id)!;
+        if (opts.method === 'PATCH') {
+          patches.push({ id, body: JSON.parse(opts.body as string) as Record<string, unknown> });
+        }
+        return Response.json(target);
+      }
+      return new Response('', { status: 404 });
+    }));
+
+    const locationKeys: string[] = [];
+    const client = new SpoolmanClient('http://spoolman');
+    client.setEntityIdResolver(async (id) =>
+      id === 'sensor.x1c_ams_1_tray_1' ? 'x1c_ams1_tray_1' : id,
+    );
+    client.setLocationResolver(async (key) => {
+      locationKeys.push(key);
+      return key === 'x1c_ams1_tray_1' ? 'X1C - AMS 1 Tray 1' : '';
+    });
+
+    await client.assignSpoolToTray(3, 'sensor.x1c_ams_1_tray_1');
+
+    // Both spool #1 (canonical unique_id) and spool #2 (legacy entity_id) were unassigned
+    expect(patches.filter((p) => p.id === 1).map((p) => p.body)).toEqual([{ extra: { active_tray: null } }]);
+    expect(patches.filter((p) => p.id === 2).map((p) => p.body)).toEqual([{ extra: { active_tray: null } }]);
+    // Spool #3 received the resolved unique_id and resolved location label
+    expect(patches.filter((p) => p.id === 3).map((p) => p.body)).toEqual([
+      {
+        extra: { active_tray: JSON.stringify('x1c_ams1_tray_1') },
+        location: 'X1C - AMS 1 Tray 1',
+      },
+    ]);
+    expect(locationKeys).toEqual(['x1c_ams1_tray_1']);
+  });
 });
 
 describe('filament extra field writes respect Spoolman 0.26 merge boundary', () => {
@@ -388,6 +436,87 @@ describe('POST /api/spools/measure', () => {
     expect(await res404.json()).toEqual({
       error: 'Spool not found or this Spoolman version does not support scale measurements',
     });
+
+    // Non-JSON upstream bodies must NOT leak raw HTML/text through extractSpoolmanMessage()
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('<html>502 internal upstream trace</html>', { status: 400 })));
+    const resNonJson = await measurePost(jsonReq(JSON.stringify({ spoolId: 4, weight: 100 })));
+    expect(resNonJson.status).toBe(400);
+    expect(await resNonJson.json()).toEqual({
+      error: 'Spoolman rejected this weight measurement. Check that empty spool weight is set.',
+    });
+  });
+
+  it('returns 409 when the spool active tray is used in an open print session (used, lastTray, or plate.trays) without calling HA', async () => {
+    routeMocks.findFirstSpoolman.mockResolvedValue({ url: 'http://spoolman.test' });
+    const sessionStates = [
+      { used: { x1c_tray_1: 15 }, lastTray: null, plate: null },
+      { used: {}, lastTray: 'x1c_tray_1', plate: null },
+      { used: {}, lastTray: null, plate: { grams: 100, trays: { x1c_tray_1: 100 }, fresh: true } },
+    ];
+
+    for (const sessionState of sessionStates) {
+      routeMocks.printSessionFindMany.mockResolvedValueOnce([{ state: JSON.stringify(sessionState) }]);
+      const fetchSpy = vi.fn(async (url: string, opts: RequestInit = {}) => {
+        if (url.endsWith('/spool/4') && (!opts.method || opts.method === 'GET')) {
+          return Response.json({
+            id: 4,
+            remaining_weight: 520,
+            filament: { id: 1, name: 'Galaxy Black', material: 'PLA' },
+            extra: { active_tray: JSON.stringify('x1c_tray_1') },
+          });
+        }
+        throw new Error(`Unexpected fetch: ${opts.method ?? 'GET'} ${url}`);
+      });
+      vi.stubGlobal('fetch', fetchSpy);
+
+      const res = await measurePost(jsonReq(JSON.stringify({ spoolId: 4, weight: 720 })));
+      expect(res.status).toBe(409);
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      expect(routeMocks.fromConnection).not.toHaveBeenCalled();
+    }
+  });
+
+  it('still allows measuring unassigned spools or spools on idle trays while another tray is printing', async () => {
+    routeMocks.findFirstSpoolman.mockResolvedValue({ url: 'http://spoolman.test' });
+    routeMocks.printSessionFindMany.mockResolvedValueOnce([
+      {
+        state: JSON.stringify({
+          used: { x1c_tray_1: 15 },
+          lastTray: 'x1c_tray_1',
+          plate: { grams: 100, trays: { x1c_tray_1: 100 }, fresh: true },
+        }),
+      },
+    ]);
+
+    const calls: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (url: string, opts: RequestInit = {}) => {
+      calls.push(`${opts.method ?? 'GET'} ${url}`);
+      if (url.endsWith('/spool/5') && (!opts.method || opts.method === 'GET')) {
+        return Response.json({
+          id: 5,
+          remaining_weight: 600,
+          filament: { id: 2, name: 'Idle PETG', material: 'PETG' },
+          extra: { active_tray: JSON.stringify('x1c_tray_2') },
+        });
+      }
+      if (url.endsWith('/spool/5/measure') && opts.method === 'PUT') {
+        return Response.json({
+          id: 5,
+          remaining_weight: 550,
+          filament: { id: 2, name: 'Idle PETG', material: 'PETG' },
+          extra: { active_tray: JSON.stringify('x1c_tray_2') },
+        });
+      }
+      return new Response('', { status: 404 });
+    }));
+
+    const res = await measurePost(jsonReq(JSON.stringify({ spoolId: 5, weight: 750 })));
+    expect(res.status).toBe(200);
+    expect(calls).toEqual([
+      'GET http://spoolman.test/api/v1/spool/5',
+      'PUT http://spoolman.test/api/v1/spool/5/measure',
+    ]);
+    expect(routeMocks.fromConnection).not.toHaveBeenCalled();
   });
 
   it('rejects malformed JSON and invalid spoolIds with 400', async () => {

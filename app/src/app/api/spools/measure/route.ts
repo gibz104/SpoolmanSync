@@ -1,10 +1,37 @@
 import { NextRequest, NextResponse } from 'next/server';
 import prisma from '@/lib/db';
-import { SpoolmanClient } from '@/lib/api/spoolman';
+import { parseExtraValue, SpoolmanClient } from '@/lib/api/spoolman';
 import { createActivityLog } from '@/lib/activity-log';
 import { spoolEvents, SPOOL_UPDATED } from '@/lib/events';
 import { checkAndUpdateAlerts } from '@/lib/alerts';
 import { isPositiveSafeInt, parseJsonObject } from '@/lib/url-safety';
+import type { SessionState } from '@/lib/usage/session';
+
+/** Collect all tray keys referenced by currently open print sessions. */
+function collectActiveSessionTrayKeys(sessions: Array<{ state: string }>): Set<string> {
+  const keys = new Set<string>();
+  for (const row of sessions) {
+    try {
+      const state = JSON.parse(row.state) as Partial<SessionState>;
+      if (typeof state.lastTray === 'string' && state.lastTray) {
+        keys.add(state.lastTray);
+      }
+      if (state.used && typeof state.used === 'object') {
+        for (const key of Object.keys(state.used)) {
+          if (key) keys.add(key);
+        }
+      }
+      if (state.plate?.trays && typeof state.plate.trays === 'object') {
+        for (const key of Object.keys(state.plate.trays)) {
+          if (key) keys.add(key);
+        }
+      }
+    } catch {
+      // Ignore malformed persisted session JSON
+    }
+  }
+  return keys;
+}
 
 /** Extract a concise human message from a Spoolman API error (which embeds the JSON body). */
 function extractSpoolmanMessage(error: unknown): string | null {
@@ -21,7 +48,7 @@ function extractSpoolmanMessage(error: unknown): string | null {
       if (typeof first?.msg === 'string' && first.msg.trim()) return first.msg.trim();
     }
   } catch {
-    if (body) return body;
+    return null;
   }
   return null;
 }
@@ -51,6 +78,27 @@ export async function POST(request: NextRequest) {
     }
 
     const client = new SpoolmanClient(conn.url);
+
+    // Block scale measurement while this spool's tray is actively involved in an
+    // open print session (which applies relative deltas and final slicer settlement).
+    // Uses local PrintSession rows only — never calls Home Assistant.
+    const activeSessions = prisma.printSession?.findMany
+      ? await prisma.printSession.findMany({ where: { endedAt: null } })
+      : [];
+    if (activeSessions.length > 0) {
+      const activeTrayKeys = collectActiveSessionTrayKeys(activeSessions);
+      if (activeTrayKeys.size > 0) {
+        const current = await client.getSpool(spoolId);
+        const activeTray = parseExtraValue(current.extra?.active_tray).trim();
+        if (activeTray && activeTrayKeys.has(activeTray)) {
+          return NextResponse.json(
+            { error: 'Cannot update spool weight while this tray is actively printing.' },
+            { status: 409 },
+          );
+        }
+      }
+    }
+
     const spool = await client.measureSpool(spoolId, weight);
     const name = spool.filament.name || spool.filament.material;
     const remaining = typeof spool.remaining_weight === 'number' ? Math.round(spool.remaining_weight) : null;

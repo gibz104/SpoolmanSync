@@ -6,6 +6,7 @@ import { createActivityLog } from '@/lib/activity-log';
 import { spoolEvents, SPOOL_UPDATED } from '@/lib/events';
 import { checkAndUpdateAlerts } from '@/lib/alerts';
 import { isPositiveSafeInt, parseJsonObject } from '@/lib/url-safety';
+import { isActivePrintState } from '@/lib/webhook-helpers';
 
 export async function POST(request: NextRequest) {
   try {
@@ -28,12 +29,27 @@ export async function POST(request: NextRequest) {
     }
 
     const printers = await ha.discoverPrinters();
-    const tray = printers
-      .filter((printer) => printer.brand === 'bambu_lab')
-      .flatMap((printer) => printer.ams_units.flatMap((ams) => ams.trays))
-      .find((slot) => slot.unique_id === trayId || slot.entity_id === trayId);
-    if (!tray) {
+    let matchedPrinter: (typeof printers)[number] | undefined;
+    let tray: (typeof printers)[number]['ams_units'][number]['trays'][number] | undefined;
+    for (const printer of printers) {
+      if (printer.brand !== 'bambu_lab') continue;
+      const found = printer.ams_units
+        .flatMap((ams) => ams.trays)
+        .find((slot) => slot.unique_id === trayId || slot.entity_id === trayId);
+      if (found) {
+        matchedPrinter = printer;
+        tray = found;
+        break;
+      }
+    }
+    if (!tray || !matchedPrinter) {
       return NextResponse.json({ error: 'AMS tray not found' }, { status: 404 });
+    }
+    if (isActivePrintState(matchedPrinter.state)) {
+      return NextResponse.json(
+        { error: 'Cannot apply AMS weight estimate while the printer is actively printing.' },
+        { status: 409 },
+      );
     }
     const estimate = tray.remaining_weight_g;
     if (estimate === undefined) {

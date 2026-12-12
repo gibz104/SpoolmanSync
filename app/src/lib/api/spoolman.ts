@@ -467,8 +467,24 @@ export class SpoolmanClient {
    * Assign a spool to a tray
    */
   async assignSpoolToTray(spoolId: number, trayId: string): Promise<Spool> {
-    // First, unassign any spool currently in this tray
-    const currentSpools = await this.getSpoolsByTray(trayId);
+    // Resolve entity_id -> stable unique_id upfront so existing-spool cleanup,
+    // extraPatch, and locationResolver all agree on the canonical tray key.
+    let resolvedTrayId = trayId;
+    if (this.entityIdResolver && trayId.startsWith('sensor.')) {
+      const resolved = await this.entityIdResolver(trayId);
+      if (resolved) resolvedTrayId = resolved;
+    }
+
+    // First, unassign any spool currently in this tray (matching either the
+    // canonical unique_id or the original pre-migration entity_id when different).
+    const matchValues = new Set([JSON.stringify(resolvedTrayId)]);
+    if (resolvedTrayId !== trayId) {
+      matchValues.add(JSON.stringify(trayId));
+    }
+    const spools = await this.getSpools();
+    const currentSpools = spools.filter(
+      (s) => s.extra?.['active_tray'] !== undefined && matchValues.has(s.extra['active_tray']),
+    );
     for (const spool of currentSpools) {
       if (spool.id !== spoolId) {
         await this.unassignSpoolFromTray(spool.id);
@@ -477,13 +493,13 @@ export class SpoolmanClient {
 
     // Build the PATCH body. `location` is a native top-level field (NOT in extra).
     const body: Record<string, unknown> = {
-      extra: await this.extraPatch(spoolId, { active_tray: JSON.stringify(trayId) }),
+      extra: await this.extraPatch(spoolId, { active_tray: JSON.stringify(resolvedTrayId) }),
     };
 
     // If location sync is enabled, set the native location to reflect this tray.
     // An unresolved tray ('') leaves location untouched.
     if (this.locationResolver) {
-      const label = await this.locationResolver(trayId);
+      const label = await this.locationResolver(resolvedTrayId);
       if (label) body.location = label;
     }
 

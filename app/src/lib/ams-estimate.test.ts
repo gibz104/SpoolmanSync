@@ -62,10 +62,11 @@ describe('applying an AMS estimate', () => {
     return client;
   });
 
-  function discoverTray(attributes: Record<string, unknown> = {}) {
+  function discoverTray(attributes: Record<string, unknown> = {}, printerState?: string) {
     const state = trayState(attributes);
     discoverPrinters.mockResolvedValue([{
       brand: 'bambu_lab',
+      ...(printerState !== undefined ? { state: printerState } : {}),
       ams_units: [{ trays: [{
         entity_id: entityId,
         unique_id: uniqueId,
@@ -152,5 +153,26 @@ describe('applying an AMS estimate', () => {
     getSpool.mockResolvedValue({ ...spool, extra: { active_tray: JSON.stringify(uniqueId), tag: JSON.stringify('deadbeef') } });
     expect((await post()).status).toBe(409);
     expect(updateSpool).not.toHaveBeenCalled();
+  });
+
+  it.each(['running', 'printing', 'prepare', 'pause'])(
+    'returns 409 when the printer is actively printing (state=%s)',
+    async (printerState) => {
+      discoverTray({}, printerState);
+      const response = await post();
+      expect(response.status).toBe(409);
+      expect(await response.json()).toEqual({
+        error: 'Cannot apply AMS weight estimate while the printer is actively printing.',
+      });
+      expect(getSpool).not.toHaveBeenCalled();
+      expect(updateSpool).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(['idle', 'finished'])('allows applying AMS estimate when printer state is %s', async (printerState) => {
+    discoverTray({}, printerState);
+    const response = await post();
+    expect(response.status).toBe(200);
+    expect(updateSpool).toHaveBeenCalledExactlyOnceWith(7, { remaining_weight: 165 });
   });
 });
