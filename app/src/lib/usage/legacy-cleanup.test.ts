@@ -15,34 +15,86 @@ const registry = [
   { entity_id: 'automation.spoolmansync_notify_me', platform: 'automation', unique_id: 'spoolmansync_notify_me' },
 ];
 
-function fakeHA(restored: string[]) {
+function fakeHA(restored: string[], missing: string[] = []) {
   const removed: string[] = [];
+  const queriedIds: string[] = [];
+  let globalGetStatesCalled = false;
   const ha = {
-    getStates: async () => registry.map(r => ({
-      entity_id: r.entity_id, state: restored.includes(r.entity_id) ? 'unavailable' : 'on',
-      attributes: restored.includes(r.entity_id) ? { restored: true } : {}, last_changed: '', last_updated: '',
-    })),
+    getStates: async () => {
+      globalGetStatesCalled = true;
+      throw new Error('global /api/states should not be called when getStatesForEntities is available');
+    },
+    getStatesForEntities: async (ids: string[]) => {
+      queriedIds.push(...ids);
+      return ids
+        .filter(id => !missing.includes(id))
+        .map(id => ({
+          entity_id: id,
+          state: restored.includes(id) ? 'unavailable' : 'on',
+          attributes: restored.includes(id) ? { restored: true } : {},
+          last_changed: '',
+          last_updated: '',
+        }));
+    },
     getEntityAndDeviceRegistry: async () => ({ entities: registry, devices: [] }),
     removeRegistryEntities: async (ids: string[]) => { removed.push(...ids); },
   };
-  return { ha: ha as unknown as HomeAssistantClient, removed };
+  return {
+    ha: ha as unknown as HomeAssistantClient,
+    removed,
+    queriedIds,
+    wasGlobalGetStatesCalled: () => globalGetStatesCalled,
+  };
 }
 
 describe('removeLegacyEntities', () => {
   it('removes the orphaned helpers, sensors, meter and automations the old YAML created', async () => {
-    const { ha, removed } = fakeHA(registry.map(r => r.entity_id));
+    const { ha, removed, queriedIds, wasGlobalGetStatesCalled } = fakeHA(registry.map(r => r.entity_id));
     expect(await removeLegacyEntities(ha)).toEqual(registry.slice(0, 6).map(r => r.entity_id));
     expect(removed).toHaveLength(6);
+    expect(wasGlobalGetStatesCalled()).toBe(false);
+    expect(queriedIds).toEqual(registry.slice(0, 6).map(r => r.entity_id));
   });
 
   it('leaves them alone while the old YAML is still loaded', async () => {
-    const { ha, removed } = fakeHA([]);
+    const { ha, removed, wasGlobalGetStatesCalled } = fakeHA([]);
     expect(await removeLegacyEntities(ha)).toEqual([]);
     expect(removed).toEqual([]);
+    expect(wasGlobalGetStatesCalled()).toBe(false);
   });
 
   it('never removes the user\'s own entities, even orphaned ones named after SpoolmanSync', async () => {
-    const { ha } = fakeHA(['sensor.spoolmansync_my_dashboard_total', 'automation.spoolmansync_notify_me']);
+    const { ha, wasGlobalGetStatesCalled } = fakeHA(['sensor.spoolmansync_my_dashboard_total', 'automation.spoolmansync_notify_me']);
     expect(await removeLegacyEntities(ha)).toEqual([]);
+    expect(wasGlobalGetStatesCalled()).toBe(false);
+  });
+
+  it('handles mixed live, restored, and 404-missing legacy candidates cleanly via getStatesForEntities', async () => {
+    const { ha, removed, queriedIds, wasGlobalGetStatesCalled } = fakeHA(
+      ['automation.spoolmansync_update_spool_x1c', 'sensor.spoolmansync_x1c_filament_usage'],
+      ['input_number.spoolmansync_x1c_last_tray']
+    );
+    const result = await removeLegacyEntities(ha);
+    expect(wasGlobalGetStatesCalled()).toBe(false);
+    expect(queriedIds).toEqual(registry.slice(0, 6).map(r => r.entity_id));
+    // Live automation.spoolmansync_tray_change_x1c and 404-missing helper are untouched
+    expect(result).toEqual([
+      'automation.spoolmansync_update_spool_x1c',
+      'sensor.spoolmansync_x1c_filament_usage',
+    ]);
+    expect(removed).toEqual(result);
+  });
+
+  it('skips state fetches entirely when no legacy entities exist in the registry', async () => {
+    let statesCalled = false;
+    const ha = {
+      getStates: async () => { statesCalled = true; return []; },
+      getStatesForEntities: async () => { statesCalled = true; return []; },
+      getEntityAndDeviceRegistry: async () => ({ entities: registry.slice(6), devices: [] }),
+      removeRegistryEntities: async () => {},
+    };
+
+    expect(await removeLegacyEntities(ha as unknown as HomeAssistantClient)).toEqual([]);
+    expect(statesCalled).toBe(false);
   });
 });

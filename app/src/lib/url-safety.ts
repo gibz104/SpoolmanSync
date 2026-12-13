@@ -147,7 +147,8 @@ export async function parseJsonObject(
   return { ok: true, data: raw as Record<string, unknown> };
 }
 
-const SEGMENT = /^[\w.-]{1,128}$/;
+// Home Assistant caps entity_id at MAX_LENGTH_STATE_ENTITY_ID = 255.
+const SEGMENT = /^[\w.-]{1,255}$/;
 
 /**
  * Whether a value can be one segment of an API path, such as a config flow ID

@@ -10,6 +10,7 @@
 import prisma from '@/lib/db';
 import WebSocket from 'ws';
 import { normalizeCrealityColorHex } from '@/lib/creality';
+import { isNetworkError } from '@/lib/network-error';
 import { pathSegment } from '@/lib/url-safety';
 import { isValidTrayUuid } from '@/lib/webhook-helpers';
 
@@ -94,6 +95,7 @@ export interface HAAMS {
 }
 
 // HA Entity/Device Registry types (fetched via WebSocket API)
+/** Partial entity registry entry returned by HA WS `config/entity_registry/list`. */
 interface EntityRegistryEntry {
   entity_id: string;
   platform: string;
@@ -102,6 +104,12 @@ interface EntityRegistryEntry {
   translation_placeholders: Record<string, string> | null;
   disabled_by: string | null;
   unique_id: string;
+}
+
+/** Extended entity registry entry returned by HA WS `config/entity_registry/get_entries`. */
+export interface ExtEntityRegistryEntry extends EntityRegistryEntry {
+  device_class?: string | null;
+  original_device_class?: string | null;
 }
 
 interface DeviceRegistryEntry {
@@ -668,6 +676,10 @@ export class HomeAssistantClient {
   }
 
   private async fetch<T>(endpoint: string, options: RequestInit = {}): Promise<T> {
+    if (options.signal?.aborted) {
+      throw options.signal.reason ?? new DOMException('Aborted', 'AbortError');
+    }
+
     // Ensure token is valid before making request (only for OAuth mode)
     await this.ensureValidToken();
 
@@ -738,15 +750,104 @@ export class HomeAssistantClient {
   /**
    * Get states for a specific entity
    */
-  async getState(entityId: string): Promise<HAState> {
-    return this.fetch(`/states/${pathSegment(entityId, 'entity ID')}`);
+  async getState(entityId: string, signal?: AbortSignal): Promise<HAState> {
+    return this.fetch(
+      `/states/${pathSegment(entityId, 'entity ID')}`,
+      signal ? { signal } : {}
+    );
+  }
+
+  /**
+   * Fetch states for a specific list of entity IDs with bounded concurrency.
+   * Isolates SpoolmanSync from unrelated Home Assistant integrations that break
+   * global `GET /api/states` (for example, non-JSON-serializable state attributes).
+   *
+   * - Individual 404s (registered entity with no current state) are skipped.
+   * - Auth/OAuth refresh errors and HA-wide outages (network errors, 502/503/504,
+   *   timeouts) abort the batch immediately via a shared AbortController and
+   *   always rethrow even if earlier entities succeeded.
+   * - Entity-isolated errors (HTTP 500, malformed JSON, invalid entity ID) are
+   *   logged and skipped while other entities succeed; if every non-404 entity
+   *   fails (0 states recovered), the first error is rethrown.
+   */
+  async getStatesForEntities(entityIds: string[], batchTimeoutMs = 30_000): Promise<HAState[]> {
+    const uniqueIds = [...new Set(entityIds.map((id) => (id ? id.trim() : '')).filter(Boolean))];
+    if (uniqueIds.length === 0) return [];
+
+    // Validate/refresh OAuth token once upfront so an expired/revoked refresh token
+    // fails fast before launching concurrent worker waves.
+    await this.ensureValidToken();
+
+    const MAX_CONCURRENCY = 10;
+    const results: HAState[] = [];
+    let nextIndex = 0;
+    let isolatedFailures = 0;
+    let firstIsolatedError: unknown = null;
+    let fatalError: unknown = null;
+
+    const batchController = new AbortController();
+    const batchTimer = setTimeout(() => {
+      batchController.abort(new DOMException('Timed out fetching HA entity states', 'TimeoutError'));
+    }, batchTimeoutMs);
+
+    const recordFatal = (err: unknown) => {
+      if (!fatalError) {
+        fatalError = batchController.signal.aborted && batchController.signal.reason !== undefined
+          ? batchController.signal.reason
+          : err;
+        if (!batchController.signal.aborted) {
+          batchController.abort(err);
+        }
+      }
+    };
+
+    const worker = async () => {
+      while (!fatalError && !batchController.signal.aborted) {
+        const idx = nextIndex++;
+        if (idx >= uniqueIds.length) return;
+        const entityId = uniqueIds[idx];
+        try {
+          const perRequestSignal = AbortSignal.any([batchController.signal, AbortSignal.timeout(15_000)]);
+          const state = await this.getState(entityId, perRequestSignal);
+          results.push(state);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (/^HA API error: 404\b/.test(msg)) {
+            continue;
+          }
+          if (isHAAuthError(err) || isHAOutageError(err)) {
+            recordFatal(err);
+            return;
+          }
+          isolatedFailures++;
+          firstIsolatedError ??= err;
+          console.warn(`[HA] Failed to fetch state for ${entityId}: ${msg}`);
+        }
+      }
+    };
+
+    try {
+      const workerCount = Math.min(MAX_CONCURRENCY, uniqueIds.length);
+      await Promise.all(Array.from({ length: workerCount }, () => worker()));
+    } finally {
+      clearTimeout(batchTimer);
+    }
+
+    if (fatalError) throw fatalError;
+    if (batchController.signal.aborted) {
+      throw batchController.signal.reason ?? new DOMException('Timed out fetching HA entity states', 'TimeoutError');
+    }
+    if (results.length === 0 && isolatedFailures > 0) {
+      throw firstIsolatedError;
+    }
+    return results;
   }
 
   /**
    * Send commands over a one-shot WebSocket connection to HA.
    * Opens WS, authenticates, sends all commands, collects results, then closes.
    */
-  private async wsCommand<T>(commands: Array<{ type: string }>): Promise<T[]> {
+  private async wsCommand<T>(commands: Array<{ type: string; [key: string]: unknown }>): Promise<T[]> {
     await this.ensureValidToken();
 
     // Build WS URL from base URL
@@ -826,6 +927,36 @@ export class HomeAssistantClient {
   }
 
   /**
+   * Fetch extended entity registry entries via `config/entity_registry/get_entries`.
+   * Unlike `config/entity_registry/list` (which returns HA's `as_partial_dict` without
+   * `device_class` or `original_device_class`), `get_entries` returns full metadata.
+   */
+  async getExtendedEntityRegistryEntries(
+    entityIds: string[]
+  ): Promise<Record<string, ExtEntityRegistryEntry | null>> {
+    const uniqueIds = [...new Set(entityIds.map((id) => (id ? id.trim() : '')).filter(Boolean))];
+    if (uniqueIds.length === 0) return {};
+
+    const CHUNK_SIZE = 250;
+    const commands: Array<{ type: string; entity_ids: string[] }> = [];
+    for (let i = 0; i < uniqueIds.length; i += CHUNK_SIZE) {
+      commands.push({
+        type: 'config/entity_registry/get_entries',
+        entity_ids: uniqueIds.slice(i, i + CHUNK_SIZE),
+      });
+    }
+
+    const responses = await this.wsCommand<Record<string, ExtEntityRegistryEntry | null>>(commands);
+    const merged: Record<string, ExtEntityRegistryEntry | null> = {};
+    for (const chunk of responses) {
+      if (chunk && typeof chunk === 'object') {
+        Object.assign(merged, chunk);
+      }
+    }
+    return merged;
+  }
+
+  /**
    * Discover Bambu Lab printers using translation_key from the HA entity/device registries.
    *
    * translation_key is stable metadata set by ha-bambulab regardless of entity renames
@@ -840,16 +971,51 @@ export class HomeAssistantClient {
    * 5. Classify child device entities by translation_key (tray_1-9, external_spool, etc.)
    */
   async discoverPrinters(): Promise<HAPrinter[]> {
-    const [registry, states] = await Promise.all([
+    const [registryResult, statesResult] = await Promise.allSettled([
       this.getEntityAndDeviceRegistry(),
       this.getStates(),
     ]);
 
-    const { entities, devices } = registry;
+    if (registryResult.status === 'rejected') {
+      throw registryResult.reason;
+    }
+
+    const { entities, devices } = registryResult.value;
+    let states: HAState[];
+    if (statesResult.status === 'fulfilled') {
+      states = statesResult.value;
+    } else if (isGlobalStatesFallbackError(statesResult.reason)) {
+      // Unrelated HA integrations can crash global GET /api/states with HTTP 500
+      // (e.g. non-JSON-serializable extra_state_attributes) or make it time out.
+      // Because the WebSocket registry call already succeeded, fetch only our own
+      // Bambu / Creality sensor states individually so SpoolmanSync keeps working.
+      const candidateIds = entities
+        .filter((e) =>
+          !e.disabled_by &&
+          e.entity_id.startsWith('sensor.') &&
+          (e.platform === 'bambu_lab' || e.platform === 'ha_creality_ws')
+        )
+        .map((e) => e.entity_id);
+      const reason = statesResult.reason instanceof Error
+        ? statesResult.reason.message
+        : String(statesResult.reason);
+      console.warn(
+        `[HA Discovery] Global /api/states failed (${reason}); falling back to per-entity state fetch for ${candidateIds.length} printer sensor(s).`
+      );
+      states = await this.getStatesForEntities(candidateIds);
+    } else {
+      throw statesResult.reason;
+    }
+
     const stateMap = new Map(states.map(s => [s.entity_id, s]));
 
-    // Build device → entities map (only bambu_lab, non-disabled)
-    const bambuEntities = entities.filter(e => e.platform === 'bambu_lab' && !e.disabled_by);
+    // Build device → entities map (only bambu_lab sensor.* entities, non-disabled).
+    // Excluding non-sensor domains (e.g. number.* external heater thresholds) prevents
+    // setpoints from matching explicit humidity/temperature/drying rules and keeps the
+    // fast path consistent with the per-entity fallback above.
+    const bambuEntities = entities.filter(
+      e => e.platform === 'bambu_lab' && !e.disabled_by && e.entity_id.startsWith('sensor.')
+    );
     const deviceEntityMap = new Map<string, EntityRegistryEntry[]>();
     for (const entity of bambuEntities) {
       if (!entity.device_id) continue;
@@ -941,6 +1107,7 @@ export class HomeAssistantClient {
             : zoneHumidityEntities.length === 0
               ? pickBestEntity(
                   childEntities.filter(e => {
+                    if (!e.entity_id.startsWith('sensor.')) return false;
                     const key = getEffectiveTranslationKey(e);
                     if (key === 'humidity_index' || key === 'zone_humidity') return false;
                     const st = stateMap.get(e.entity_id);
@@ -959,6 +1126,7 @@ export class HomeAssistantClient {
             : zoneTempEntities.length === 0
               ? pickBestEntity(
                   childEntities.filter(e => {
+                    if (!e.entity_id.startsWith('sensor.')) return false;
                     const key = getEffectiveTranslationKey(e);
                     if (key === 'zone_temperature' || key === 'drying_temperature' || key === 'drying_temp') {
                       return false;
@@ -1283,7 +1451,9 @@ export class HomeAssistantClient {
     devices: DeviceRegistryEntry[],
     stateMap: Map<string, HAState>,
   ): HAPrinter[] {
-    const crealityEntities = entities.filter(e => e.platform === 'ha_creality_ws' && !e.disabled_by);
+    const crealityEntities = entities.filter(
+      e => e.platform === 'ha_creality_ws' && !e.disabled_by && e.entity_id.startsWith('sensor.')
+    );
     if (crealityEntities.length === 0) return [];
 
     // Build device → entities map
@@ -1622,11 +1792,66 @@ export class HomeAssistantClient {
   }
 
   /**
+   * Ask Home Assistant's template engine for all sensor entity IDs whose live
+   * `device_class` attribute is `humidity` or `temperature`. This never serializes
+   * unrelated integrations' state attributes (so a broken third-party integration
+   * crashing global `/api/states` cannot break it) and includes YAML/template/MQTT
+   * sensors that lack entity-registry metadata.
+   */
+  async getEnvironmentSensorIdsViaTemplate(): Promise<string[]> {
+    const raw = await this.fetch<unknown>('/template', {
+      method: 'POST',
+      body: JSON.stringify({ template: ENV_SENSOR_TEMPLATE }),
+    });
+    if (!Array.isArray(raw)) {
+      throw new Error('Unexpected response from HA /api/template');
+    }
+    return raw.filter((id): id is string => typeof id === 'string' && id.startsWith('sensor.'));
+  }
+
+  /**
    * List Home Assistant humidity and temperature sensors for linking to Virtual
    * Printers (dry boxes / dryers).
    */
   async getEnvironmentSensors(): Promise<{ humidity: HASensorOption[]; temperature: HASensorOption[] }> {
-    const states = await this.getStates();
+    let states: HAState[];
+    try {
+      states = await this.getStates();
+    } catch (err) {
+      if (!isGlobalStatesFallbackError(err)) throw err;
+      const reason = err instanceof Error ? err.message : String(err);
+      let candidateIds: string[];
+      try {
+        candidateIds = await this.getEnvironmentSensorIdsViaTemplate();
+      } catch (templateErr) {
+        if (isHAAuthError(templateErr) || isNetworkError(templateErr) || templateErr instanceof TypeError) {
+          throw templateErr;
+        }
+        const tplReason = templateErr instanceof Error ? templateErr.message : String(templateErr);
+        console.warn(
+          `[HA] /api/template fallback failed (${tplReason}); falling back to extended entity registry.`
+        );
+        const { entities } = await this.getEntityAndDeviceRegistry();
+        const sensorIds = entities
+          .filter((e) => !e.disabled_by && e.entity_id.startsWith('sensor.'))
+          .map((e) => e.entity_id);
+        if (sensorIds.length === 0) {
+          candidateIds = [];
+        } else {
+          const extended = await this.getExtendedEntityRegistryEntries(sensorIds);
+          candidateIds = sensorIds.filter((id) => {
+            const entry = extended[id];
+            if (!entry || entry.disabled_by) return false;
+            const dc = entry.device_class ?? entry.original_device_class;
+            return dc === 'humidity' || dc === 'temperature';
+          });
+        }
+      }
+      console.warn(
+        `[HA] Global /api/states failed (${reason}); falling back to per-entity state fetch for ${candidateIds.length} environment sensor(s).`
+      );
+      states = await this.getStatesForEntities(candidateIds);
+    }
     const humidity: HASensorOption[] = [];
     const temperature: HASensorOption[] = [];
 
@@ -2188,4 +2413,50 @@ function getExternalSpoolIndex(uniqueId: string): number {
   const match = uniqueId.match(/_ExternalSpool(\d*)/i);
   if (!match) return 1;
   return match[1] ? parseInt(match[1], 10) : 1;
+}
+
+const ENV_SENSOR_TEMPLATE =
+  "{{ states.sensor | selectattr('attributes.device_class', 'defined') | selectattr('attributes.device_class', 'in', ['humidity', 'temperature']) | map(attribute='entity_id') | list | tojson }}";
+
+function isHAAuthError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  return (
+    /^HA API error: (?:401|403)\b/.test(err.message) ||
+    /^Failed to refresh HA access token:/.test(err.message) ||
+    /^Access token expired\b/.test(err.message)
+  );
+}
+
+function isHAOutageError(err: unknown): boolean {
+  if (!err) return false;
+  if (isNetworkError(err) || err instanceof TypeError) return true;
+  if (typeof err === 'object') {
+    const name = (err as { name?: unknown }).name;
+    if (name === 'TimeoutError' || name === 'AbortError') return true;
+  }
+  if (err instanceof Error && /^HA API error: (?:502|503|504)\b/.test(err.message)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Returns true when a global `GET /api/states` failure is likely isolated to
+ * Home Assistant serializing all entities (e.g., an unrelated integration
+ * crashing `/api/states` with HTTP 500, returning malformed JSON, or timing out
+ * on a very large state table), making per-entity `/api/states/<id>` fallback
+ * worthwhile. Auth errors (401/403) and network failures (ECONNREFUSED, DNS)
+ * return false so real HA outages fail fast.
+ */
+export function isGlobalStatesFallbackError(err: unknown): boolean {
+  if (!err) return false;
+  if (err instanceof SyntaxError) return true;
+  if (typeof err === 'object') {
+    const name = (err as { name?: unknown }).name;
+    if (name === 'TimeoutError' || name === 'AbortError') return true;
+  }
+  if (err instanceof Error && /^HA API error: 5\d\d\b/.test(err.message)) {
+    return true;
+  }
+  return false;
 }

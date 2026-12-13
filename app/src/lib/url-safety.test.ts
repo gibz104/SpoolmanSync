@@ -106,14 +106,14 @@ describe('parseWebhookUrl and maskWebhookUrl', () => {
 describe('isPathSegment and pathSegment', () => {
   it('take the IDs Home Assistant and Spoolman use', () => {
     for (const id of ['01JC3Q5Z8YB6V2N8K4M7P9R1ST', 'a3f5c2d1e4b6a7c8d9e0f1a2b3c4d5e6', 'sensor.x1c_00m09d462101575_ams_1_tray_3',
-      'persistent_notification', 'active_tray', 'spoolmansync-tray-change']) {
+      'persistent_notification', 'active_tray', 'spoolmansync-tray-change', `sensor.${'a'.repeat(248)}`]) {
       expect(isPathSegment(id), id).toBe(true);
     }
   });
 
   it('refuse anything that could lead to another endpoint', () => {
     for (const id of ['..', '.', '../../../services/lock/unlock', 'a/b', 'a\\b', 'a%2Fb', 'a?b=1', 'a#b', '', ' ', 'a b',
-      'x'.repeat(129)]) {
+      'x'.repeat(256)]) {
       expect(isPathSegment(id), id.slice(0, 40)).toBe(false);
     }
     for (const id of [42, null, undefined, ['a']]) expect(isPathSegment(id)).toBe(false);

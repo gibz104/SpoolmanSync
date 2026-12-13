@@ -60,9 +60,12 @@ export async function GET(request?: NextRequest) {
     // with spool data (and any linked HA humidity/temperature sensors) below.
     const storedVirtualPrinters = await getVirtualPrinters();
     let virtualSensorStates: Map<string, Awaited<ReturnType<typeof haClient.getStates>>[number]> | undefined;
-    if (storedVirtualPrinters.some((vp) => vp.humidityEntityId || vp.temperatureEntityId)) {
+    const linkedSensorIds = [...new Set(
+      storedVirtualPrinters.flatMap((vp) => [vp.humidityEntityId, vp.temperatureEntityId].filter((id): id is string => Boolean(id)))
+    )];
+    if (linkedSensorIds.length > 0) {
       try {
-        const states = await haClient.getStates();
+        const states = await haClient.getStatesForEntities(linkedSensorIds);
         virtualSensorStates = new Map(states.map((s) => [s.entity_id, s]));
       } catch (err) {
         console.warn('Could not read HA sensor states for virtual printers:', err);

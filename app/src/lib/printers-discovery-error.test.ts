@@ -27,9 +27,12 @@ vi.mock('@/app/api/printers/setup/route', () => ({
   getHiddenPrinters: () => mockGetHiddenPrinters(),
 }));
 
-vi.mock('@/lib/virtual-printers', () => ({
-  getVirtualPrinters: vi.fn(async () => [{ id: 'vp1', name: 'Dry Box', slots: [{ id: 's1', number: 1 }] }]),
-  virtualPrintersToHAPrinters: vi.fn(() => [{
+const mockGetVirtualPrinters = vi.fn<() => Promise<Array<{ id: string; name: string; slots: Array<{ id: string; number: number }>; humidityEntityId?: string; temperatureEntityId?: string }>>>(
+  async () => [{ id: 'vp1', name: 'Dry Box', slots: [{ id: 's1', number: 1 }] }]
+);
+const mockVirtualPrintersToHAPrinters = vi.fn((...args: unknown[]) => {
+  void args;
+  return [{
     brand: 'virtual',
     is_virtual: true,
     entity_id: 'virtual_vp1',
@@ -38,7 +41,11 @@ vi.mock('@/lib/virtual-printers', () => ({
     prefix: 'virtual_vp1',
     ams_units: [],
     external_spools: [],
-  }]),
+  }];
+});
+vi.mock('@/lib/virtual-printers', () => ({
+  getVirtualPrinters: () => mockGetVirtualPrinters(),
+  virtualPrintersToHAPrinters: (vps: unknown, states: unknown) => mockVirtualPrintersToHAPrinters(vps, states),
   migrateVirtualKeys: vi.fn(async () => {}),
   withVirtualLock: vi.fn(async (fn: () => Promise<unknown>) => fn()),
 }));
@@ -61,17 +68,24 @@ const samplePrinter = {
 
 describe('GET /api/printers error surfacing and discoverOnly mode (#116)', () => {
   const discoverPrinters = vi.fn();
+  const getStates = vi.fn();
+  const getStatesForEntities = vi.fn();
   const getSpools = vi.spyOn(SpoolmanClient.prototype, 'getSpools');
 
   beforeEach(() => {
     vi.clearAllMocks();
     mockGetHiddenPrinters.mockResolvedValue([]);
+    mockGetVirtualPrinters.mockResolvedValue([{ id: 'vp1', name: 'Dry Box', slots: [{ id: 's1', number: 1 }] }]);
     mockSpoolmanConnFindFirst.mockResolvedValue({ url: 'https://spoolman.local' });
     mockSettingsFindUnique.mockResolvedValue(null);
     mockAutomationFindMany.mockResolvedValue([]);
+    getStates.mockRejectedValue(new Error('global /api/states should not be called'));
+    getStatesForEntities.mockResolvedValue([]);
     vi.spyOn(HomeAssistantClient, 'fromConnection').mockImplementation(async () => {
       const client = new HomeAssistantClient('http://supervisor/core', 'token', null, null, false, 'http://spoolmansync', true);
       client.discoverPrinters = discoverPrinters;
+      client.getStates = getStates;
+      client.getStatesForEntities = getStatesForEntities;
       return client;
     });
   });
@@ -120,6 +134,50 @@ describe('GET /api/printers error surfacing and discoverOnly mode (#116)', () =>
     expect(warn).toHaveBeenCalledWith(expect.stringContaining('All 1 discovered printer(s) are hidden'));
     expect(warn).toHaveBeenCalledWith(expect.stringContaining('entry_p1s'));
     warn.mockRestore();
+  });
+
+  it('fetches deduplicated virtual printer linked sensors via getStatesForEntities and passes the Map to virtualPrintersToHAPrinters', async () => {
+    discoverPrinters.mockResolvedValue([samplePrinter]);
+    getSpools.mockResolvedValue([]);
+    mockGetVirtualPrinters.mockResolvedValue([
+      {
+        id: 'vp1',
+        name: 'Dry Box 1',
+        slots: [{ id: 's1', number: 1 }],
+        humidityEntityId: 'sensor.drybox_humidity',
+        temperatureEntityId: 'sensor.drybox_temp',
+      },
+      {
+        id: 'vp2',
+        name: 'Dry Box 2',
+        slots: [{ id: 's2', number: 1 }],
+        humidityEntityId: 'sensor.drybox_humidity',
+      },
+    ]);
+    const humidityState = {
+      entity_id: 'sensor.drybox_humidity',
+      state: '25',
+      attributes: {},
+      last_changed: '2026-12-13T00:00:00Z',
+      last_updated: '2026-12-13T00:00:00Z',
+    };
+    const tempState = {
+      entity_id: 'sensor.drybox_temp',
+      state: '24.2',
+      attributes: { unit_of_measurement: '°C' },
+      last_changed: '2026-12-13T00:00:00Z',
+      last_updated: '2026-12-13T00:00:00Z',
+    };
+    getStatesForEntities.mockResolvedValue([humidityState, tempState]);
+
+    const res = await GET(new NextRequest('http://app/api/printers'));
+    expect(res.status).toBe(200);
+    expect(getStates).not.toHaveBeenCalled();
+    expect(getStatesForEntities).toHaveBeenCalledWith(['sensor.drybox_humidity', 'sensor.drybox_temp']);
+    const passedMap = mockVirtualPrintersToHAPrinters.mock.calls[0]?.[1];
+    expect(passedMap).toBeInstanceOf(Map);
+    expect((passedMap as Map<string, unknown>).get('sensor.drybox_humidity')).toEqual(humidityState);
+    expect((passedMap as Map<string, unknown>).get('sensor.drybox_temp')).toEqual(tempState);
   });
 });
 

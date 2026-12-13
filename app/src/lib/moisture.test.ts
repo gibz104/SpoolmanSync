@@ -2,6 +2,7 @@ import './usage/test-fixtures';
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import prisma from '@/lib/db';
 import {
+  checkBackgroundHumidityAlerts,
   evaluateUnitMoisture,
   formatDriedAgo,
   getActiveHumidityAlerts,
@@ -15,7 +16,9 @@ import {
   type EnrichedPrinterForMoisture,
 } from './moisture';
 import { spoolEvents, HUMIDITY_ALERT_UPDATED } from '@/lib/events';
-import type { Spool } from './api/spoolman';
+import { HomeAssistantClient } from './api/homeassistant';
+import { SpoolmanClient, type Spool } from './api/spoolman';
+import { saveVirtualPrinters, virtualSlotKey } from './virtual-printers';
 
 function makeSpool(id: number, material: string, lastDried?: string): Spool {
   return {
@@ -320,5 +323,81 @@ describe('syncHumidityAlerts serialization, hysteresis, cooldown, missing sensor
       dismiss,
     });
     expect(dispatch).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('checkBackgroundHumidityAlerts targeted HA sensor reads', () => {
+  beforeEach(async () => {
+    vi.restoreAllMocks();
+    await prisma.settings.deleteMany();
+    await prisma.activityLog.deleteMany();
+    await prisma.spoolmanConnection.deleteMany();
+    resetHumidityCooldown();
+    await saveMoistureConfig({ enabled: true, overrideMaxHumidity: null });
+    await prisma.spoolmanConnection.create({ data: { url: 'http://spoolman.local:7912' } });
+    await saveVirtualPrinters([
+      {
+        id: 'drybox1',
+        name: 'Dry Box 1',
+        humidityEntityId: 'sensor.drybox_humidity',
+        temperatureEntityId: 'sensor.drybox_temp',
+        slots: [{ id: 's1', number: 1 }],
+      },
+    ]);
+  });
+
+  it('uses getStatesForEntities for virtual printer sensors and preserves alerts on 404 or sensor fetch errors', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const petg = makeSpool(2, 'PETG');
+    petg.extra = { active_tray: JSON.stringify(virtualSlotKey('Dry Box 1', 1)) };
+
+    const getStates = vi.fn().mockRejectedValue(new Error('HA API error: 500 - broken global /api/states'));
+    const getStatesForEntities = vi.fn();
+    vi.spyOn(HomeAssistantClient, 'fromConnection').mockImplementation(async () => {
+      const client = new HomeAssistantClient('http://supervisor/core', 'token', null, null, false, 'http://spoolmansync', true);
+      client.discoverPrinters = vi.fn().mockResolvedValue([]);
+      client.getStates = getStates;
+      client.getStatesForEntities = getStatesForEntities;
+      client.callService = vi.fn().mockResolvedValue(undefined);
+      return client;
+    });
+    vi.spyOn(SpoolmanClient.prototype, 'getSpools').mockResolvedValue([petg]);
+
+    // 1. High humidity (42% > 35% PETG limit) triggers alert using targeted sensor read
+    getStatesForEntities.mockResolvedValueOnce([
+      {
+        entity_id: 'sensor.drybox_humidity',
+        state: '42',
+        attributes: {},
+        last_changed: '2026-12-13T00:00:00Z',
+        last_updated: '2026-12-13T00:00:00Z',
+      },
+      {
+        entity_id: 'sensor.drybox_temp',
+        state: '24.5',
+        attributes: { unit_of_measurement: '°C' },
+        last_changed: '2026-12-13T00:00:00Z',
+        last_updated: '2026-12-13T00:00:00Z',
+      },
+    ]);
+    const initial = await checkBackgroundHumidityAlerts();
+    expect(getStates).not.toHaveBeenCalled();
+    expect(getStatesForEntities).toHaveBeenCalledWith(['sensor.drybox_humidity', 'sensor.drybox_temp']);
+    expect(initial).toHaveLength(1);
+    expect(initial[0].humidityLabel).toBe('42%');
+
+    // 2. Sensor temporarily 404s (empty array) -> sensorMissing=true preserves alert without flapping
+    getStatesForEntities.mockResolvedValueOnce([]);
+    const onMissing = await checkBackgroundHumidityAlerts();
+    expect(onMissing).toHaveLength(1);
+    expect(onMissing[0].humidityLabel).toBe('42%');
+
+    // 3. Sensor fetch throws (e.g. HA 503 outage) -> caught, sensorMissing=true preserves alert
+    getStatesForEntities.mockRejectedValueOnce(new Error('HA API error: 503 - Service Unavailable'));
+    const onError = await checkBackgroundHumidityAlerts();
+    expect(onError).toHaveLength(1);
+    expect(onError[0].humidityLabel).toBe('42%');
+    expect(warnSpy).toHaveBeenCalledWith('[moisture] Could not read HA sensor states for virtual printers:', expect.any(Error));
+    warnSpy.mockRestore();
   });
 });

@@ -522,9 +522,12 @@ export async function checkBackgroundHumidityAlerts(): Promise<ActiveHumidityAle
   const printers = filterHiddenPrinters(allPrinters, await getHiddenPrinters());
 
   let virtualSensorStates: Map<string, HAState> | undefined;
-  if (storedVirtualPrinters.some((vp) => vp.humidityEntityId || vp.temperatureEntityId)) {
+  const linkedSensorIds = [...new Set(
+    storedVirtualPrinters.flatMap((vp) => [vp.humidityEntityId, vp.temperatureEntityId].filter((id): id is string => Boolean(id)))
+  )];
+  if (linkedSensorIds.length > 0) {
     try {
-      const states = await ha.getStates();
+      const states = await ha.getStatesForEntities(linkedSensorIds);
       virtualSensorStates = new Map(states.map((s) => [s.entity_id, s]));
     } catch (err) {
       console.warn('[moisture] Could not read HA sensor states for virtual printers:', err);
