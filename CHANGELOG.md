@@ -5,6 +5,32 @@ All notable changes to SpoolmanSync will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.3.3] - 2026-12-12
+
+### Fixed
+- Made webhook RFID auto-assignment idempotent so printer reconnects and reboots do not churn already-assigned trays, and stamped `extra.last_dried` when RFID auto-assignment moves a spool out of a Virtual Printer marked as a dryer.
+- Resolved legacy `sensor.*` tray keys before assignment cleanup and location sync so Spoolman's `active_tray` and `location` fields stay consistent across renames.
+- Blocked scale weigh-in (**Weigh**) and **Use AMS est.** writes while the spool's tray is actively printing (persisting active tray transitions immediately instead of waiting for the 30-second checkpoint), while still allowing post-print updates when a printer is in `finish`, `failed`, or `cancelled` states.
+- Normalized hyphenated finish-first filament material names (such as `Silk-PLA` and `Matte-PETG`) and improved PA/TPU/hyphenated material density fallbacks for Creality length-to-weight conversion.
+- Scaled unsplit Bambu single-tray plate runout estimates by remaining print progress so mid-print checks do not overestimate remaining filament needed.
+- Included per-zone labels on AMS 3H/3P drying completion logs and recognized whole-hour drying countdown sensors without false `last_dried` stamps.
+- Skipped pruning hidden printers during temporary Home Assistant integration failures on restart, and surfaced printer setup errors cleanly instead of silently dropping printers.
+- Deferred Home Assistant add-on webhook token enforcement until restart after initial setup or token rotation so existing tray automations keep working until Home Assistant reloads.
+- Shared a single `PrismaClient` instance across Next.js server module graphs to avoid duplicate SQLite connections.
+- Emitted silent SSE refresh events after manual spool, drying, virtual printer, and write-back updates so open dashboards stay in sync without extra log noise.
+- Added exponential backoff retry for transient Spoolman Tag Scan Relay disconnects while continuing to hide the feature cleanly on Spoolman `<0.27`.
+- Hardened Home Assistant Ingress URL rewriting and cookie path handling (`IngressPatcher` and `ingress-path.ts`).
+- Fixed navbar `SpoolmanSync` brand visibility, dashboard polling and error recovery, Reports loading state recovery, Settings error surfacing, Add Printer config-flow abort cleanup on cancel/error, QR scanner teardown on fast navigation, and scan/kiosk unmount and double-tap assignment guards.
+- Polished mobile and UI details: moved YAML **Copy** buttons into card headers on Automations to prevent overlapping code blocks on small screens, cleared the expand icon in the QR Label search box, prevented multi-camera selector horizontal overflow on `/scan`, kept **Slot Tags** buttons grouped cleanly on mobile, added missing human-readable Activity Log badge labels (`Virtual Printer`, `Automation`, `Low Filament`, and others), and updated the embedded Automations empty-state copy to mention Creality alongside Bambu Lab.
+
+### Security
+- Trusted `Sec-Fetch-Site: same-origin` and `none` in the cross-site API request guard so mutating requests work reliably behind reverse proxies whose `Origin` host differs from the internal container host while still blocking cross-site requests.
+- Restricted external-only Home Assistant OAuth routes in embedded and add-on modes and hardened base URL and origin parsing against spoofed forwarded headers.
+- Removed `privileged: true` from `docker-compose.yml` and `docker-compose.prebuilt.yml`, stopped `homeassistant/entrypoint.sh` from making `/config` and `automations.yaml` world-writable, rendered the Home Assistant add-on nginx config from a template with port and collision validation across `1-65535`, and removed raw upstream/internal error text leakage from spool and printer setup API routes.
+
+### Changed
+- Added a CI version check in `.github/workflows/docker-publish.yml` to verify release tags match `app/package.json` and `spoolmansync-ha-addon/config.yaml` before building Docker images.
+
 ## [2.3.2] - 2026-12-12
 
 ### Added
