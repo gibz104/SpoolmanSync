@@ -5,6 +5,13 @@ All notable changes to SpoolmanSync will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.3.4] - 2026-12-13
+
+### Fixed
+- Isolated Home Assistant state lookups from unrelated integrations that break Home Assistant's global `GET /api/states` endpoint (such as integrations with non-JSON-serializable state attributes returning HTTP 500): printer discovery and the Virtual Printers environment sensor picker now fall back to per-entity state fetches (`POST /api/template` and WebSocket `config/entity_registry/get_entries` for environment sensors, and enabled Bambu Lab / Creality sensors for printer discovery), while Virtual Printer sensor reads, background moisture checks, and legacy entity cleanup query only their own entity IDs directly (#116).
+- Restricted Bambu Lab and Creality printer discovery to `sensor.*` entities so non-sensor entities such as `ha-bambulab`'s `number.*` external-heater thresholds cannot be mistaken for AMS cabinet humidity, temperature, or drying sensors.
+- Raised API path-segment validation to Home Assistant's 255-character entity ID limit so long sensor entity IDs work cleanly with per-entity state reads.
+
 ## [2.3.3] - 2026-12-12
 
 ### Fixed
