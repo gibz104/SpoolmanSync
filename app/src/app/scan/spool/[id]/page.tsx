@@ -52,13 +52,17 @@ export default function SpoolAssignPage({
   // The slot scanned just before this spool, offered first (#97).
   const [scannedSlot, setScannedSlot] = useState<TrayOption | null>(null);
   const redirectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const mountedRef = useRef(true);
+  const assigningRef = useRef(false);
 
   useEffect(() => {
     setKioskMode(isKioskMode());
   }, []);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       if (redirectTimerRef.current !== null) {
         clearTimeout(redirectTimerRef.current);
         redirectTimerRef.current = null;
@@ -153,17 +157,19 @@ export default function SpoolAssignPage({
   };
 
   const handleAssign = async (tray: TrayOption) => {
-    if (!spool) return;
+    if (!spool || assigningRef.current) return;
 
+    assigningRef.current = true;
     setAssigning(true);
     setPendingTrayId(tray.id);
     try {
       const result = await assignSpool(spool.id, tray.id);
+      if (!mountedRef.current) return;
       const driedSuffix = result.markedDried ? ' (updated Last Dried date)' : '';
       const writebackFailed = Boolean(result.writeback?.attempted && !result.writeback.ok);
       const writebackError = result.writeback?.error || 'printer sync failed';
 
-      if (kioskMode) {
+      if (isKioskMode()) {
         setKioskSuccess(slotLabel({ group: tray.amsName, label: tray.label }));
         setKioskWarning(writebackFailed ? `Printer sync failed: ${writebackError}` : null);
         if (writebackFailed) {
@@ -174,6 +180,7 @@ export default function SpoolAssignPage({
         }
         redirectTimerRef.current = setTimeout(() => {
           redirectTimerRef.current = null;
+          if (!mountedRef.current || !isKioskMode()) return;
           router.push('/kiosk');
         }, 1500);
       } else {
@@ -188,6 +195,8 @@ export default function SpoolAssignPage({
         router.push('/');
       }
     } catch (err) {
+      assigningRef.current = false;
+      if (!mountedRef.current) return;
       toast.error(err instanceof Error ? err.message : 'Failed to assign');
       setAssigning(false);
       setPendingTrayId(null);

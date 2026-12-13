@@ -233,7 +233,7 @@ export function SpoolmanTagRelayCard({ spools, spoolsLoading = false }: Spoolman
               setCreateError(null);
               relay.setSelection(e.target.value);
             }}
-            className="flex h-9 flex-1 rounded-md border border-input bg-background px-3 py-1 text-sm"
+            className="flex h-9 flex-1 min-w-0 rounded-md border border-input bg-background px-3 py-1 text-sm"
           >
             <option value="">Off</option>
             <option value="any">Any Spoolman reader</option>

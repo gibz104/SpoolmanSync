@@ -1548,4 +1548,28 @@ describe('Creality edge cases', () => {
     await crealityPrint(ha, flush, { file: 'k1c.gcode', slot: 0, steps: 6, cmPerStep: 50, startMm: 20_000 });
     expect(spoolman.used(29)).toBeCloseTo(grams(6 * 500), 3);
   });
+
+  it('persists newly selected trays immediately so active-print guards see them within 30s', async () => {
+    // Print starts with no CFS slot selected yet.
+    for (const n of [1, 2, 3, 4]) ha.attr(K2.slot(n), { selected: 0 });
+    crealityFrame(ha, 'printing', 0, 'fast.gcode', { progress: 0 });
+    ha.tick(1_000); await flush();
+
+    // 2s later (well under SAVE_EVERY_MS = 30s), slot 1 begins feeding and extruding.
+    ha.attr(K2.slot(1), { selected: 1 });
+    crealityFrame(ha, 'printing', 500, 'fast.gcode', { progress: 10 });
+    ha.tick(2_000); await flush();
+    const afterSlot1 = JSON.parse((await sessions())[0].state) as { lastTray: string | null; used: Record<string, number> };
+    expect(afterSlot1.lastTray).toBe(K2.key(1));
+    expect(Object.keys(afterSlot1.used)).toContain(K2.key(1));
+
+    // 2s later, CFS switches to slot 2 — persisted immediately as well.
+    ha.attr(K2.slot(1), { selected: 0 });
+    ha.attr(K2.slot(2), { selected: 1 });
+    crealityFrame(ha, 'printing', 1_000, 'fast.gcode', { progress: 20 });
+    ha.tick(2_000); await flush();
+    const afterSlot2 = JSON.parse((await sessions())[0].state) as { lastTray: string | null; used: Record<string, number> };
+    expect(afterSlot2.lastTray).toBe(K2.key(2));
+    expect(Object.keys(afterSlot2.used).sort()).toEqual([K2.key(1), K2.key(2)].sort());
+  });
 });

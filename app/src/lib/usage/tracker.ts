@@ -100,7 +100,11 @@ interface Open {
  * reached RUNNING before an outage it ended during, or where it began printing.
  */
 const milestones = (s: SessionState) =>
-  JSON.stringify([s.runningSince, s.plate, s.job, s.resumedFrom, s.printingFrom, s.restarted, s.lastJob, s.outage, s.dip, s.jump, s.skipped]);
+  JSON.stringify([
+    s.runningSince, s.plate, s.job, s.resumedFrom, s.printingFrom,
+    s.restarted, s.lastJob, s.outage, s.dip, s.jump, s.skipped,
+    s.lastTray, Object.keys(s.used).sort(),
+  ]);
 
 export interface TrackerStatus {
   connected: boolean;

@@ -268,14 +268,13 @@ export function AddPrinterDialog({ open, onOpenChange, onSuccess }: AddPrinterDi
       }
 
       activeFlowIdRef.current = result.type !== 'create_entry' ? result.flow_id : null;
+      startedFlowId = null;
       setFlowState(result);
       setFormData(getFlowFormDefaults(result.data_schema));
       setStep('flow');
     } catch (error) {
-      if (isStale()) {
-        abortFlow(startedFlowId);
-        return;
-      }
+      abortFlow(startedFlowId);
+      if (isStale()) return;
       toast.error(error instanceof Error ? error.message : 'Failed to start printer setup');
     } finally {
       if (!isStale()) {

@@ -308,7 +308,7 @@ export default function KioskPage() {
           aria-label="Spoolman tag reader"
           value={relay.selection}
           onChange={(e) => relay.setSelection(e.target.value)}
-          className="flex h-9 flex-1 rounded-md border border-input bg-background px-2.5 text-xs"
+          className="flex h-9 flex-1 min-w-0 rounded-md border border-input bg-background px-2.5 text-xs"
         >
           <option value="">USB keyboard / manual only</option>
           <option value="any">Any Spoolman reader</option>
