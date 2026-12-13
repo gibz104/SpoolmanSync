@@ -35,6 +35,7 @@ export function SpoolmanTagRelayCard({ spools, spoolsLoading = false }: Spoolman
   const [creating, setCreating] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
   const [prevPathname, setPrevPathname] = useState(pathname);
+  const mountedRef = useRef(true);
   const busyRef = useRef(false);
   const navResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastScanRef = useRef<{ uid: string; at: number } | null>(null);
@@ -54,8 +55,10 @@ export function SpoolmanTagRelayCard({ spools, spoolsLoading = false }: Spoolman
 
   const armNavigationResetFallback = useCallback(() => {
     clearNavResetTimer();
+    if (!mountedRef.current) return;
     navResetTimerRef.current = setTimeout(() => {
       navResetTimerRef.current = null;
+      if (!mountedRef.current) return;
       busyRef.current = false;
       setLinking(false);
       setCreating(false);
@@ -68,6 +71,7 @@ export function SpoolmanTagRelayCard({ spools, spoolsLoading = false }: Spoolman
   }, [pathname, clearNavResetTimer]);
 
   useEffect(() => {
+    mountedRef.current = true;
     const handlePageShow = (event: PageTransitionEvent) => {
       if (event.persisted) {
         clearNavResetTimer();
@@ -78,13 +82,14 @@ export function SpoolmanTagRelayCard({ spools, spoolsLoading = false }: Spoolman
     };
     window.addEventListener('pageshow', handlePageShow);
     return () => {
+      mountedRef.current = false;
       window.removeEventListener('pageshow', handlePageShow);
       clearNavResetTimer();
     };
   }, [clearNavResetTimer]);
 
   const handleRelayScan = useCallback((scan: RelayTagScan) => {
-    if (busyRef.current) return;
+    if (!mountedRef.current || busyRef.current) return;
 
     const uid = scan.uid.trim().toLowerCase();
     const now = Date.now();
@@ -123,6 +128,7 @@ export function SpoolmanTagRelayCard({ spools, spoolsLoading = false }: Spoolman
     let navigated = false;
     try {
       const result = await linkTag(spool.id, uid);
+      if (!mountedRef.current) return;
       if (result.linked) {
         navigated = true;
         armNavigationResetFallback();
@@ -134,7 +140,9 @@ export function SpoolmanTagRelayCard({ spools, spoolsLoading = false }: Spoolman
     } finally {
       if (!navigated) {
         busyRef.current = false;
-        setLinking(false);
+        if (mountedRef.current) {
+          setLinking(false);
+        }
       }
     }
   };
@@ -147,6 +155,7 @@ export function SpoolmanTagRelayCard({ spools, spoolsLoading = false }: Spoolman
     let navigated = false;
     try {
       const result = await scanOpenPrintTag(scan.uid, scan.payloadB64, true);
+      if (!mountedRef.current) return;
       if (result.scan?.matched_spool_id) {
         navigated = true;
         armNavigationResetFallback();
@@ -164,7 +173,9 @@ export function SpoolmanTagRelayCard({ spools, spoolsLoading = false }: Spoolman
     } finally {
       if (!navigated) {
         busyRef.current = false;
-        setCreating(false);
+        if (mountedRef.current) {
+          setCreating(false);
+        }
       }
     }
   };

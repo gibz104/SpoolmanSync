@@ -48,6 +48,7 @@ export function useSpoolmanTagRelay(onScan: (scan: RelayTagScan) => void) {
   }, [onScan]);
 
   const mountedRef = useRef(true);
+  const isConnectedRef = useRef(false);
   const probeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const probeAbortRef = useRef<AbortController | null>(null);
   const probeSeqRef = useRef(0);
@@ -79,7 +80,9 @@ export function useSpoolmanTagRelay(onScan: (scan: RelayTagScan) => void) {
 
       const scheduleRetry = () => {
         if (!mountedRef.current || seq !== probeSeqRef.current) return;
+        isConnectedRef.current = false;
         setSupportStatus('transient_error');
+        setStreamState(null);
         const delay = probeBackoffMs(attempt);
         probeTimerRef.current = setTimeout(() => {
           probeTimerRef.current = null;
@@ -100,11 +103,13 @@ export function useSpoolmanTagRelay(onScan: (scan: RelayTagScan) => void) {
             setSupportStatus('supported');
             setEverSupported(true);
             setReaders(Array.isArray(data.readers) ? data.readers : []);
-            if (bumpReconnect) {
+            if (bumpReconnect && !isConnectedRef.current) {
+              setStreamState(null);
               setReconnectNonce((n) => n + 1);
             }
           } else {
             // Spoolman <0.27 or unconfigured: stay hidden permanently with zero retries.
+            isConnectedRef.current = false;
             setSupportStatus('unsupported');
             setReaders([]);
             setStreamState(null);
@@ -153,6 +158,7 @@ export function useSpoolmanTagRelay(onScan: (scan: RelayTagScan) => void) {
 
   const setSelection = useCallback((next: TagReaderSelection) => {
     reprobeAttemptsRef.current = 0;
+    isConnectedRef.current = false;
     setSelectionState(next);
     setStreamState(null);
     try {
@@ -197,11 +203,13 @@ export function useSpoolmanTagRelay(onScan: (scan: RelayTagScan) => void) {
   // Subscribe to Spoolman's tag relay via our backend SSE bridge when enabled.
   useEffect(() => {
     if (!activeKey) {
+      isConnectedRef.current = false;
       return;
     }
 
     let closed = false;
     let connectTimer: ReturnType<typeof setTimeout> | null = null;
+    isConnectedRef.current = false;
     const qs = activeKey === 'any' ? '' : `?readerId=${encodeURIComponent(activeKey)}`;
     const eventSource = new EventSource(`/api/spools/tag-relay${qs}`);
 
@@ -217,6 +225,7 @@ export function useSpoolmanTagRelay(onScan: (scan: RelayTagScan) => void) {
       connectTimer = setTimeout(() => {
         connectTimer = null;
         if (closed) return;
+        isConnectedRef.current = false;
         setStreamState({
           key: activeKey,
           status: 'error',
@@ -234,6 +243,7 @@ export function useSpoolmanTagRelay(onScan: (scan: RelayTagScan) => void) {
         if (data.type === 'status') {
           if (typeof data.error === 'string' && data.error.trim()) {
             closed = true;
+            isConnectedRef.current = false;
             clearConnectTimer();
             eventSource.close();
             setStreamState({
@@ -243,6 +253,7 @@ export function useSpoolmanTagRelay(onScan: (scan: RelayTagScan) => void) {
             });
           } else if (data.connected === true) {
             reprobeAttemptsRef.current = 0;
+            isConnectedRef.current = true;
             clearConnectTimer();
             setStreamState({
               key: activeKey,
@@ -250,6 +261,7 @@ export function useSpoolmanTagRelay(onScan: (scan: RelayTagScan) => void) {
               errorMessage: null,
             });
           } else {
+            isConnectedRef.current = false;
             armConnectTimer();
             setStreamState((prev) => {
               if (prev?.key === activeKey && prev.status === 'error') return prev;
@@ -266,6 +278,7 @@ export function useSpoolmanTagRelay(onScan: (scan: RelayTagScan) => void) {
 
     eventSource.onerror = () => {
       if (closed) return;
+      isConnectedRef.current = false;
       if (eventSource.readyState === EventSource.CLOSED) {
         closed = true;
         clearConnectTimer();
@@ -287,6 +300,7 @@ export function useSpoolmanTagRelay(onScan: (scan: RelayTagScan) => void) {
 
     return () => {
       closed = true;
+      isConnectedRef.current = false;
       clearConnectTimer();
       eventSource.close();
     };

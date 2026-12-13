@@ -33,6 +33,7 @@ export default function KioskPage() {
   const [createTagError, setCreateTagError] = useState<string | null>(null);
   const [prevPathname, setPrevPathname] = useState(pathname);
   const inputRef = useRef<HTMLInputElement>(null);
+  const mountedRef = useRef(true);
   const creatingFromTagRef = useRef(false);
   const navResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastRelayScanRef = useRef<{ uid: string; at: number } | null>(null);
@@ -54,8 +55,10 @@ export default function KioskPage() {
 
   const armNavigationResetFallback = useCallback(() => {
     clearNavResetTimer();
+    if (!mountedRef.current) return;
     navResetTimerRef.current = setTimeout(() => {
       navResetTimerRef.current = null;
+      if (!mountedRef.current) return;
       creatingFromTagRef.current = false;
       setCreatingFromTag(false);
     }, 4000);
@@ -67,6 +70,7 @@ export default function KioskPage() {
   }, [pathname, clearNavResetTimer]);
 
   useEffect(() => {
+    mountedRef.current = true;
     const handlePageShow = (event: PageTransitionEvent) => {
       if (event.persisted) {
         clearNavResetTimer();
@@ -76,6 +80,7 @@ export default function KioskPage() {
     };
     window.addEventListener('pageshow', handlePageShow);
     return () => {
+      mountedRef.current = false;
       window.removeEventListener('pageshow', handlePageShow);
       clearNavResetTimer();
       filamentFetchAbortRef.current?.abort();
@@ -101,20 +106,20 @@ export default function KioskPage() {
         throw new Error(`HTTP ${res.status}`);
       }
       const data = await res.json();
-      if (controller.signal.aborted || seq !== filamentFetchSeqRef.current) return;
+      if (!mountedRef.current || controller.signal.aborted || seq !== filamentFetchSeqRef.current) return;
       const list = ((data.spools || []) as Spool[]).filter(s => s.filament.id === filamentId);
       setFilamentPick({ id: filamentId, name: filamentName, spools: list });
     } catch (err) {
       if (controller.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
         return;
       }
-      if (seq !== filamentFetchSeqRef.current) return;
+      if (!mountedRef.current || seq !== filamentFetchSeqRef.current) return;
       setNotFound('Could not load spools for that filament');
     }
   }, []);
 
   const handleRelayScan = useCallback((scan: RelayTagScan) => {
-    if (!enabled || creatingFromTagRef.current) return;
+    if (!mountedRef.current || !enabled || creatingFromTagRef.current) return;
 
     const uid = scan.uid.trim().toLowerCase();
     const now = Date.now();
@@ -202,9 +207,11 @@ export default function KioskPage() {
     creatingFromTagRef.current = true;
     setCreatingFromTag(true);
     setCreateTagError(null);
+    const scanSeq = ++scanSeqRef.current;
     let navigated = false;
     try {
       const result = await scanOpenPrintTag(pendingOpenPrintTag.uid, pendingOpenPrintTag.payloadB64, true);
+      if (!mountedRef.current || scanSeq !== scanSeqRef.current) return;
       if (result.scan?.matched_spool_id) {
         navigated = true;
         scanSeqRef.current += 1;
@@ -216,7 +223,9 @@ export default function KioskPage() {
     } finally {
       if (!navigated) {
         creatingFromTagRef.current = false;
-        setCreatingFromTag(false);
+        if (mountedRef.current) {
+          setCreatingFromTag(false);
+        }
       }
     }
   };
@@ -241,7 +250,7 @@ export default function KioskPage() {
       }
       try {
         const target = await lookUpScanCode(code);
-        if (scanSeq !== scanSeqRef.current) return;
+        if (!mountedRef.current || scanSeq !== scanSeqRef.current) return;
         if (!target) {
           setNotFound(`No spool found for ${code}`);
           if (!relay.selection) inputRef.current?.focus();
@@ -253,7 +262,7 @@ export default function KioskPage() {
           router.push(scanTargetPath(target));
         }
       } catch {
-        if (scanSeq !== scanSeqRef.current) return;
+        if (!mountedRef.current || scanSeq !== scanSeqRef.current) return;
         setNotFound('Could not look that up');
         if (!relay.selection) inputRef.current?.focus();
       }

@@ -96,13 +96,14 @@ export default function ReportsPage() {
       if (fetchAbortRef.current === controller) {
         fetchAbortRef.current = null;
       }
-      if (seq === fetchSeqRef.current) {
+      if (!controller.signal.aborted && seq === fetchSeqRef.current) {
         setLoading(false);
       }
     }
   }, [selectedDays, bucket]);
 
   const handlePeriodChange = (days: number | null) => {
+    if (days === selectedDays) return;
     setSelectedDays(days);
     setLoading(true);
   };
@@ -123,6 +124,7 @@ export default function ReportsPage() {
     }, 0);
     return () => {
       clearTimeout(timer);
+      fetchSeqRef.current += 1;
       fetchAbortRef.current?.abort();
       fetchAbortRef.current = null;
     };

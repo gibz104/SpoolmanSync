@@ -5,6 +5,7 @@ import Link from 'next/link';
 import { useSearchParams } from 'next/navigation';
 import { Suspense } from 'react';
 import { Nav } from '@/components/nav';
+import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
@@ -113,6 +114,9 @@ function SettingsContent() {
   // Printer states
   const [printers, setPrinters] = useState<ConfigEntry[]>([]);
   const [hiddenPrinters, setHiddenPrinters] = useState<ConfigEntry[]>([]);
+  const [printersError, setPrintersError] = useState<string | null>(null);
+  const [retryingPrinters, setRetryingPrinters] = useState(false);
+  const printersFetchSeqRef = useRef(0);
   const [addPrinterOpen, setAddPrinterOpen] = useState(false);
   const [removingPrinter, setRemovingPrinter] = useState<string | null>(null);
   const [readdingPrinter, setReaddingPrinter] = useState<string | null>(null);
@@ -398,15 +402,37 @@ function SettingsContent() {
   };
 
   const fetchPrinters = async () => {
+    const seq = ++printersFetchSeqRef.current;
     try {
       const res = await fetch('/api/printers/setup');
-      if (res.ok) {
-        const data = await res.json();
-        setPrinters(data.entries || []);
-        setHiddenPrinters(data.hiddenEntries || []);
+      if (seq !== printersFetchSeqRef.current) return;
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        if (seq !== printersFetchSeqRef.current) return;
+        const message =
+          typeof data?.error === 'string' && data.error.trim()
+            ? data.error.trim()
+            : `Failed to load printers (HTTP ${res.status})`;
+        setPrintersError(message);
+        return;
       }
-    } catch {
-      // Silently fail - HA might not be connected yet
+      const data = await res.json();
+      if (seq !== printersFetchSeqRef.current) return;
+      setPrinters(Array.isArray(data.entries) ? data.entries : []);
+      setHiddenPrinters(Array.isArray(data.hiddenEntries) ? data.hiddenEntries : []);
+      setPrintersError(null);
+    } catch (err) {
+      if (seq !== printersFetchSeqRef.current) return;
+      setPrintersError(err instanceof Error ? err.message : 'Failed to load printers');
+    }
+  };
+
+  const handleRetryPrinters = async () => {
+    setRetryingPrinters(true);
+    try {
+      await fetchPrinters();
+    } finally {
+      setRetryingPrinters(false);
     }
   };
 
@@ -531,6 +557,10 @@ function SettingsContent() {
       seededHaUrl.current = false;
       setHaSensors({ humidity: [], temperature: [] });
       setHaNotifyServices([]);
+      printersFetchSeqRef.current += 1;
+      setPrinters([]);
+      setHiddenPrinters([]);
+      setPrintersError(null);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to disconnect');
     } finally {
@@ -1498,7 +1528,28 @@ function SettingsContent() {
               </CardHeader>
               <CardContent>
                 <div className="space-y-3">
-                  {printers.length === 0 && hiddenPrinters.length === 0 && (
+                  {printersError && (
+                    <Alert variant="destructive">
+                      <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
+                        <span>
+                          {printers.length > 0 || hiddenPrinters.length > 0
+                            ? `${printersError.replace(/\.$/, '')}. Showing last loaded printers.`
+                            : printersError}
+                        </span>
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          onClick={handleRetryPrinters}
+                          disabled={retryingPrinters}
+                          className="bg-background text-foreground"
+                        >
+                          Retry
+                        </Button>
+                      </AlertDescription>
+                    </Alert>
+                  )}
+                  {!printersError && printers.length === 0 && hiddenPrinters.length === 0 && (
                     <div className="text-center py-6 text-muted-foreground">
                       <p>No printers configured yet.</p>
                       <p className="text-sm mt-1">Click &quot;Add Printer&quot; to connect your printer.</p>

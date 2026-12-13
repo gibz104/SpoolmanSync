@@ -91,6 +91,7 @@ export function QRScanner({ onScan, onError }: QRScannerProps) {
     scannedRef.current = false;
     setIsStarting(true);
 
+    let scanner: Html5Qrcode | null = null;
     try {
       // Load cameras on first scan attempt (this is when camera permission is requested)
       const cameraResult = await loadCameras();
@@ -102,7 +103,7 @@ export function QRScanner({ onScan, onError }: QRScannerProps) {
         return;
       }
 
-      const scanner = new Html5Qrcode('qr-reader');
+      scanner = new Html5Qrcode('qr-reader');
       scannerRef.current = scanner;
 
       await scanner.start(
@@ -124,22 +125,44 @@ export function QRScanner({ onScan, onError }: QRScannerProps) {
       );
 
       // If the component unmounted while start() was awaiting (fast
-      // navigate-away), immediately tear down so the camera stream isn't leaked.
+      // navigate-away), unmount cleanup may have already nulled
+      // scannerRef.current while start() was still pending. Stop and clear
+      // the local scanner instance directly so the MediaStream isn't leaked.
       if (!isMountedRef.current) {
-        await stopScanning();
+        if (scannerRef.current === scanner) {
+          scannerRef.current = null;
+        }
+        try {
+          await scanner.stop();
+        } catch {
+          // Ignore stop errors during unmount teardown
+        }
+        try {
+          scanner.clear();
+        } catch {
+          // Ignore clear errors during unmount teardown
+        }
         return;
       }
 
       setIsScanning(true);
     } catch (err) {
       console.error('Error starting scanner:', err);
-      if (scannerRef.current) {
+      const target = scanner ?? scannerRef.current;
+      if (scannerRef.current === target) {
+        scannerRef.current = null;
+      }
+      if (target) {
         try {
-          scannerRef.current.clear();
+          await target.stop();
+        } catch {
+          // Ignore stop errors after a failed start
+        }
+        try {
+          target.clear();
         } catch {
           // Ignore clear errors after a failed start
         }
-        scannerRef.current = null;
       }
       if (isMountedRef.current) {
         onError?.('Failed to start camera. Please check permissions.');
