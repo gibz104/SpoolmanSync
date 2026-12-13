@@ -14,6 +14,7 @@ import {
   setWebhookAuthPending,
   setWebhookTokenRotated,
   WEBHOOK_TOKEN_HEADER,
+  WEBHOOK_TOKEN_ROTATED_KEY,
 } from './webhook-secret';
 import { saveVirtualPrinters, virtualSlotKey } from './virtual-printers';
 
@@ -300,6 +301,102 @@ describe('POST /api/webhook M5 pending auth auto-activation', () => {
     expect(await isWebhookAuthPending()).toBe(false);
     expect(await isWebhookTokenRotated()).toBe(false);
     expect((await (await settingsGet()).json()).webhookTokenRotated).toBe(false);
+  });
+
+  it('still processes an authenticated webhook when clearing webhook_token_rotated throws (auth enabled)', async () => {
+    const secret = await getOrCreateWebhookSecret();
+    await enableWebhookAuth();
+    await setWebhookTokenRotated(true);
+    const { spools } = installSpoolman([makeSpool(1, { tag: JSON.stringify(SERIAL) })]);
+
+    const origUpsert = prisma.settings.upsert.bind(prisma.settings);
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const upsertSpy = vi.spyOn(prisma.settings, 'upsert').mockImplementation((args) => {
+      if (args.where.key === WEBHOOK_TOKEN_ROTATED_KEY) {
+        return Promise.reject(new Error('SQLITE_BUSY: database is locked')) as unknown as ReturnType<typeof prisma.settings.upsert>;
+      }
+      return origUpsert(args);
+    });
+    try {
+      const res = await webhookPost(makeWebhookReq({
+        event: 'tray_change',
+        tray_entity_id: TRAY_ENTITY,
+        tray_uuid: SERIAL,
+        name: 'Bambu PLA Basic',
+        material: 'PLA',
+      }, secret));
+      expect(res.status).toBe(200);
+      expect(await res.json()).toMatchObject({ status: 'success', matchedBy: 'spool_serial' });
+      expect(spools[0].extra.active_tray).toBe(JSON.stringify(TRAY_UNIQUE));
+      expect(warnSpy).toHaveBeenCalledWith(
+        'Could not clear webhook_token_rotated flag:',
+        expect.objectContaining({ message: 'SQLITE_BUSY: database is locked' }),
+      );
+      expect(await isWebhookAuthEnabled()).toBe(true);
+      expect(await isWebhookTokenRotated()).toBe(true);
+    } finally {
+      upsertSpy.mockRestore();
+      warnSpy.mockRestore();
+    }
+
+    // Also tolerate a transient DB error when reading webhook_token_rotated.
+    const origFindUnique = prisma.settings.findUnique.bind(prisma.settings);
+    const readWarnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const findSpy = vi.spyOn(prisma.settings, 'findUnique').mockImplementation((args) => {
+      if (args.where.key === WEBHOOK_TOKEN_ROTATED_KEY) {
+        return Promise.reject(new Error('SQLITE_BUSY: read locked')) as unknown as ReturnType<typeof prisma.settings.findUnique>;
+      }
+      return origFindUnique(args);
+    });
+    try {
+      const res = await webhookPost(makeWebhookReq({ event: 'unknown_ping' }, secret));
+      expect(res.status).toBe(200);
+      expect(readWarnSpy).toHaveBeenCalledWith(
+        'Could not clear webhook_token_rotated flag:',
+        expect.objectContaining({ message: 'SQLITE_BUSY: read locked' }),
+      );
+    } finally {
+      findSpy.mockRestore();
+      readWarnSpy.mockRestore();
+    }
+  });
+
+  it('still returns 200 and keeps auth enabled and pending cleared when clearing webhook_token_rotated throws during pending auto-activation', async () => {
+    const secret = await getOrCreateWebhookSecret();
+    await setWebhookAuthPending(true);
+    await setWebhookTokenRotated(true);
+    const { spools } = installSpoolman([makeSpool(1, { tag: JSON.stringify(SERIAL) })]);
+
+    const origUpsert = prisma.settings.upsert.bind(prisma.settings);
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const upsertSpy = vi.spyOn(prisma.settings, 'upsert').mockImplementation((args) => {
+      if (args.where.key === WEBHOOK_TOKEN_ROTATED_KEY) {
+        return Promise.reject(new Error('SQLITE_BUSY: database is locked')) as unknown as ReturnType<typeof prisma.settings.upsert>;
+      }
+      return origUpsert(args);
+    });
+    try {
+      const res = await webhookPost(makeWebhookReq({
+        event: 'tray_change',
+        tray_entity_id: TRAY_ENTITY,
+        tray_uuid: SERIAL,
+        name: 'Bambu PLA Basic',
+        material: 'PLA',
+      }, secret));
+      expect(res.status).toBe(200);
+      expect(await res.json()).toMatchObject({ status: 'success', matchedBy: 'spool_serial' });
+      expect(spools[0].extra.active_tray).toBe(JSON.stringify(TRAY_UNIQUE));
+      expect(warnSpy).toHaveBeenCalledWith(
+        'Could not clear webhook_token_rotated flag:',
+        expect.objectContaining({ message: 'SQLITE_BUSY: database is locked' }),
+      );
+      expect(await isWebhookAuthEnabled()).toBe(true);
+      expect(await isWebhookAuthPending()).toBe(false);
+      expect(await isWebhookTokenRotated()).toBe(true);
+    } finally {
+      upsertSpy.mockRestore();
+      warnSpy.mockRestore();
+    }
   });
 });
 

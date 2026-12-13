@@ -38,6 +38,16 @@ import { parseJsonObject } from '@/lib/url-safety';
  * }
  */
 
+async function clearRotatedFlagBestEffort(): Promise<void> {
+  try {
+    if (await isWebhookTokenRotated()) {
+      await setWebhookTokenRotated(false);
+    }
+  } catch (err) {
+    console.warn('Could not clear webhook_token_rotated flag:', err);
+  }
+}
+
 export async function POST(request: NextRequest) {
   try {
     // Webhook authentication: only enforce once token-carrying automations have
@@ -54,9 +64,7 @@ export async function POST(request: NextRequest) {
         }
         // Clear any pending token-rotation reminder once HA authenticates with the
         // current secret (e.g. external-mode or manual-restart users who updated secrets.yaml).
-        if (await isWebhookTokenRotated()) {
-          await setWebhookTokenRotated(false);
-        }
+        await clearRotatedFlagBestEffort();
       }
     } else if (await isWebhookAuthPending()) {
       // Add-on auto-configure defers auth enforcement until Home Assistant restarts.
@@ -67,9 +75,7 @@ export async function POST(request: NextRequest) {
       if (configuredSecret && tokensMatch(provided, configuredSecret)) {
         await enableWebhookAuth();
         await setWebhookAuthPending(false);
-        if (await isWebhookTokenRotated()) {
-          await setWebhookTokenRotated(false);
-        }
+        await clearRotatedFlagBestEffort();
       }
     }
 
