@@ -273,6 +273,7 @@ export default function LogsPage() {
       case 'usage_attention':
       case 'runout_warning':
       case 'high_humidity_alert':
+      case 'low_filament_alert':
         return 'destructive';
       case 'spool_change':
       case 'spool_assign':
@@ -284,13 +285,21 @@ export default function LogsPage() {
       case 'spool_measured':
       case 'spool_dried':
       case 'ams_drying':
+      case 'virtual_printer_created':
+      case 'automation_created':
+      case 'alert_resolved':
+      case 'alerts_cleared':
+      case 'ha_cleanup':
         return 'secondary';
       case 'spool_unassign':
+      case 'virtual_printer_deleted':
         return 'outline';
       case 'tray_change_detected':
       case 'tray_empty_detected':
+      case 'tray_change_ignored':
         return 'secondary';
       case 'tag_stored':
+      case 'tag_linked':
         return 'outline';
       case 'connection':
         return 'secondary';
@@ -327,14 +336,31 @@ export default function LogsPage() {
         return 'Creality Sync';
       case 'high_humidity_alert':
         return 'High Humidity';
+      case 'low_filament_alert':
+        return 'Low Filament';
+      case 'alert_resolved':
+        return 'Alert Resolved';
+      case 'alerts_cleared':
+        return 'Alerts Cleared';
       case 'runout_warning':
         return 'Runout Warning';
       case 'tray_change_detected':
         return 'Tray Change';
       case 'tray_empty_detected':
         return 'Empty Tray';
+      case 'tray_change_ignored':
+        return 'Tray Ignored';
       case 'tag_stored':
         return 'Tag Stored';
+      case 'tag_linked':
+        return 'Tag Linked';
+      case 'virtual_printer_created':
+      case 'virtual_printer_deleted':
+        return 'Virtual Printer';
+      case 'automation_created':
+        return 'Automation';
+      case 'ha_cleanup':
+        return 'HA Cleanup';
       case 'usage_attention':
         return 'Check Usage';
       case 'print_started':

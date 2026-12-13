@@ -346,6 +346,7 @@ export function QRCodeGenerator({ spools, directAccessPort, qrBaseUrl }: QRCodeG
               placeholder="Search spools by name, vendor, material, or ID..."
               value={searchValue}
               onValueChange={setSearchValue}
+              className="pr-8"
             />
             <Button
               variant="ghost"

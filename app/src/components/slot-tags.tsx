@@ -70,27 +70,29 @@ export function SlotTags({ directAccessPort, qrBaseUrl }: { directAccessPort?: n
           <div className="divide-y rounded-lg border">
             {slots.filter(s => s.printer === printer).map(slot => (
               <div key={slot.key} className="p-3 space-y-3">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="flex-1 min-w-[8rem] text-sm font-medium">{slotLabel(slot)}</span>
-                  <Button variant="outline" size="sm" onClick={() => handleCopy(slot)}>
-                    <Copy className="h-4 w-4 mr-1" />
-                    Copy link
-                  </Button>
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    aria-pressed={shownQr === slot.key}
-                    onClick={() => setShownQr(shownQr === slot.key ? null : slot.key)}
-                  >
-                    <QrCode className="h-4 w-4 mr-1" />
-                    QR
-                  </Button>
-                  {canWrite && (
-                    <Button variant="outline" size="sm" onClick={() => handleWrite(slot)} disabled={writing !== null}>
-                      {writing === slot.key ? <Loader2 className="h-4 w-4 mr-1 animate-spin" /> : <Nfc className="h-4 w-4 mr-1" />}
-                      {writing === slot.key ? 'Hold tag near phone...' : 'Write tag'}
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="min-w-0 text-sm font-medium">{slotLabel(slot)}</span>
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <Button variant="outline" size="sm" onClick={() => handleCopy(slot)}>
+                      <Copy className="h-4 w-4 mr-1" />
+                      Copy link
                     </Button>
-                  )}
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      aria-pressed={shownQr === slot.key}
+                      onClick={() => setShownQr(shownQr === slot.key ? null : slot.key)}
+                    >
+                      <QrCode className="h-4 w-4 mr-1" />
+                      QR
+                    </Button>
+                    {canWrite && (
+                      <Button variant="outline" size="sm" onClick={() => handleWrite(slot)} disabled={writing !== null}>
+                        {writing === slot.key ? <Loader2 className="h-4 w-4 mr-1 animate-spin" /> : <Nfc className="h-4 w-4 mr-1" />}
+                        {writing === slot.key ? 'Hold tag near phone...' : 'Write tag'}
+                      </Button>
+                    )}
+                  </div>
                 </div>
                 {shownQr === slot.key && (
                   <div className="flex flex-col items-center gap-2">

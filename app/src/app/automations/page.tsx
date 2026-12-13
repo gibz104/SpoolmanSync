@@ -478,8 +478,8 @@ export default function AutomationsPage() {
                       <span className="font-medium">No Printer Found</span>
                     </div>
                     <p className="text-sm text-amber-600 dark:text-amber-400 mb-3">
-                      You need to add a Bambu Lab printer before configuring automations.
-                      Go to the Settings page and click &quot;Add Printer&quot; to connect your printer via Bambu Cloud or LAN mode.
+                      You need to add a Bambu Lab or Creality printer before configuring automations.
+                      Go to the Settings page and click &quot;Add Printer&quot; to connect your printer.
                     </p>
                     <Button
                       variant="outline"
@@ -727,28 +727,27 @@ export default function AutomationsPage() {
               {automationData.secretsYaml && (
                 <Card>
                   <CardHeader>
-                    <CardTitle className="flex items-center justify-between">
+                    <CardTitle className="flex flex-wrap items-center justify-between gap-2">
                       <span>secrets.yaml</span>
-                      <Badge variant="secondary">!secret</Badge>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <Badge variant="secondary">!secret</Badge>
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          onClick={() => copyToClipboard(automationData.secretsYaml!, 'secrets')}
+                        >
+                          {copiedSecrets ? 'Copied!' : 'Copy'}
+                        </Button>
+                      </div>
                     </CardTitle>
                     <CardDescription>
                       Add this to your Home Assistant <code>secrets.yaml</code> file
                     </CardDescription>
                   </CardHeader>
                   <CardContent className="space-y-4">
-                    <div className="relative">
-                      <pre className="p-4 bg-muted rounded-lg overflow-x-auto text-xs max-h-96">
-                        {automationData.secretsYaml}
-                      </pre>
-                      <Button
-                        size="sm"
-                        variant="secondary"
-                        className="absolute top-2 right-2"
-                        onClick={() => copyToClipboard(automationData.secretsYaml!, 'secrets')}
-                      >
-                        {copiedSecrets ? 'Copied!' : 'Copy'}
-                      </Button>
-                    </div>
+                    <pre className="p-4 bg-muted rounded-lg overflow-x-auto text-xs max-h-96">
+                      {automationData.secretsYaml}
+                    </pre>
                   </CardContent>
                 </Card>
               )}
@@ -756,56 +755,54 @@ export default function AutomationsPage() {
               {/* Configuration.yaml Card */}
               <Card>
                 <CardHeader>
-                  <CardTitle className="flex items-center justify-between">
+                  <CardTitle className="flex flex-wrap items-center justify-between gap-2">
                     <span>configuration.yaml</span>
-                    <Badge>{automationData.printerCount} printer(s)</Badge>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <Badge>{automationData.printerCount} printer(s)</Badge>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() => copyToClipboard(automationData.configurationYaml, 'config')}
+                      >
+                        {copiedConfig ? 'Copied!' : 'Copy'}
+                      </Button>
+                    </div>
                   </CardTitle>
                   <CardDescription>
                     Add this to your Home Assistant <code>configuration.yaml</code> file
                   </CardDescription>
                 </CardHeader>
                 <CardContent className="space-y-4">
-                  <div className="relative">
-                    <pre className="p-4 bg-muted rounded-lg overflow-x-auto text-xs max-h-96">
-                      {automationData.configurationYaml}
-                    </pre>
-                    <Button
-                      size="sm"
-                      variant="secondary"
-                      className="absolute top-2 right-2"
-                      onClick={() => copyToClipboard(automationData.configurationYaml, 'config')}
-                    >
-                      {copiedConfig ? 'Copied!' : 'Copy'}
-                    </Button>
-                  </div>
+                  <pre className="p-4 bg-muted rounded-lg overflow-x-auto text-xs max-h-96">
+                    {automationData.configurationYaml}
+                  </pre>
                 </CardContent>
               </Card>
 
               {/* Automations.yaml Card */}
               <Card>
                 <CardHeader>
-                  <CardTitle className="flex items-center justify-between">
+                  <CardTitle className="flex flex-wrap items-center justify-between gap-2">
                     <span>automations.yaml</span>
-                    <Badge>{automationData.trayCount} trays</Badge>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <Badge>{automationData.trayCount} trays</Badge>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() => copyToClipboard(automationData.automationsYaml, 'automations')}
+                      >
+                        {copiedAutomations ? 'Copied!' : 'Copy'}
+                      </Button>
+                    </div>
                   </CardTitle>
                   <CardDescription>
                     Add this to your Home Assistant <code>automations.yaml</code> file
                   </CardDescription>
                 </CardHeader>
                 <CardContent className="space-y-4">
-                  <div className="relative">
-                    <pre className="p-4 bg-muted rounded-lg overflow-x-auto text-xs max-h-96">
-                      {automationData.automationsYaml}
-                    </pre>
-                    <Button
-                      size="sm"
-                      variant="secondary"
-                      className="absolute top-2 right-2"
-                      onClick={() => copyToClipboard(automationData.automationsYaml, 'automations')}
-                    >
-                      {copiedAutomations ? 'Copied!' : 'Copy'}
-                    </Button>
-                  </div>
+                  <pre className="p-4 bg-muted rounded-lg overflow-x-auto text-xs max-h-96">
+                    {automationData.automationsYaml}
+                  </pre>
                 </CardContent>
               </Card>
 

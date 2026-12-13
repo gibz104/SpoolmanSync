@@ -179,7 +179,7 @@ export function QRScanner({ onScan, onError }: QRScannerProps) {
     <div className="space-y-4">
       {camerasLoaded && cameras.length > 1 && (
         <div className="flex items-center gap-2">
-          <label htmlFor="camera-select" className="text-sm font-medium">
+          <label htmlFor="camera-select" className="text-sm font-medium shrink-0">
             Camera:
           </label>
           <select
@@ -187,7 +187,7 @@ export function QRScanner({ onScan, onError }: QRScannerProps) {
             value={selectedCamera}
             onChange={(e) => setSelectedCamera(e.target.value)}
             disabled={isScanning || isStarting}
-            className="flex h-10 rounded-md border border-input bg-background px-3 py-2 text-sm"
+            className="flex h-10 flex-1 min-w-0 rounded-md border border-input bg-background px-3 py-2 text-sm"
           >
             {cameras.map((camera) => (
               <option key={camera.id} value={camera.id}>
