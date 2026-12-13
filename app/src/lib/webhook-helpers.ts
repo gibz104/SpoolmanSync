@@ -107,7 +107,25 @@ export function classifyTrayState(name: string | null | undefined): 'transient' 
 export function isActivePrintState(state: string | null | undefined): boolean {
   const normalized = (state ?? '').toString().trim().toLowerCase();
 
-  if (!normalized || ['idle', 'finished', 'completed', 'complete', 'offline', 'off', 'none', 'unknown', 'unavailable'].includes(normalized)) {
+  if (
+    !normalized ||
+    [
+      'idle',
+      'finish',
+      'finished',
+      'completed',
+      'complete',
+      'failed',
+      'stopped',
+      'cancelled',
+      'canceled',
+      'offline',
+      'off',
+      'none',
+      'unknown',
+      'unavailable',
+    ].includes(normalized)
+  ) {
     return false;
   }
 

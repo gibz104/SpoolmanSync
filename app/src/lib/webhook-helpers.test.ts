@@ -84,7 +84,31 @@ describe('isValidTrayUuid', () => {
 
 describe('isActivePrintState', () => {
   it('treats terminal/unknown states as inactive', () => {
-    for (const state of [undefined, null, '', 'idle', 'finished', 'completed', 'complete', 'offline', 'off', 'none', 'unknown', 'unavailable']) {
+    for (const state of [
+      undefined,
+      null,
+      '',
+      'idle',
+      'finish',
+      'finished',
+      'completed',
+      'complete',
+      'failed',
+      'stopped',
+      'cancelled',
+      'canceled',
+      'offline',
+      'off',
+      'none',
+      'unknown',
+      'unavailable',
+    ]) {
+      expect(isActivePrintState(state)).toBe(false);
+    }
+  });
+
+  it('treats Bambu and Creality post-print states as inactive regardless of case/whitespace', () => {
+    for (const state of ['finish', 'FINISH', ' failed ', 'stopped', 'cancelled', 'canceled']) {
       expect(isActivePrintState(state)).toBe(false);
     }
   });

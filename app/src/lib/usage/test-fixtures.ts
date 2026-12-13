@@ -22,7 +22,7 @@ const dbFile = join(mkdtempSync(join(tmpdir(), 'spoolmansync-usage-')), 'test.db
   db.close();
 }
 process.env.DATABASE_URL = `file:${dbFile}`;
-delete (globalThis as { prisma?: unknown }).prisma;
+(globalThis as { __spoolmansync?: Map<string, unknown> }).__spoolmansync?.delete('prisma');
 
 /**
  * Home Assistant's state machine, as far as the tracker can see it:

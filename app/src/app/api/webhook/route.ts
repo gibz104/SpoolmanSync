@@ -10,6 +10,8 @@ import {
   enableWebhookAuth,
   isWebhookAuthPending,
   setWebhookAuthPending,
+  isWebhookTokenRotated,
+  setWebhookTokenRotated,
   tokensMatch,
   WEBHOOK_TOKEN_HEADER,
 } from '@/lib/webhook-secret';
@@ -50,6 +52,11 @@ export async function POST(request: NextRequest) {
         if (!tokensMatch(provided, configuredSecret)) {
           return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
         }
+        // Clear any pending token-rotation reminder once HA authenticates with the
+        // current secret (e.g. external-mode or manual-restart users who updated secrets.yaml).
+        if (await isWebhookTokenRotated()) {
+          await setWebhookTokenRotated(false);
+        }
       }
     } else if (await isWebhookAuthPending()) {
       // Add-on auto-configure defers auth enforcement until Home Assistant restarts.
@@ -60,6 +67,9 @@ export async function POST(request: NextRequest) {
       if (configuredSecret && tokensMatch(provided, configuredSecret)) {
         await enableWebhookAuth();
         await setWebhookAuthPending(false);
+        if (await isWebhookTokenRotated()) {
+          await setWebhookTokenRotated(false);
+        }
       }
     }
 

@@ -155,7 +155,7 @@ describe('applying an AMS estimate', () => {
     expect(updateSpool).not.toHaveBeenCalled();
   });
 
-  it.each(['running', 'printing', 'prepare', 'pause'])(
+  it.each(['running', 'printing', 'paused', 'prepare', 'pause'])(
     'returns 409 when the printer is actively printing (state=%s)',
     async (printerState) => {
       discoverTray({}, printerState);
@@ -169,10 +169,13 @@ describe('applying an AMS estimate', () => {
     },
   );
 
-  it.each(['idle', 'finished'])('allows applying AMS estimate when printer state is %s', async (printerState) => {
-    discoverTray({}, printerState);
-    const response = await post();
-    expect(response.status).toBe(200);
-    expect(updateSpool).toHaveBeenCalledExactlyOnceWith(7, { remaining_weight: 165 });
-  });
+  it.each(['idle', 'finish', 'finished', 'failed', 'stopped', 'cancelled', 'canceled'])(
+    'allows applying AMS estimate when printer state is %s',
+    async (printerState) => {
+      discoverTray({}, printerState);
+      const response = await post();
+      expect(response.status).toBe(200);
+      expect(updateSpool).toHaveBeenCalledExactlyOnceWith(7, { remaining_weight: 165 });
+    },
+  );
 });

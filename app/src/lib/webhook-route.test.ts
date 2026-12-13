@@ -6,9 +6,11 @@ import type { HAPrinter } from './api/homeassistant';
 import type { Spool } from './api/spoolman';
 import { spoolEvents, SPOOL_UPDATED, type SpoolUpdateEvent } from './events';
 import {
+  enableWebhookAuth,
   getOrCreateWebhookSecret,
   isWebhookAuthEnabled,
   isWebhookAuthPending,
+  isWebhookTokenRotated,
   setWebhookAuthPending,
   setWebhookTokenRotated,
   WEBHOOK_TOKEN_HEADER,
@@ -250,6 +252,54 @@ describe('POST /api/webhook M5 pending auth auto-activation', () => {
     // Subsequent requests with valid token continue to succeed.
     const postActivateValid = await webhookPost(makeWebhookReq({ event: 'unknown_ping' }, secret));
     expect(postActivateValid.status).toBe(200);
+  });
+
+  it('clears webhook_token_rotated once an authenticated webhook matches when auth is enabled', async () => {
+    const secret = await getOrCreateWebhookSecret();
+    await enableWebhookAuth();
+    await setWebhookTokenRotated(true);
+    installSpoolman([makeSpool(1)]);
+
+    // Missing or mismatched token must be rejected without clearing the rotation flag.
+    const missingRes = await webhookPost(makeWebhookReq({ event: 'unknown_ping' }));
+    expect(missingRes.status).toBe(401);
+    expect(await isWebhookTokenRotated()).toBe(true);
+
+    const wrongRes = await webhookPost(makeWebhookReq({ event: 'unknown_ping' }, 'stale-secret'));
+    expect(wrongRes.status).toBe(401);
+    expect(await isWebhookTokenRotated()).toBe(true);
+
+    // Matching token succeeds and clears webhook_token_rotated.
+    const validRes = await webhookPost(makeWebhookReq({ event: 'unknown_ping' }, secret));
+    expect(validRes.status).toBe(200);
+    expect(await isWebhookTokenRotated()).toBe(false);
+    expect((await (await settingsGet()).json()).webhookTokenRotated).toBe(false);
+  });
+
+  it('clears webhook_token_rotated when pending auth auto-activates on a matching token', async () => {
+    const secret = await getOrCreateWebhookSecret();
+    await setWebhookAuthPending(true);
+    await setWebhookTokenRotated(true);
+    installSpoolman([makeSpool(1)]);
+
+    // Pre-restart tokenless or mismatched requests keep pending and rotated flags intact.
+    const preRestartRes = await webhookPost(makeWebhookReq({ event: 'unknown_ping' }));
+    expect(preRestartRes.status).toBe(200);
+    expect(await isWebhookAuthPending()).toBe(true);
+    expect(await isWebhookTokenRotated()).toBe(true);
+
+    const wrongTokenRes = await webhookPost(makeWebhookReq({ event: 'unknown_ping' }, 'stale-secret'));
+    expect(wrongTokenRes.status).toBe(200);
+    expect(await isWebhookAuthPending()).toBe(true);
+    expect(await isWebhookTokenRotated()).toBe(true);
+
+    // First matching token enables auth, clears pending, and clears webhook_token_rotated.
+    const validRes = await webhookPost(makeWebhookReq({ event: 'unknown_ping' }, secret));
+    expect(validRes.status).toBe(200);
+    expect(await isWebhookAuthEnabled()).toBe(true);
+    expect(await isWebhookAuthPending()).toBe(false);
+    expect(await isWebhookTokenRotated()).toBe(false);
+    expect((await (await settingsGet()).json()).webhookTokenRotated).toBe(false);
   });
 });
 
