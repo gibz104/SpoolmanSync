@@ -1227,8 +1227,9 @@ describe('Dual-nozzle H2D', () => {
 });
 
 describe('H3C with an AMS 3H', () => {
-  // ha-bambulab names no AMS 3H tray in print_weight's attributes (as of 2.4),
-  // so a print from one is billed by which tray fed when, never by a split.
+  // Newer ha-bambulab (seen with 3.0.0) names AMS 3H trays in print_weight's
+  // attributes as "AMS 3H Tray 7"; older versions name none, and a print from
+  // one is then billed by which tray fed when.
   const H3C = {
     status: 'sensor.h3c_print_status',
     progress: 'sensor.h3c_print_progress',
@@ -1295,6 +1296,21 @@ describe('H3C with an AMS 3H', () => {
 
   it('bills a failed print for what each tray fed', async () => {
     await h3cPrint({}, [[0, 9], [20, 7]], 'failed', 60);
+    expect(spoolman.used(59)).toBe(10);
+    expect(spoolman.used(57)).toBe(20);
+  });
+
+  it('settles a finished multi-colour print to the slicer\'s AMS 3H split', async () => {
+    // Many colour changes: which tray happened to be active at each progress
+    // step says little about how much each one fed.
+    await h3cPrint({ 'AMS 3H Tray 7': 6.4, 'AMS 3H Tray 9': 43.6 }, [[0, 9], [50, 7], [60, 9], [90, 7]]);
+    expect(spoolman.used(57)).toBeCloseTo(6.4, 5);
+    expect(spoolman.used(59)).toBeCloseTo(43.6, 5);
+    expect(await attention()).toBe('');
+  });
+
+  it('still bills a failed print from an AMS 3H for what each tray fed', async () => {
+    await h3cPrint({ 'AMS 3H Tray 7': 6.4, 'AMS 3H Tray 9': 43.6 }, [[0, 9], [20, 7]], 'failed', 60);
     expect(spoolman.used(59)).toBe(10);
     expect(spoolman.used(57)).toBe(20);
   });
