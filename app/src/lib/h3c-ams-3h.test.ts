@@ -245,7 +245,7 @@ describe('AMS 3H discovery', () => {
 });
 
 describe('watchFor / AMS 3H slicer names', () => {
-  it('gives AMS 3H trays no slicer name, as ha-bambulab names none', () => {
+  it('names AMS 3H trays as ha-bambulab does in print_weight ("AMS 3H Tray 7")', () => {
     const printer: HAPrinter = {
       brand: 'bambu_lab',
       entity_id: 'sensor.h3c_print_status',
@@ -268,7 +268,9 @@ describe('watchFor / AMS 3H slicer names', () => {
     const watch = watchFor(printer)!;
     expect(watch.trays.map(t => t.label)).toEqual(['AMS 3H Tray 1', 'AMS 3H Tray 2', 'AMS 3H Tray 3', 'AMS 3H Tray 9']);
     expect(watch.trays.map(t => t.key)).toEqual([1, 2, 3, 9].map(n => `H3C_${SERIAL}_AMS_${AMS_SERIAL}_tray_${n}`));
-    expect(watch.slicerNames).toEqual({});
+    expect(watch.slicerNames).toEqual(Object.fromEntries(
+      [1, 2, 3, 9].map(n => [`AMS 3H Tray ${n}`, `H3C_${SERIAL}_AMS_${AMS_SERIAL}_tray_${n}`]),
+    ));
   });
 
   it('keeps the normal AMS and AMS HT slicer names for other units', () => {

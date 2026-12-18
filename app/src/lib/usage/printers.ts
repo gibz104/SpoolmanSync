@@ -2,7 +2,7 @@
  * Which Home Assistant entities the usage tracker reads for each printer, built
  * from the same discovery the dashboard uses.
  */
-import type { HAPrinter } from '@/lib/api/homeassistant';
+import { AMS_3H_NAME, AMS_3H_NUMBER, AMS_3P_NAME, AMS_3P_NUMBER, type HAPrinter } from '@/lib/api/homeassistant';
 
 export type Brand = 'bambu_lab' | 'creality';
 
@@ -69,10 +69,14 @@ export function watchFor(printer: HAPrinter): PrinterWatch | null {
       amsTrayKeys.push(key);
       trays.push({ key, entityId: tray.entity_id, label: `${ams.name} ${printer.brand === 'creality' ? 'Slot' : 'Tray'} ${tray.tray_number}`, external: false });
       // ha-bambulab names the trays of AMS 1-4 and each AMS HT in print_weight's
-      // attributes, but not an AMS 3H's (as of 2.4): with no split to settle
-      // to, a print from one is billed by which tray fed when.
+      // attributes, and newer versions (seen with 3.0.0) a rack AMS's too
+      // ("AMS 3H Tray 7", from its flat slot range; a printer has one). Older
+      // versions name no rack AMS tray: with no split to settle to, a print
+      // from one is billed by which tray fed when.
       if (ams.ams_number >= 128) name(`AMS HT ${ams.ams_number - 127}`, key);
       else if (ams.ams_number <= 4) name(`AMS ${ams.ams_number} Tray ${tray.tray_number}`, key);
+      else if (ams.ams_number === AMS_3H_NUMBER) name(`${AMS_3H_NAME} Tray ${tray.tray_number}`, key);
+      else if (ams.ams_number === AMS_3P_NUMBER) name(`${AMS_3P_NAME} Tray ${tray.tray_number}`, key);
     }
     const dryingIds = [
       ...new Set([
