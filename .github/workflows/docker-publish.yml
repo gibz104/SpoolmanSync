@@ -1,6 +1,7 @@
 name: Build and Publish Docker Images
 
 on:
+  workflow_dispatch:
   push:
     branches:
       - main
@@ -14,6 +15,10 @@ on:
 
 permissions:
   contents: read
+
+concurrency:
+  group: docker-images
+  cancel-in-progress: true
 
 # Each image is built by Docker's reusable workflow, which builds every platform
 # natively on its own runner (arm64 on an Arm runner rather than under QEMU),
@@ -43,6 +48,7 @@ jobs:
           echo "Versions match tag v$TAG_VERSION: $APP_VERSION"
 
   # Main app image (multi-arch: amd64 + arm64)
+  # Docker Hub credentials and images are available only in the upstream repository.
   app:
     needs: check-version
     uses: docker/github-builder/.github/workflows/build.yml@v1
@@ -61,7 +67,7 @@ jobs:
       set-meta-labels: true
       meta-images: |
         ghcr.io/${{ github.repository_owner }}/spoolmansync
-        docker.io/gibz104/spoolmansync
+        ${{ github.repository == 'gibz104/SpoolmanSync' && 'docker.io/gibz104/spoolmansync' || '' }}
       meta-tags: |
         # Set latest tag for main branch and version tags
         type=raw,value=latest,enable={{is_default_branch}}
@@ -75,13 +81,16 @@ jobs:
         # Names a pull request's build, which is never pushed
         type=ref,event=pr
     secrets:
+      # Reusable workflow calls cannot have conditional steps. Append Docker Hub
+      # credentials only upstream; forks need only the GHCR credentials. The same
+      # conditional is used for the other images below.
       registry-auths: |
         - registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-        - registry: docker.io
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
+        ${{ github.repository == 'gibz104/SpoolmanSync' && format('- registry: docker.io
+          username: {0}
+          password: {1}', secrets.DOCKERHUB_USERNAME, secrets.DOCKERHUB_TOKEN) || '' }}
 
   # Home Assistant image (multi-arch: amd64 + arm64)
   homeassistant:
@@ -102,7 +111,7 @@ jobs:
       set-meta-labels: true
       meta-images: |
         ghcr.io/${{ github.repository_owner }}/spoolmansync-homeassistant
-        docker.io/gibz104/spoolmansync-homeassistant
+        ${{ github.repository == 'gibz104/SpoolmanSync' && 'docker.io/gibz104/spoolmansync-homeassistant' || '' }}
       meta-tags: |
         type=raw,value=latest,enable={{is_default_branch}}
         type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
@@ -115,9 +124,9 @@ jobs:
         - registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-        - registry: docker.io
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
+        ${{ github.repository == 'gibz104/SpoolmanSync' && format('- registry: docker.io
+          username: {0}
+          password: {1}', secrets.DOCKERHUB_USERNAME, secrets.DOCKERHUB_TOKEN) || '' }}
 
   # HA add-on image (multi-arch: amd64 + arm64)
   # Context is repo root since Dockerfile needs both app/ and spoolmansync-ha-addon/rootfs/
@@ -140,7 +149,7 @@ jobs:
       set-meta-labels: true
       meta-images: |
         ghcr.io/${{ github.repository_owner }}/spoolmansync-addon
-        docker.io/gibz104/spoolmansync-addon
+        ${{ github.repository == 'gibz104/SpoolmanSync' && 'docker.io/gibz104/spoolmansync-addon' || '' }}
       meta-tags: |
         type=raw,value=latest,enable={{is_default_branch}}
         type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
@@ -153,6 +162,6 @@ jobs:
         - registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-        - registry: docker.io
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
+        ${{ github.repository == 'gibz104/SpoolmanSync' && format('- registry: docker.io
+          username: {0}
+          password: {1}', secrets.DOCKERHUB_USERNAME, secrets.DOCKERHUB_TOKEN) || '' }}
