@@ -101,12 +101,20 @@ interface RecordedPatch {
  */
 function installSpoolman(
   initialSpools: Spool[],
-  options: { version?: string; failFields?: boolean } = {},
+  options: { version?: string; failFields?: boolean; failOnce?: 'filament' | 'filament_response' | 'spool' | 'spool_response' | 'assignment' } = {},
 ) {
   const version = options.version ?? '0.27.1';
+  let failOnce = options.failOnce;
+  const fail = (operation: typeof failOnce) => {
+    if (failOnce !== operation) return false;
+    failOnce = undefined;
+    return true;
+  };
   const isLegacyFullExtra = version.startsWith('0.21.');
   const spools = structuredClone(initialSpools);
   const patches: RecordedPatch[] = [];
+  const filaments = initialSpools.map(s => structuredClone(s.filament));
+  const creations: Record<string, unknown>[] = [];
   const fields: Array<{ key: string; name: string; field_type: string }> = [
     { key: 'active_tray', name: 'Active Tray', field_type: 'text' },
     { key: 'tag', name: 'Tag', field_type: 'text' },
@@ -135,6 +143,9 @@ function installSpoolman(
 
       if (method === 'PATCH') {
         const body = JSON.parse(String(opts.body || '{}')) as Record<string, unknown>;
+        if ((body.extra as Record<string, unknown> | undefined)?.active_tray && fail('assignment')) {
+          return new Response('Unavailable', { status: 503 });
+        }
         patches.push({ id, body });
         if (body.extra && typeof body.extra === 'object') {
           const incoming = body.extra as Record<string, string | null>;
@@ -161,14 +172,40 @@ function installSpoolman(
       return json(structuredClone(spool));
     }
 
+    if (url.endsWith('/filament')) {
+      if (method === 'POST') {
+        const body = JSON.parse(String(opts.body));
+        if (fail('filament')) return new Response('Unavailable', { status: 503 });
+        const filament = { ...makeSpool(99).filament, vendor: null, color_hex: null, ...body, id: 200 + filaments.length };
+        filaments.push(filament);
+        if (fail('filament_response')) throw new TypeError('fetch failed');
+        return json(filament);
+      }
+      return json(filaments);
+    }
+
     if (/\/spool(\?.*)?$/.test(url)) {
-      return json(structuredClone(spools));
+      if (method === 'POST') {
+        const body = JSON.parse(String(opts.body));
+        if (fail('spool')) return new Response('Unavailable', { status: 503 });
+        creations.push(body);
+        const filament = filaments.find(f => f.id === body.filament_id)!;
+        const spool = makeSpool(100 + spools.length, body.extra, {
+          filament, initial_weight: body.initial_weight,
+          remaining_weight: body.remaining_weight ?? body.initial_weight,
+          used_weight: body.initial_weight - (body.remaining_weight ?? body.initial_weight),
+        });
+        spools.push(spool);
+        if (fail('spool_response')) throw new TypeError('fetch failed');
+        return json(spool);
+      }
+      return json(structuredClone(url.includes('allow_archived=true') ? spools : spools.filter(s => !s.archived)));
     }
 
     return new Response('Not Found', { status: 404 });
   }));
 
-  return { spools, patches };
+  return { spools, patches, filaments, creations };
 }
 
 function makeWebhookReq(body: Record<string, unknown>, token?: string): NextRequest {
@@ -473,6 +510,178 @@ describe('POST /api/webhook M3a idempotent RFID auto-match', () => {
     expect(spools.find((s) => s.id === 1)?.extra.active_tray).toBe(JSON.stringify(TRAY_UNIQUE));
     expect(spools.find((s) => s.id === 2)?.extra.active_tray).toBeUndefined();
     expect(spools.find((s) => s.id === 3)?.extra.active_tray).toBeUndefined();
+  });
+});
+
+describe('automatic RFID spool creation', () => {
+  const report = (overrides = {}) => webhookPost(makeWebhookReq({
+    event: 'tray_change', tray_entity_id: TRAY_ENTITY, tray_uuid: SERIAL,
+    name: 'Bambu PLA Basic', material: 'PLA', ...overrides,
+  }));
+  const enable = () => settingsPost(makeJsonReq('http://localhost/api/settings', 'POST', {
+    type: 'auto_create_rfid_spools', enabled: true,
+  }));
+  function live(attributes: Record<string, unknown> = {}) {
+    return makeHaClient({ getState: vi.fn(async () => ({
+      entity_id: TRAY_ENTITY, state: 'Bambu PLA Basic',
+      attributes: { name: 'Bambu PLA Basic', tray_uuid: SERIAL, type: 'PLA',
+        color: '#112233ff', remain_enabled: true, remaining_weight_g: 325, ...attributes },
+    })) });
+  }
+
+  it('defaults off and persists the opt-in in both settings modes', async () => {
+    const { creations } = installSpoolman([]);
+    expect((await (await settingsGet()).json()).autoCreateRfidSpools).toBe(false);
+    expect((await report()).status).toBe(200);
+    expect(creations).toHaveLength(0);
+    expect((await enable()).status).toBe(200);
+    expect((await (await settingsGet()).json()).autoCreateRfidSpools).toBe(true);
+    isAddonMode.mockReturnValue(true);
+    expect((await (await settingsGet()).json()).autoCreateRfidSpools).toBe(true);
+  });
+
+  it('creates once with the AMS color and grams, then preserves the tracked weight', async () => {
+    await enable();
+    fromConnection.mockResolvedValue(live());
+    const { spools, filaments, creations } = installSpoolman([]);
+    const results = await Promise.all([report(), report()]);
+    expect(results.every(r => r.status === 200)).toBe(true);
+    expect(creations).toHaveLength(1);
+    expect(filaments).toHaveLength(1);
+    expect(spools[0]).toMatchObject({ remaining_weight: 325,
+      filament: { name: 'Bambu PLA Basic', material: 'PLA', color_hex: '112233' },
+      extra: { tag: JSON.stringify(SERIAL), active_tray: JSON.stringify(TRAY_UNIQUE) },
+    });
+    spools[0].remaining_weight = 300;
+    fromConnection.mockResolvedValue(live({ remaining_weight_g: 500 }));
+    expect(await (await report()).json()).toMatchObject({ status: 'unchanged' });
+    expect(spools[0].remaining_weight).toBe(300);
+    expect(creations).toHaveLength(1);
+  });
+
+  it.each([
+    [{ remaining_weight_g: undefined, remain: 25 }, 250],
+    [{ remaining_weight_g: undefined, remain_enabled: false }, 1000],
+    [{ remaining_weight_g: 0 }, 0],
+  ])('handles missing or zero gram estimates (%j)', async (attributes, expected) => {
+    await enable();
+    fromConnection.mockResolvedValue(live(attributes));
+    const { spools } = installSpoolman([]);
+    expect((await report()).status).toBe(200);
+    expect(spools[0].remaining_weight).toBe(expected);
+  });
+
+  it('reassigns an existing RFID spool from another tray without changing its weight or filament', async () => {
+    await enable();
+    fromConnection.mockResolvedValue(live({ remaining_weight_g: 50, color: '#ffee00' }));
+    const old = makeSpool(1, { tag: JSON.stringify(SERIAL.toLowerCase()), active_tray: JSON.stringify('other-tray') }, {
+      remaining_weight: 850,
+    });
+    const { spools, filaments, creations } = installSpoolman([old]);
+    expect(await (await report()).json()).toMatchObject({ status: 'success', matchedBy: 'spool_serial' });
+    expect(creations).toHaveLength(0);
+    expect(filaments).toEqual([old.filament]);
+    expect(spools).toEqual([{ ...old, extra: { ...old.extra, active_tray: JSON.stringify(TRAY_UNIQUE) } }]);
+  });
+
+  it('reuses a matching filament and replaces the assignment of a different tagged spool', async () => {
+    await enable();
+    fromConnection.mockResolvedValue(live());
+    const old = makeSpool(1, { tag: JSON.stringify('FADE'), active_tray: JSON.stringify(TRAY_UNIQUE) });
+    old.filament.name = 'Bambu PLA Basic';
+    old.filament.weight = 500;
+    const { spools, filaments } = installSpoolman([old]);
+    expect(await (await report()).json()).toMatchObject({ status: 'success', created: true });
+    expect(filaments).toHaveLength(1);
+    expect(spools[0].extra.active_tray).toBeUndefined();
+    expect(spools[1]).toMatchObject({ initial_weight: 500, remaining_weight: 325,
+      extra: { tag: JSON.stringify(SERIAL), active_tray: JSON.stringify(TRAY_UNIQUE) },
+    });
+  });
+
+  it('ignores missing and stale serials even while creation is enabled', async () => {
+    await enable();
+    fromConnection.mockResolvedValue(live({ tray_uuid: 'FADE' }));
+    const { creations } = installSpoolman([]);
+    expect((await report({ tray_uuid: '00000000' })).status).toBe(200);
+    expect(await (await report()).json()).toMatchObject({ status: 'ignored', reason: 'phantom_serial' });
+    expect(creations).toHaveLength(0);
+  });
+
+  it.each(['filament', 'filament_response', 'spool', 'spool_response', 'assignment'] as const)(
+    'recovers from a failed %s without duplicating the filament or spool', async (failOnce) => {
+      await enable();
+      fromConnection.mockResolvedValue(live());
+      const { spools, filaments, creations } = installSpoolman([], { failOnce });
+      expect((await report()).status).toBe(500);
+      expect((await report()).status).toBe(200);
+      expect(creations).toHaveLength(1);
+      expect(filaments).toHaveLength(1);
+      expect(spools).toHaveLength(1);
+      expect(spools[0]).toMatchObject({ remaining_weight: 325,
+        extra: { tag: JSON.stringify(SERIAL), active_tray: JSON.stringify(TRAY_UNIQUE) },
+      });
+    },
+  );
+
+  it('requires live Home Assistant confirmation and can recover after it becomes available', async () => {
+    await enable();
+    const { creations } = installSpoolman([]);
+    fromConnection.mockResolvedValue(null);
+    expect((await report()).status).toBe(200);
+    fromConnection.mockResolvedValue(makeHaClient({ getState: vi.fn(async () => { throw new Error('HA unreachable'); }) }));
+    expect((await report()).status).toBe(500);
+    fromConnection.mockResolvedValue(makeHaClient({ getState: vi.fn(async () => ({
+      state: 'unavailable', attributes: { tray_uuid: SERIAL, name: 'Bambu PLA Basic' },
+    })) }));
+    expect((await report()).status).toBe(200);
+    expect(creations).toHaveLength(0);
+    fromConnection.mockResolvedValue(live());
+    expect((await report()).status).toBe(200);
+    expect(creations).toHaveLength(1);
+  });
+
+  it('omits invalid color and weight, and handles a case-insensitive serial on reinsertion', async () => {
+    await enable();
+    fromConnection.mockResolvedValue(live({ color: 'invalid', remaining_weight_g: -1, remain: 120 }));
+    const { spools, creations } = installSpoolman([]);
+    expect((await report()).status).toBe(200);
+    expect(spools[0].filament.color_hex).toBeNull();
+    expect(creations[0]).not.toHaveProperty('remaining_weight');
+    expect(spools[0].remaining_weight).toBe(1000);
+    spools[0].extra.active_tray = '';
+    expect((await report({ tray_uuid: SERIAL.toLowerCase() })).status).toBe(200);
+    expect(spools[0].extra.active_tray).toBe(JSON.stringify(TRAY_UNIQUE));
+    expect(creations).toHaveLength(1);
+  });
+
+  it('stops creating new spools after disabling the setting', async () => {
+    await enable();
+    expect((await settingsPost(makeJsonReq('http://localhost/api/settings', 'POST', {
+      type: 'auto_create_rfid_spools', enabled: false,
+    }))).status).toBe(200);
+    const { creations } = installSpoolman([]);
+    expect((await report()).status).toBe(200);
+    expect(creations).toHaveLength(0);
+  });
+
+  it('does not duplicate archived or manually assigned spools or treat a material code as a serial', async () => {
+    await enable();
+    fromConnection.mockResolvedValue(live());
+    const { creations } = installSpoolman([
+      makeSpool(1, { tag: JSON.stringify(SERIAL) }, { archived: true }),
+    ]);
+    expect((await report()).status).toBe(200);
+    expect(creations).toHaveLength(0);
+    const manual = installSpoolman([makeSpool(2, { active_tray: JSON.stringify(TRAY_UNIQUE) })]);
+    expect((await report()).status).toBe(200);
+    expect(manual.creations).toHaveLength(0);
+    const empty = installSpoolman([]);
+    fromConnection.mockResolvedValue(makeHaClient({ getTrayEntityRegistry: vi.fn(async () => new Map([
+      [TRAY_ENTITY, { uniqueId: TRAY_UNIQUE, platform: 'ha_creality_ws' }],
+    ])) }));
+    expect((await report()).status).toBe(200);
+    expect(empty.creations).toHaveLength(0);
   });
 });
 

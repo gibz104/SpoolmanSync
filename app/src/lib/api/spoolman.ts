@@ -409,6 +409,10 @@ export class SpoolmanClient {
     return this.fetch(`/spool${params}`);
   }
 
+  async createSpool(data: { filament_id: number; initial_weight: number; remaining_weight?: number; extra: Record<string, string> }): Promise<Spool> {
+    return this.fetch('/spool', { method: 'POST', body: JSON.stringify(data) });
+  }
+
   /**
    * Get a spool by ID
    */
@@ -907,6 +911,10 @@ export class SpoolmanClient {
    */
   async getFilaments(): Promise<Filament[]> {
     return this.fetch('/filament');
+  }
+
+  async createFilament(data: { name: string; material?: string; color_hex?: string; density: number; diameter: number; weight: number }): Promise<Filament> {
+    return this.fetch('/filament', { method: 'POST', body: JSON.stringify(data) });
   }
 
   /**

@@ -38,6 +38,7 @@ import {
 import { SUGGEST_SPOOLS_KEY } from '@/lib/spool-suggestions';
 import { BAMBU_WRITEBACK_KEY } from '@/lib/bambu-writeback';
 import { CREALITY_WRITEBACK_KEY } from '@/lib/creality-writeback';
+import { AUTO_CREATE_RFID_SPOOLS_KEY } from '@/lib/rfid-spools';
 import {
   PUBLISH_HA_TRAY_SENSORS_KEY,
   PUBLISHED_HA_TRAY_SENSORS_KEY,
@@ -91,6 +92,7 @@ export async function GET() {
       const neverAutoClearSetting = await prisma.settings.findUnique({ where: { key: NEVER_AUTO_CLEAR_TRAY_KEY } });
       const neverAutoClearPrintersSetting = await prisma.settings.findUnique({ where: { key: NEVER_AUTO_CLEAR_PRINTERS_KEY } });
       const emptyTrayDebounceSetting = await prisma.settings.findUnique({ where: { key: EMPTY_TRAY_DEBOUNCE_KEY } });
+      const autoCreateSpoolsSetting = await prisma.settings.findUnique({ where: { key: AUTO_CREATE_RFID_SPOOLS_KEY } });
       const ignoreColorSetting = await prisma.settings.findUnique({ where: { key: 'ignore_color_mismatch' } });
       const suggestSpoolsSetting = await prisma.settings.findUnique({ where: { key: SUGGEST_SPOOLS_KEY } });
       const neverAutoLearnSetting = await prisma.settings.findUnique({ where: { key: NEVER_AUTO_LEARN_SERIAL_KEY } });
@@ -122,6 +124,7 @@ export async function GET() {
         neverAutoClearTray: neverAutoClearSetting?.value === 'true',
         neverAutoClearPrinters: parseNeverAutoClearPrinters(neverAutoClearPrintersSetting?.value),
         emptyTrayDebounceSeconds: parseEmptyTrayDebounceSeconds(emptyTrayDebounceSetting?.value),
+        autoCreateRfidSpools: autoCreateSpoolsSetting?.value === 'true',
         ignoreColorMismatch: ignoreColorSetting?.value === 'true',
         suggestSpoolsForSerial: suggestSpoolsSetting?.value === 'true',
         neverAutoLearnSerial: neverAutoLearnSetting?.value === 'true',
@@ -322,6 +325,7 @@ export async function GET() {
     const neverAutoClearSetting = await prisma.settings.findUnique({ where: { key: NEVER_AUTO_CLEAR_TRAY_KEY } });
     const neverAutoClearPrintersSetting = await prisma.settings.findUnique({ where: { key: NEVER_AUTO_CLEAR_PRINTERS_KEY } });
     const emptyTrayDebounceSetting = await prisma.settings.findUnique({ where: { key: EMPTY_TRAY_DEBOUNCE_KEY } });
+    const autoCreateSpoolsSetting = await prisma.settings.findUnique({ where: { key: AUTO_CREATE_RFID_SPOOLS_KEY } });
     const ignoreColorSetting = await prisma.settings.findUnique({ where: { key: 'ignore_color_mismatch' } });
     const suggestSpoolsSetting = await prisma.settings.findUnique({ where: { key: SUGGEST_SPOOLS_KEY } });
     const neverAutoLearnSetting = await prisma.settings.findUnique({ where: { key: NEVER_AUTO_LEARN_SERIAL_KEY } });
@@ -349,6 +353,7 @@ export async function GET() {
       neverAutoClearTray: neverAutoClearSetting?.value === 'true',
       neverAutoClearPrinters: parseNeverAutoClearPrinters(neverAutoClearPrintersSetting?.value),
       emptyTrayDebounceSeconds: parseEmptyTrayDebounceSeconds(emptyTrayDebounceSetting?.value),
+      autoCreateRfidSpools: autoCreateSpoolsSetting?.value === 'true',
       ignoreColorMismatch: ignoreColorSetting?.value === 'true',
       suggestSpoolsForSerial: suggestSpoolsSetting?.value === 'true',
       neverAutoLearnSerial: neverAutoLearnSetting?.value === 'true',
@@ -525,6 +530,16 @@ export async function POST(request: NextRequest) {
       // recognize and migrate them instead of stranding them.
       await rememberGranularity(granularity);
       return NextResponse.json({ success: true, granularity });
+    }
+
+    if (type === AUTO_CREATE_RFID_SPOOLS_KEY) {
+      const enabled = body.enabled === true;
+      await prisma.settings.upsert({
+        where: { key: AUTO_CREATE_RFID_SPOOLS_KEY },
+        create: { key: AUTO_CREATE_RFID_SPOOLS_KEY, value: String(enabled) },
+        update: { value: String(enabled) },
+      });
+      return NextResponse.json({ success: true });
     }
 
     if (type === NEVER_AUTO_CLEAR_TRAY_KEY) {

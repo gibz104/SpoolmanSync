@@ -19,8 +19,8 @@ import { isValidTrayUuid, classifyTrayState, isActivePrintState, isPhantomSerial
 import { processGlobal } from '@/lib/process-global';
 import { trayCarriesSpoolSerial } from '@/lib/creality';
 import { applyLocationSync } from '@/lib/spool-location';
-import { assignRfidSpool } from '@/lib/rfid-spools';
 import { parseJsonObject } from '@/lib/url-safety';
+import { assignRfidSpool, findOrCreateRfidSpool, isRfidAutoCreateEnabled } from '@/lib/rfid-spools';
 import {
   NEVER_AUTO_CLEAR_TRAY_KEY,
   NEVER_AUTO_CLEAR_PRINTERS_KEY,
@@ -620,10 +620,23 @@ export async function POST(request: NextRequest) {
         // Confirmed non-phantom occupied report — cancel any pending empty-tray clear.
         cancelPendingForTray();
 
-        const matchedSpool = await client.findSpoolByTag(tray_uuid);
+        let matchedSpool = await client.findSpoolByTag(tray_uuid);
+        let created = false;
+        if (!matchedSpool && trayInfo?.platform === 'bambu_lab') {
+          if (await isRfidAutoCreateEnabled()) {
+            const result = await findOrCreateRfidSpool(client, tray_uuid, [trayUniqueId, tray_entity_id], body.color, async () => {
+              const ha = await getHaClient();
+              return ha ? ha.getState(tray_entity_id) : null;
+            });
+            if (result) {
+              matchedSpool = result.spool;
+              created = result.created;
+            }
+          }
+        }
 
         if (matchedSpool) {
-          return NextResponse.json(await assignRfidSpool(client, matchedSpool, spools, tray_entity_id, trayUniqueId, tray_uuid));
+          return NextResponse.json(await assignRfidSpool(client, matchedSpool, spools, tray_entity_id, trayUniqueId, tray_uuid, created));
         }
       } else {
         // Non-RFID / Creality occupied tray report — cancel any pending empty-tray clear.

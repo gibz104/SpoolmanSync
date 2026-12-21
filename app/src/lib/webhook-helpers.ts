@@ -37,7 +37,7 @@ export const MATERIAL_DENSITY: Record<string, number> = {
  * lookup, base material token, PA/TPU variant normalization, and hyphen-prefix
  * fallback, defaulting to PLA when unrecognized.
  */
-function resolveMaterialDensity(material?: string): number {
+export function resolveMaterialDensity(material?: string): number {
   const raw = (material || '').trim().toUpperCase();
   if (!raw) return MATERIAL_DENSITY.PLA;
   if (MATERIAL_DENSITY[raw] !== undefined) return MATERIAL_DENSITY[raw];
