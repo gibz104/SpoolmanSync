@@ -559,6 +559,18 @@ describe('automatic RFID spool creation', () => {
     expect(creations).toHaveLength(1);
   });
 
+  it('uses the catalog family name for RFID creation and falls back for unknown IDs', async () => {
+    await enable();
+    fromConnection.mockResolvedValue(live({ name: 'Printer profile', tray_info_idx: 'GFA19' }));
+    const { spools } = installSpoolman([]);
+    expect((await report()).status).toBe(200);
+    expect(spools[0].filament.name).toBe('PLA Pure');
+
+    fromConnection.mockResolvedValue(live({ name: 'Unknown profile', tray_info_idx: 'UNKNOWN', tray_uuid: 'BEEF' }));
+    expect((await report({ tray_uuid: 'BEEF' })).status).toBe(200);
+    expect(spools[1].filament.name).toBe('Unknown profile');
+  });
+
   it.each([
     [{ remaining_weight_g: undefined, remain: 25 }, 250],
     [{ remaining_weight_g: undefined, remain_enabled: false }, 1000],

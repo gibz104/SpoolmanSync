@@ -8,6 +8,7 @@ import { findVirtualDryerForKey, getVirtualPrinters } from '@/lib/virtual-printe
 import { createActivityLog } from '@/lib/activity-log';
 import { spoolEvents, SPOOL_UPDATED, type SpoolUpdateEvent } from '@/lib/events';
 import prisma from '@/lib/db';
+import { filamentName } from '@bencouture/bambu-filaments';
 
 export const AUTO_CREATE_RFID_SPOOLS_KEY = 'auto_create_rfid_spools';
 
@@ -52,7 +53,8 @@ export function findOrCreateRfidSpool(
     // A manually assigned spool may simply have never had its serial learned.
     if (manuallyAssigned) return null;
 
-    const name = attrs.name.trim().slice(0, 64);
+    const catalogName = typeof attrs.tray_info_idx === 'string' ? filamentName(attrs.tray_info_idx) : undefined;
+    const name = (catalogName || attrs.name.trim()).slice(0, 64);
     const material = typeof attrs.type === 'string' ? attrs.type.trim().slice(0, 64) : '';
     const color = normalizeHexColor(typeof attrs.color === 'string' ? attrs.color : undefined) ||
       normalizeHexColor(typeof reportedColor === 'string' ? reportedColor : undefined);
