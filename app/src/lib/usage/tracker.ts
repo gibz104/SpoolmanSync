@@ -25,6 +25,7 @@ import { spoolEvents, SPOOL_UPDATED, type SpoolUpdateEvent } from '@/lib/events'
 import { filterHiddenPrinters } from '@/lib/hidden-printers';
 import { processGlobal } from '@/lib/process-global';
 import { isValidTrayUuid } from '@/lib/webhook-helpers';
+import { scanLoadedRfidSpools } from '@/lib/rfid-spools';
 import { EntitySubscription, type EntityMap } from './entities';
 import { watchFor, watchedEntities, type PrinterWatch } from './printers';
 import { ABANDON_AFTER_MS, advance, missedPrint, plateMark, sameJob, type Ended, type Job, type Outcome, type PreviousPrint, type SessionState } from './session';
@@ -946,7 +947,11 @@ async function discoverPrinters(): Promise<HAPrinter[] | null> {
   const ha = await HomeAssistantClient.fromConnection();
   if (!ha) return null;
   const { getHiddenPrinters } = await import('@/app/api/printers/setup/route');
-  return filterHiddenPrinters(await ha.discoverPrinters(), await getHiddenPrinters()).filter(p => !p.is_virtual);
+  const printers = filterHiddenPrinters(await ha.discoverPrinters(), await getHiddenPrinters()).filter(p => !p.is_virtual);
+  // Startup, HA reconnect and periodic rediscovery already pass through here.
+  // Inventory reconciliation must not delay the usage tracker's connection.
+  void scanLoadedRfidSpools({ ha, printers }).catch(err => console.warn('[RFID] Could not scan loaded spools:', err));
+  return printers;
 }
 
 const tracker = () => processGlobal('usage-tracker', () => ({ instance: null as UsageTracker | null }));

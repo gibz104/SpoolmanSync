@@ -14,6 +14,7 @@ import { isTrayWritebackEligible } from '@/lib/bambu-writeback';
 import { isCrealityTrayWritebackEligible } from '@/lib/creality-writeback';
 import { evaluateUnitMoisture, getMoistureConfig, syncHumidityAlerts, type EnrichedPrinterForMoisture } from '@/lib/moisture';
 import { isNetworkError } from '@/lib/network-error';
+import { scanLoadedRfidSpools } from '@/lib/rfid-spools';
 
 export async function GET(request?: NextRequest) {
   try {
@@ -98,6 +99,14 @@ export async function GET(request?: NextRequest) {
           },
           { status: 502 }
         );
+      }
+
+      // Refresh the inventory returned to the dashboard if the RFID scan changed it.
+      try {
+        const scan = await scanLoadedRfidSpools({ ha: haClient, printers, client: spoolmanClient, spools });
+        if (scan.changed) spools = await spoolmanClient.getSpools();
+      } catch (err) {
+        console.warn('RFID spool reconcile failed (non-fatal):', err);
       }
 
       // Build entity_id → unique_id map from discovered trays for migration.

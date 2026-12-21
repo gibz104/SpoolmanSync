@@ -2316,7 +2316,14 @@ function SettingsContent() {
                               body: JSON.stringify({ type: 'auto_create_rfid_spools', enabled }),
                             });
                             if (!res.ok) throw new Error();
-                            toast.success(enabled ? 'Automatic RFID spool creation enabled' : 'Automatic RFID spool creation disabled');
+                            const { initialScan } = await res.json();
+                            if (initialScan?.error || initialScan?.failed) {
+                              toast.warning(initialScan.error || `Enabled, but ${initialScan.failed} AMS tray(s) could not be processed. Re-enable to retry.`);
+                            } else {
+                              toast.success(enabled
+                                ? `Automatic RFID spool creation enabled. ${initialScan?.created ?? 0} new spool(s) added.`
+                                : 'Automatic RFID spool creation disabled');
+                            }
                           } catch {
                             setAutoCreateRfidSpools(!enabled);
                             toast.error('Failed to save setting');
@@ -2328,7 +2335,7 @@ function SettingsContent() {
                     />
                     <LabelWithHint
                       htmlFor="auto-create-rfid-spools"
-                      hint="Create and assign a new Spoolman spool when a tray reports a previously unseen unique RFID serial. Use the AMS filament color and remaining weight estimate at creation, when available. Uses the matching filament’s nominal weight or assumes 1 kg when needed. Keeps manually assigned spools without a learned serial. Requires tray automations. Currently supported by Bambu Lab AMS; Creality CFS reports shared material codes."
+                      hint="Create and assign new Spoolman spools for unique RFID serials already loaded when enabled, at startup, on reconnect, or when the dashboard refreshes, and on later tray changes. Use the AMS filament color and remaining weight estimate at creation, when available. Uses the matching filament’s nominal weight or assumes 1 kg when needed. Keeps manually assigned spools without a learned serial. Currently supported by Bambu Lab AMS; Creality CFS reports shared material codes."
                     >
                       Automatically add new RFID spools to Spoolman
                     </LabelWithHint>

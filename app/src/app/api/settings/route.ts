@@ -38,7 +38,7 @@ import {
 import { SUGGEST_SPOOLS_KEY } from '@/lib/spool-suggestions';
 import { BAMBU_WRITEBACK_KEY } from '@/lib/bambu-writeback';
 import { CREALITY_WRITEBACK_KEY } from '@/lib/creality-writeback';
-import { AUTO_CREATE_RFID_SPOOLS_KEY } from '@/lib/rfid-spools';
+import { AUTO_CREATE_RFID_SPOOLS_KEY, scanLoadedRfidSpools } from '@/lib/rfid-spools';
 import {
   PUBLISH_HA_TRAY_SENSORS_KEY,
   PUBLISHED_HA_TRAY_SENSORS_KEY,
@@ -73,6 +73,7 @@ export async function GET() {
             await prisma.spoolmanConnection.deleteMany();
             await prisma.spoolmanConnection.create({ data: { url: envSpoolmanUrl } });
             activeSpoolmanConnection = { id: '', url: envSpoolmanUrl, createdAt: new Date(), updatedAt: new Date() };
+            void scanLoadedRfidSpools().catch(err => console.warn('Could not scan loaded RFID spools:', err));
             console.log(`Spoolman auto-configured from addon config: ${envSpoolmanUrl}`);
             await createActivityLog({ type: 'connection', message: 'Spoolman connected via addon configuration' });
             if (isHATraySensorListenerRunning()) {
@@ -539,7 +540,8 @@ export async function POST(request: NextRequest) {
         create: { key: AUTO_CREATE_RFID_SPOOLS_KEY, value: String(enabled) },
         update: { value: String(enabled) },
       });
-      return NextResponse.json({ success: true });
+      const initialScan = enabled ? await scanLoadedRfidSpools() : undefined;
+      return NextResponse.json({ success: true, initialScan });
     }
 
     if (type === NEVER_AUTO_CLEAR_TRAY_KEY) {
@@ -807,6 +809,9 @@ export async function POST(request: NextRequest) {
       await prisma.spoolmanConnection.create({
         data: { url: spoolmanUrl },
       });
+
+      // The new connection can now reconcile loaded RFID spools.
+      void scanLoadedRfidSpools().catch(err => console.warn('Could not scan loaded RFID spools:', err));
 
       // Log activity
       await createActivityLog({
