@@ -1680,20 +1680,61 @@ export class HomeAssistantClient {
   }
 
   /**
-   * entity_id → { unique_id, platform } for the supported printer integrations.
+   * entity_id → { uniqueId, platform, entryId, printStatusEntityId } for the supported printer integrations.
    *
-   * Callers that need the platform as well as the unique_id must use this rather
-   * than pairing getEntityIdToUniqueIdMap() with a second lookup: each call opens
-   * its own WebSocket connection, and the webhook runs on every tray change.
+   * Callers that need the platform, owning config entry, or printer status entity
+   * as well as the unique_id must use this rather than pairing getEntityIdToUniqueIdMap()
+   * with a second lookup: each call opens its own WebSocket connection, and the webhook
+   * runs on every tray change.
    */
-  async getTrayEntityRegistry(): Promise<Map<string, { uniqueId: string; platform: string }>> {
+  async getTrayEntityRegistry(): Promise<
+    Map<string, { uniqueId: string; platform: string; entryId?: string; printStatusEntityId?: string }>
+  > {
     const supportedPlatforms = new Set(['bambu_lab', 'ha_creality_ws']);
-    const { entities } = await this.getEntityAndDeviceRegistry();
-    const map = new Map<string, { uniqueId: string; platform: string }>();
-    for (const entity of entities) {
-      if (supportedPlatforms.has(entity.platform)) {
-        map.set(entity.entity_id, { uniqueId: entity.unique_id, platform: entity.platform });
+    const { entities, devices } = await this.getEntityAndDeviceRegistry();
+    const deviceById = new Map((devices ?? []).map(d => [d.id, d]));
+
+    const findRootDeviceId = (deviceId: string | null): string | null => {
+      if (!deviceId) return null;
+      let currentId: string | null = deviceId;
+      const visited = new Set<string>();
+      while (currentId && !visited.has(currentId)) {
+        visited.add(currentId);
+        const parentId: string | null = deviceById.get(currentId)?.via_device_id ?? null;
+        if (!parentId || !deviceById.has(parentId)) return currentId;
+        currentId = parentId;
       }
+      return currentId;
+    };
+
+    const printStatusByPrinterDevice = new Map<string, string>();
+    for (const entity of entities) {
+      if (entity.disabled_by || !entity.device_id || !entity.entity_id.startsWith('sensor.')) continue;
+      if (entity.platform === 'bambu_lab' && getEffectiveTranslationKey(entity) === 'print_status') {
+        if (!printStatusByPrinterDevice.has(entity.device_id)) {
+          printStatusByPrinterDevice.set(entity.device_id, entity.entity_id);
+        }
+      } else if (entity.platform === 'ha_creality_ws' && crealityKey('print_status').test(entity.entity_id)) {
+        if (!printStatusByPrinterDevice.has(entity.device_id)) {
+          printStatusByPrinterDevice.set(entity.device_id, entity.entity_id);
+        }
+      }
+    }
+
+    const map = new Map<string, { uniqueId: string; platform: string; entryId?: string; printStatusEntityId?: string }>();
+    for (const entity of entities) {
+      if (!supportedPlatforms.has(entity.platform)) continue;
+      const dev = entity.device_id ? deviceById.get(entity.device_id) : undefined;
+      const rootDeviceId = findRootDeviceId(entity.device_id);
+      const rootDev = rootDeviceId ? deviceById.get(rootDeviceId) : undefined;
+      const entryId = deviceConfigEntryId(rootDev) ?? deviceConfigEntryId(dev);
+      const printStatusEntityId = rootDeviceId ? printStatusByPrinterDevice.get(rootDeviceId) : undefined;
+      map.set(entity.entity_id, {
+        uniqueId: entity.unique_id,
+        platform: entity.platform,
+        ...(entryId ? { entryId } : {}),
+        ...(printStatusEntityId ? { printStatusEntityId } : {}),
+      });
     }
     return map;
   }

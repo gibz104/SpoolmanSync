@@ -18,7 +18,15 @@ import {
   regenerateWebhookSecret,
   setWebhookTokenRotated,
 } from '@/lib/webhook-secret';
-import { parseJsonObject, parseServiceUrl, trimTrailingSlashes } from '@/lib/url-safety';
+import { isPathSegment, parseJsonObject, parseServiceUrl, trimTrailingSlashes } from '@/lib/url-safety';
+import {
+  NEVER_AUTO_CLEAR_TRAY_KEY,
+  NEVER_AUTO_CLEAR_PRINTERS_KEY,
+  EMPTY_TRAY_DEBOUNCE_KEY,
+  MAX_EMPTY_TRAY_DEBOUNCE_SECONDS,
+  parseNeverAutoClearPrinters,
+  parseEmptyTrayDebounceSeconds,
+} from '@/lib/empty-tray-debounce';
 import { PRINTER_ORDER_KEY, isPrinterOrder, mergePrinterOrder, parsePrinterOrder } from '@/lib/printer-order';
 import {
   UNASSIGNED_LOCATION_KEY,
@@ -68,7 +76,9 @@ export async function GET() {
       // Fetch optional settings
       const qrBaseUrlSetting = await prisma.settings.findUnique({ where: { key: 'qr_base_url' } });
       const showLocationSetting = await prisma.settings.findUnique({ where: { key: 'show_spool_location' } });
-      const neverAutoClearSetting = await prisma.settings.findUnique({ where: { key: 'never_auto_clear_tray' } });
+      const neverAutoClearSetting = await prisma.settings.findUnique({ where: { key: NEVER_AUTO_CLEAR_TRAY_KEY } });
+      const neverAutoClearPrintersSetting = await prisma.settings.findUnique({ where: { key: NEVER_AUTO_CLEAR_PRINTERS_KEY } });
+      const emptyTrayDebounceSetting = await prisma.settings.findUnique({ where: { key: EMPTY_TRAY_DEBOUNCE_KEY } });
       const ignoreColorSetting = await prisma.settings.findUnique({ where: { key: 'ignore_color_mismatch' } });
       const suggestSpoolsSetting = await prisma.settings.findUnique({ where: { key: SUGGEST_SPOOLS_KEY } });
       const neverAutoLearnSetting = await prisma.settings.findUnique({ where: { key: NEVER_AUTO_LEARN_SERIAL_KEY } });
@@ -96,6 +106,8 @@ export async function GET() {
         qrBaseUrl: qrBaseUrlSetting?.value || '',
         showSpoolLocation: showLocationSetting?.value === 'true',
         neverAutoClearTray: neverAutoClearSetting?.value === 'true',
+        neverAutoClearPrinters: parseNeverAutoClearPrinters(neverAutoClearPrintersSetting?.value),
+        emptyTrayDebounceSeconds: parseEmptyTrayDebounceSeconds(emptyTrayDebounceSetting?.value),
         ignoreColorMismatch: ignoreColorSetting?.value === 'true',
         suggestSpoolsForSerial: suggestSpoolsSetting?.value === 'true',
         neverAutoLearnSerial: neverAutoLearnSetting?.value === 'true',
@@ -291,7 +303,9 @@ export async function GET() {
     // Fetch optional settings
     const qrBaseUrlSetting = await prisma.settings.findUnique({ where: { key: 'qr_base_url' } });
     const showLocationSetting = await prisma.settings.findUnique({ where: { key: 'show_spool_location' } });
-    const neverAutoClearSetting = await prisma.settings.findUnique({ where: { key: 'never_auto_clear_tray' } });
+    const neverAutoClearSetting = await prisma.settings.findUnique({ where: { key: NEVER_AUTO_CLEAR_TRAY_KEY } });
+    const neverAutoClearPrintersSetting = await prisma.settings.findUnique({ where: { key: NEVER_AUTO_CLEAR_PRINTERS_KEY } });
+    const emptyTrayDebounceSetting = await prisma.settings.findUnique({ where: { key: EMPTY_TRAY_DEBOUNCE_KEY } });
     const ignoreColorSetting = await prisma.settings.findUnique({ where: { key: 'ignore_color_mismatch' } });
     const suggestSpoolsSetting = await prisma.settings.findUnique({ where: { key: SUGGEST_SPOOLS_KEY } });
     const neverAutoLearnSetting = await prisma.settings.findUnique({ where: { key: NEVER_AUTO_LEARN_SERIAL_KEY } });
@@ -315,6 +329,8 @@ export async function GET() {
       qrBaseUrl: qrBaseUrlSetting?.value || '',
       showSpoolLocation: showLocationSetting?.value === 'true',
       neverAutoClearTray: neverAutoClearSetting?.value === 'true',
+      neverAutoClearPrinters: parseNeverAutoClearPrinters(neverAutoClearPrintersSetting?.value),
+      emptyTrayDebounceSeconds: parseEmptyTrayDebounceSeconds(emptyTrayDebounceSetting?.value),
       ignoreColorMismatch: ignoreColorSetting?.value === 'true',
       suggestSpoolsForSerial: suggestSpoolsSetting?.value === 'true',
       neverAutoLearnSerial: neverAutoLearnSetting?.value === 'true',
@@ -491,16 +507,60 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ success: true, granularity });
     }
 
-    if (type === 'never_auto_clear_tray') {
+    if (type === NEVER_AUTO_CLEAR_TRAY_KEY) {
       // When enabled, the webhook never auto-unassigns a spool on an empty-tray
       // report (issue #65). Defaults off to preserve existing auto-clear behavior.
       const enabled = body.enabled === true;
       await prisma.settings.upsert({
-        where: { key: 'never_auto_clear_tray' },
-        create: { key: 'never_auto_clear_tray', value: String(enabled) },
+        where: { key: NEVER_AUTO_CLEAR_TRAY_KEY },
+        create: { key: NEVER_AUTO_CLEAR_TRAY_KEY, value: String(enabled) },
         update: { value: String(enabled) },
       });
       return NextResponse.json({ success: true });
+    }
+
+    if (type === NEVER_AUTO_CLEAR_PRINTERS_KEY) {
+      // Per-printer opt-out for automatic empty-tray clearing (issue #118).
+      // Stores HA printer config entry IDs; RFID auto-assignment stays active.
+      if (!Array.isArray(body.entryIds) || body.entryIds.length > 100) {
+        return NextResponse.json({ error: 'entryIds must be an array of printer IDs' }, { status: 400 });
+      }
+      const entryIds: string[] = [];
+      for (const raw of body.entryIds) {
+        if (typeof raw !== 'string' || !isPathSegment(raw.trim())) {
+          return NextResponse.json({ error: 'Each entryId must be a valid printer ID' }, { status: 400 });
+        }
+        const trimmed = raw.trim();
+        if (!entryIds.includes(trimmed)) entryIds.push(trimmed);
+      }
+      await prisma.settings.upsert({
+        where: { key: NEVER_AUTO_CLEAR_PRINTERS_KEY },
+        create: { key: NEVER_AUTO_CLEAR_PRINTERS_KEY, value: JSON.stringify(entryIds) },
+        update: { value: JSON.stringify(entryIds) },
+      });
+      return NextResponse.json({ success: true, neverAutoClearPrinters: entryIds });
+    }
+
+    if (type === EMPTY_TRAY_DEBOUNCE_KEY) {
+      // Server-side debounce before auto-clearing an empty tray (issue #118, #65).
+      const seconds = body.seconds;
+      if (
+        typeof seconds !== 'number' ||
+        !Number.isInteger(seconds) ||
+        seconds < 0 ||
+        seconds > MAX_EMPTY_TRAY_DEBOUNCE_SECONDS
+      ) {
+        return NextResponse.json(
+          { error: `seconds must be an integer between 0 and ${MAX_EMPTY_TRAY_DEBOUNCE_SECONDS}` },
+          { status: 400 }
+        );
+      }
+      await prisma.settings.upsert({
+        where: { key: EMPTY_TRAY_DEBOUNCE_KEY },
+        create: { key: EMPTY_TRAY_DEBOUNCE_KEY, value: String(seconds) },
+        update: { value: String(seconds) },
+      });
+      return NextResponse.json({ success: true, emptyTrayDebounceSeconds: seconds });
     }
 
     if (type === 'ignore_color_mismatch') {

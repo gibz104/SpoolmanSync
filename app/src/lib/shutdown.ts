@@ -35,6 +35,8 @@ async function shutdown(signal: NodeJS.Signals): Promise<void> {
   console.log(`[shutdown] ${signal}, finishing up`);
   setTimeout(() => process.exit(0), SHUTDOWN_TIMEOUT_MS).unref();
   try {
+    const { clearAllPendingEmptyClears } = await import('@/lib/empty-tray-debounce');
+    clearAllPendingEmptyClears();
     const { usageTracker } = await import('@/lib/usage/tracker');
     await usageTracker()?.shutdown();
     const { default: prisma } = await import('@/lib/db');

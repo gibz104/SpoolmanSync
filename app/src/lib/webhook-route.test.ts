@@ -17,6 +17,12 @@ import {
   WEBHOOK_TOKEN_ROTATED_KEY,
 } from './webhook-secret';
 import { saveVirtualPrinters, virtualSlotKey } from './virtual-printers';
+import {
+  clearAllPendingEmptyClears,
+  EMPTY_TRAY_DEBOUNCE_KEY,
+  getPendingEmptyClearCount,
+  NEVER_AUTO_CLEAR_PRINTERS_KEY,
+} from './empty-tray-debounce';
 
 const {
   fromConnection,
@@ -734,5 +740,225 @@ describe('M12c webhookTokenRotated in /api/settings', () => {
     await setWebhookTokenRotated(false);
     const clearedAddon = await (await settingsGet()).json();
     expect(clearedAddon.webhookTokenRotated).toBe(false);
+  });
+});
+
+describe('Per-printer auto-clear opt-out and empty-tray debounce (#118)', () => {
+  const P3C_TRAY = 'sensor.p3c_ams_3p_tray_1';
+  const P3C_UNIQUE = 'p3c_serial_ams_3p_tray_1';
+  const X1C_TRAY = 'sensor.x1c_ams_1_tray_1';
+  const X1C_UNIQUE = 'x1c_serial_ams_1_tray_1';
+
+  afterEach(() => {
+    clearAllPendingEmptyClears();
+    vi.useRealTimers();
+  });
+
+  function installTwoPrinterHa(
+    liveStates: Record<string, { state: string; attributes: Record<string, unknown> }>,
+  ) {
+    fromConnection.mockResolvedValue({
+      getTrayEntityRegistry: async () => new Map([
+        [P3C_TRAY, { uniqueId: P3C_UNIQUE, platform: 'bambu_lab', entryId: 'entry_p3c', printStatusEntityId: 'sensor.p3c_print_status' }],
+        [X1C_TRAY, { uniqueId: X1C_UNIQUE, platform: 'bambu_lab', entryId: 'entry_x1c', printStatusEntityId: 'sensor.x1c_print_status' }],
+      ]),
+      getEntityIdToUniqueIdMap: async () => new Map([
+        [P3C_TRAY, P3C_UNIQUE],
+        [X1C_TRAY, X1C_UNIQUE],
+      ]),
+      getState: async (entityId: string) => liveStates[entityId] ?? { state: 'Empty', attributes: { name: 'Empty' } },
+      discoverPrinters: async () => [],
+    });
+  }
+
+  it('disables auto-clear only for opted-out printers while keeping RFID auto-matching active and other printers clearing', async () => {
+    await prisma.settings.create({
+      data: { key: NEVER_AUTO_CLEAR_PRINTERS_KEY, value: JSON.stringify(['entry_p3c']) },
+    });
+
+    const p3cSpool = makeSpool(123, { active_tray: JSON.stringify(P3C_UNIQUE) });
+    const rfidSpool = makeSpool(124, { tag: JSON.stringify(SERIAL) });
+    const x1cSpool = makeSpool(200, { active_tray: JSON.stringify(X1C_UNIQUE) });
+    const { spools } = installSpoolman([p3cSpool, rfidSpool, x1cSpool]);
+
+    installTwoPrinterHa({
+      [P3C_TRAY]: { state: 'Empty', attributes: { name: 'Empty' } },
+      [X1C_TRAY]: { state: 'Empty', attributes: { name: 'Empty' } },
+    });
+
+    // 1. Empty report on opted-out P3C preserves spool #123
+    const p3cEmpty = await webhookPost(makeJsonReq('http://localhost/api/webhook', 'POST', {
+      event: 'tray_change',
+      tray_entity_id: P3C_TRAY,
+      name: 'Empty',
+    }));
+    expect(p3cEmpty.status).toBe(200);
+    expect(await p3cEmpty.json()).toMatchObject({ status: 'ignored', reason: 'auto_clear_disabled', scope: 'printer' });
+    expect(spools.find((s) => s.id === 123)?.extra?.['active_tray']).toBe(JSON.stringify(P3C_UNIQUE));
+
+    // 2. Empty report on non-opted-out X1C still auto-clears spool #200
+    const x1cEmpty = await webhookPost(makeJsonReq('http://localhost/api/webhook', 'POST', {
+      event: 'tray_change',
+      tray_entity_id: X1C_TRAY,
+      name: 'Empty',
+    }));
+    expect(x1cEmpty.status).toBe(200);
+    expect(await x1cEmpty.json()).toMatchObject({ status: 'success', action: 'unassigned', spoolId: 200 });
+    expect(spools.find((s) => s.id === 200)?.extra?.['active_tray']).toBeFalsy();
+
+    // 3. Loading a recognized Bambu RFID spool into P3C still auto-assigns it independently
+    installTwoPrinterHa({
+      [P3C_TRAY]: { state: 'PLA', attributes: { name: 'PLA Basic', tray_uuid: SERIAL, empty: false } },
+    });
+    const p3cRfid = await webhookPost(makeJsonReq('http://localhost/api/webhook', 'POST', {
+      event: 'tray_change',
+      tray_entity_id: P3C_TRAY,
+      name: 'PLA Basic',
+      tray_uuid: SERIAL,
+    }));
+    expect(p3cRfid.status).toBe(200);
+    expect(await p3cRfid.json()).toMatchObject({ status: 'success', matchedBy: 'spool_serial' });
+    expect(spools.find((s) => s.id === 124)?.extra?.['active_tray']).toBe(JSON.stringify(P3C_UNIQUE));
+    expect(spools.find((s) => s.id === 123)?.extra?.['active_tray']).toBeFalsy();
+  });
+
+  it('cancels debounced empty-tray clear when a 1-second transient flap reverts to occupied', async () => {
+    vi.useFakeTimers();
+    await prisma.settings.create({
+      data: { key: EMPTY_TRAY_DEBOUNCE_KEY, value: '10' },
+    });
+
+    const p3cSpool = makeSpool(123, { active_tray: JSON.stringify(P3C_UNIQUE) });
+    const { spools } = installSpoolman([p3cSpool]);
+    installTwoPrinterHa({
+      [P3C_TRAY]: { state: 'Empty', attributes: { name: 'Empty' } },
+    });
+
+    // Empty event schedules debounce without immediately clearing
+    const emptyRes = await webhookPost(makeJsonReq('http://localhost/api/webhook', 'POST', {
+      event: 'tray_change',
+      tray_entity_id: P3C_TRAY,
+      name: 'Empty',
+    }));
+    expect(emptyRes.status).toBe(200);
+    expect(await emptyRes.json()).toMatchObject({ status: 'pending', action: 'debounce_scheduled', spoolId: 123, debounceSeconds: 10 });
+    expect(getPendingEmptyClearCount()).toBe(1);
+    expect(spools.find((s) => s.id === 123)?.extra?.['active_tray']).toBe(JSON.stringify(P3C_UNIQUE));
+
+    // 1 second later, filament reappears -> cancels debounce!
+    vi.advanceTimersByTime(1_000);
+    const occupiedRes = await webhookPost(makeJsonReq('http://localhost/api/webhook', 'POST', {
+      event: 'tray_change',
+      tray_entity_id: P3C_TRAY,
+      name: 'Generic PLA',
+      material: 'PLA',
+    }));
+    expect(occupiedRes.status).toBe(200);
+    expect(getPendingEmptyClearCount()).toBe(0);
+
+    // Advance well past the debounce window -> spool #123 is still assigned
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(spools.find((s) => s.id === 123)?.extra?.['active_tray']).toBe(JSON.stringify(P3C_UNIQUE));
+  });
+
+  it('unassigns after debounce when tray remains empty and printer is idle, but skips if printer starts printing or user manually reassigns', async () => {
+    vi.useFakeTimers();
+    await prisma.settings.create({
+      data: { key: EMPTY_TRAY_DEBOUNCE_KEY, value: '5' },
+    });
+
+    const p3cSpool = makeSpool(123, { active_tray: JSON.stringify(P3C_UNIQUE) });
+    const manualSpool = makeSpool(125);
+    const { spools } = installSpoolman([p3cSpool, manualSpool]);
+    const liveStates: Record<string, { state: string; attributes: Record<string, unknown> }> = {
+      [P3C_TRAY]: { state: 'Empty', attributes: { name: 'Empty' } },
+      'sensor.p3c_print_status': { state: 'idle', attributes: {} },
+    };
+    installTwoPrinterHa(liveStates);
+
+    // Case A: printer starts printing during debounce -> assignment preserved
+    await webhookPost(makeJsonReq('http://localhost/api/webhook', 'POST', {
+      event: 'tray_change',
+      tray_entity_id: P3C_TRAY,
+      name: 'Empty',
+    }));
+    liveStates['sensor.p3c_print_status'] = { state: 'running', attributes: {} };
+    await vi.advanceTimersByTimeAsync(5_500);
+    expect(spools.find((s) => s.id === 123)?.extra?.['active_tray']).toBe(JSON.stringify(P3C_UNIQUE));
+
+    // Case B: manual assignment via POST /api/spools cancels pending debounce
+    liveStates['sensor.p3c_print_status'] = { state: 'idle', attributes: {} };
+    await webhookPost(makeJsonReq('http://localhost/api/webhook', 'POST', {
+      event: 'tray_change',
+      tray_entity_id: P3C_TRAY,
+      name: 'Empty',
+    }));
+    expect(getPendingEmptyClearCount()).toBe(1);
+    const manualAssign = await spoolsPost(makeJsonReq('http://localhost/api/spools', 'POST', {
+      spoolId: 125,
+      trayId: P3C_UNIQUE,
+    }));
+    expect(manualAssign.status).toBe(200);
+    expect(getPendingEmptyClearCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(6_000);
+    expect(spools.find((s) => s.id === 125)?.extra?.['active_tray']).toBe(JSON.stringify(P3C_UNIQUE));
+
+    // Case C: tray stays genuinely empty and idle for the full 5s -> unassigns spool #125
+    const events: SpoolUpdateEvent[] = [];
+    const unsub = spoolEvents.on(SPOOL_UPDATED, (e) => events.push(e as SpoolUpdateEvent));
+    try {
+      await webhookPost(makeJsonReq('http://localhost/api/webhook', 'POST', {
+        event: 'tray_change',
+        tray_entity_id: P3C_TRAY,
+        name: 'Empty',
+      }));
+      await vi.advanceTimersByTimeAsync(5_500);
+      expect(spools.find((s) => s.id === 125)?.extra?.['active_tray']).toBeFalsy();
+      expect(events.some((e) => e.type === 'unassign' && e.spoolId === 125)).toBe(true);
+    } finally {
+      unsub();
+    }
+  });
+
+  it('validates and round-trips never_auto_clear_printers and empty_tray_debounce_seconds in /api/settings', async () => {
+    const badIds = await settingsPost(makeJsonReq('http://localhost/api/settings', 'POST', {
+      type: NEVER_AUTO_CLEAR_PRINTERS_KEY,
+      entryIds: ['../bad'],
+    }));
+    expect(badIds.status).toBe(400);
+
+    const badDebounce = await settingsPost(makeJsonReq('http://localhost/api/settings', 'POST', {
+      type: EMPTY_TRAY_DEBOUNCE_KEY,
+      seconds: 301,
+    }));
+    expect(badDebounce.status).toBe(400);
+
+    const badFloat = await settingsPost(makeJsonReq('http://localhost/api/settings', 'POST', {
+      type: EMPTY_TRAY_DEBOUNCE_KEY,
+      seconds: 5.5,
+    }));
+    expect(badFloat.status).toBe(400);
+
+    const savePrinters = await settingsPost(makeJsonReq('http://localhost/api/settings', 'POST', {
+      type: NEVER_AUTO_CLEAR_PRINTERS_KEY,
+      entryIds: ['entry_p3c', 'entry_p3c'],
+    }));
+    expect(savePrinters.status).toBe(200);
+    expect(await savePrinters.json()).toEqual({ success: true, neverAutoClearPrinters: ['entry_p3c'] });
+
+    const saveDebounce = await settingsPost(makeJsonReq('http://localhost/api/settings', 'POST', {
+      type: EMPTY_TRAY_DEBOUNCE_KEY,
+      seconds: 15,
+    }));
+    expect(saveDebounce.status).toBe(200);
+
+    const ext = await (await settingsGet()).json();
+    expect(ext.neverAutoClearPrinters).toEqual(['entry_p3c']);
+    expect(ext.emptyTrayDebounceSeconds).toBe(15);
+
+    isAddonMode.mockReturnValue(true);
+    const addon = await (await settingsGet()).json();
+    expect(addon.neverAutoClearPrinters).toEqual(['entry_p3c']);
+    expect(addon.emptyTrayDebounceSeconds).toBe(15);
   });
 });

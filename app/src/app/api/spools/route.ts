@@ -5,6 +5,7 @@ import { HomeAssistantClient, type HAPrinter, type HATray } from '@/lib/api/home
 import { createActivityLog } from '@/lib/activity-log';
 import { spoolEvents, SPOOL_UPDATED } from '@/lib/events';
 import { applyLocationSync } from '@/lib/spool-location';
+import { cancelPendingEmptyClear } from '@/lib/empty-tray-debounce';
 import { SUGGEST_SPOOLS_KEY, serialSaveRefusal } from '@/lib/spool-suggestions';
 import { BAMBU_WRITEBACK_KEY, syncSpoolToBambuTray, type WritebackResult } from '@/lib/bambu-writeback';
 import { CREALITY_WRITEBACK_KEY, syncSpoolToCrealitySlot, type CrealityWritebackResult } from '@/lib/creality-writeback';
@@ -142,6 +143,15 @@ export async function POST(request: NextRequest) {
     }
 
     const updatedSpool = await client.assignSpoolToTray(spoolId, trayId);
+
+    // Cancel any pending debounced empty-tray clear for this tray so a manual
+    // assignment (e.g. from Dashboard, QR, or NFC scan) is never cleared by an
+    // earlier transient empty-tray webhook (#118).
+    cancelPendingEmptyClear(trayId);
+    const resolvedActiveTray = parseExtraValue(updatedSpool.extra?.['active_tray']).trim();
+    if (resolvedActiveTray && resolvedActiveTray !== trayId) {
+      cancelPendingEmptyClear(resolvedActiveTray);
+    }
 
     // Auto-stamp last_dried when a spool moves out of a Virtual Dryer
     let markedDried = false;

@@ -49,6 +49,8 @@ interface Settings {
   qrBaseUrl?: string;
   showSpoolLocation?: boolean;
   neverAutoClearTray?: boolean;
+  neverAutoClearPrinters?: string[];
+  emptyTrayDebounceSeconds?: number;
   ignoreColorMismatch?: boolean;
   suggestSpoolsForSerial?: boolean;
   neverAutoLearnSerial?: boolean;
@@ -143,6 +145,9 @@ function SettingsContent() {
 
   // Sync behavior settings
   const [neverAutoClearTray, setNeverAutoClearTray] = useState(false);
+  const [neverAutoClearPrinters, setNeverAutoClearPrinters] = useState<string[]>([]);
+  const [savingAutoClearPrinters, setSavingAutoClearPrinters] = useState(false);
+  const [emptyTrayDebounceSeconds, setEmptyTrayDebounceSeconds] = useState(0);
   const [ignoreColorMismatch, setIgnoreColorMismatch] = useState(false);
   const [suggestSpoolsForSerial, setSuggestSpoolsForSerial] = useState(false);
   const [neverAutoLearnSerial, setNeverAutoLearnSerial] = useState(false);
@@ -377,6 +382,12 @@ function SettingsContent() {
       }
       if (data.neverAutoClearTray !== undefined) {
         setNeverAutoClearTray(data.neverAutoClearTray);
+      }
+      if (Array.isArray(data.neverAutoClearPrinters)) {
+        setNeverAutoClearPrinters(data.neverAutoClearPrinters);
+      }
+      if (typeof data.emptyTrayDebounceSeconds === 'number') {
+        setEmptyTrayDebounceSeconds(data.emptyTrayDebounceSeconds);
       }
       if (data.syncSpoolmanLocation !== undefined) {
         setSyncSpoolmanLocation(data.syncSpoolmanLocation);
@@ -1921,11 +1932,122 @@ function SettingsContent() {
                     />
                     <LabelWithHint
                       htmlFor="never-auto-clear-tray"
-                      hint="When enabled, SpoolmanSync will not remove a spool from a tray when the printer briefly reports it empty. Useful for LAN-only setups where the AMS occasionally reports false empty states."
+                      hint="When enabled, SpoolmanSync will not remove a spool from any tray when a printer reports it empty. Automatic Bambu RFID matching still assigns recognized spools when loaded."
                     >
                       Never auto-clear tray assignments
                     </LabelWithHint>
                   </div>
+
+                  {/* Per-printer auto-clear opt-out and debounce — only meaningful while
+                      global auto-clear is still active (#118). */}
+                  {!neverAutoClearTray && printers.length > 0 && (
+                    <div className="ml-7 space-y-2">
+                      <LabelWithHint
+                        htmlFor="never-auto-clear-printers"
+                        hint="Disable automatic empty-tray clearing for specific printers (such as a P3C with a passive AMS 3P) while keeping automatic clearing active on your other printers. Automatic Bambu RFID matching still runs."
+                      >
+                        Disable auto-clear for specific printers
+                      </LabelWithHint>
+                      <div id="never-auto-clear-printers" className="space-y-2 pt-0.5">
+                        {printers.map((printer) => {
+                          const disabled = neverAutoClearPrinters.includes(printer.entry_id);
+                          return (
+                            <div key={printer.entry_id} className="flex items-center space-x-2.5">
+                              <Checkbox
+                                id={`never-auto-clear-printer-${printer.entry_id}`}
+                                checked={disabled}
+                                disabled={savingAutoClearPrinters}
+                                onCheckedChange={async (checked) => {
+                                  const nextDisabled = checked === true;
+                                  const prev = neverAutoClearPrinters;
+                                  const next = nextDisabled
+                                    ? [...new Set([...prev, printer.entry_id])]
+                                    : prev.filter((id) => id !== printer.entry_id);
+                                  setNeverAutoClearPrinters(next);
+                                  setSavingAutoClearPrinters(true);
+                                  try {
+                                    const res = await fetch('/api/settings', {
+                                      method: 'POST',
+                                      headers: { 'Content-Type': 'application/json' },
+                                      body: JSON.stringify({ type: 'never_auto_clear_printers', entryIds: next }),
+                                    });
+                                    if (!res.ok) throw new Error();
+                                    toast.success(
+                                      nextDisabled
+                                        ? `Auto-clear disabled for ${printer.title}`
+                                        : `Auto-clear enabled for ${printer.title}`
+                                    );
+                                  } catch {
+                                    setNeverAutoClearPrinters(prev);
+                                    toast.error('Failed to save setting');
+                                  } finally {
+                                    setSavingAutoClearPrinters(false);
+                                  }
+                                }}
+                              />
+                              <Label
+                                htmlFor={`never-auto-clear-printer-${printer.entry_id}`}
+                                className="text-sm font-normal cursor-pointer"
+                              >
+                                {printer.title}
+                              </Label>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
+                  {!neverAutoClearTray && (
+                    <div className="ml-7 space-y-2">
+                      <LabelWithHint
+                        htmlFor="empty-tray-debounce"
+                        hint="Wait before clearing a tray after it reports empty, then re-check Home Assistant before unassigning. Prevents brief 1–5 second filament-loading or LAN reconnect flickers from clearing valid third-party assignments."
+                      >
+                        Empty-tray debounce
+                      </LabelWithHint>
+                      <select
+                        id="empty-tray-debounce"
+                        value={String(emptyTrayDebounceSeconds)}
+                        onChange={async (e) => {
+                          const prev = emptyTrayDebounceSeconds;
+                          const seconds = Number(e.target.value);
+                          setEmptyTrayDebounceSeconds(seconds);
+                          try {
+                            const res = await fetch('/api/settings', {
+                              method: 'POST',
+                              headers: { 'Content-Type': 'application/json' },
+                              body: JSON.stringify({ type: 'empty_tray_debounce_seconds', seconds }),
+                            });
+                            if (!res.ok) throw new Error();
+                            toast.success(
+                              seconds === 0
+                                ? 'Empty-tray debounce disabled (immediate)'
+                                : `Empty-tray debounce set to ${seconds}s`
+                            );
+                          } catch {
+                            setEmptyTrayDebounceSeconds(prev);
+                            toast.error('Failed to save setting');
+                          }
+                        }}
+                        className="flex h-10 w-full max-w-sm rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
+                      >
+                        <option value="0">Immediate (0 seconds)</option>
+                        <option value="5">5 seconds</option>
+                        <option value="10">10 seconds</option>
+                        <option value="15">15 seconds</option>
+                        <option value="30">30 seconds</option>
+                        <option value="60">1 minute</option>
+                        <option value="120">2 minutes</option>
+                        <option value="300">5 minutes</option>
+                        {![0, 5, 10, 15, 30, 60, 120, 300].includes(emptyTrayDebounceSeconds) && (
+                          <option value={String(emptyTrayDebounceSeconds)}>
+                            {emptyTrayDebounceSeconds} seconds (custom)
+                          </option>
+                        )}
+                      </select>
+                    </div>
+                  )}
 
                   <div className="flex items-center space-x-3">
                     <Checkbox

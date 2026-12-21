@@ -21,6 +21,16 @@ import { trayCarriesSpoolSerial } from '@/lib/creality';
 import { applyLocationSync } from '@/lib/spool-location';
 import { findVirtualDryerForKey, getVirtualPrinters } from '@/lib/virtual-printers';
 import { parseJsonObject } from '@/lib/url-safety';
+import {
+  NEVER_AUTO_CLEAR_TRAY_KEY,
+  NEVER_AUTO_CLEAR_PRINTERS_KEY,
+  EMPTY_TRAY_DEBOUNCE_KEY,
+  parseNeverAutoClearPrinters,
+  parseEmptyTrayDebounceSeconds,
+  isAutoClearDisabledForPrinter,
+  scheduleEmptyTrayClear,
+  cancelPendingEmptyClear,
+} from '@/lib/empty-tray-debounce';
 
 /**
  * Webhook endpoint for Home Assistant automations
@@ -99,10 +109,10 @@ export async function POST(request: NextRequest) {
     let haClientPromise: Promise<HomeAssistantClient | null> | null = null;
     const getHaClient = () => (haClientPromise ??= HomeAssistantClient.fromConnection());
 
-    // Resolve entity_id → unique_id for tray matching.
+    // Resolve entity_id → unique_id (plus platform, entryId, printStatusEntityId) for tray matching.
     // Spool assignments are stored by unique_id (stable across entity renames),
     // but HA automations send entity_ids. This mapping bridges the two.
-    let trayRegistry: Map<string, { uniqueId: string; platform: string }> | null = null;
+    let trayRegistry: Map<string, { uniqueId: string; platform: string; entryId?: string; printStatusEntityId?: string }> | null = null;
     const loadTrayRegistry = async () => {
       if (!trayRegistry) {
         try {
@@ -177,11 +187,19 @@ export async function POST(request: NextRequest) {
 
       // Resolve entity_id to unique_id for matching and assignment
       const trayUniqueId = await resolveToUniqueId(tray_entity_id);
+      const trayInfo = (await loadTrayRegistry()).get(tray_entity_id);
+
+      const cancelPendingForTray = () => {
+        const a = cancelPendingEmptyClear(trayUniqueId);
+        const b = trayUniqueId !== tray_entity_id ? cancelPendingEmptyClear(tray_entity_id) : false;
+        return a || b;
+      };
 
       // Classify the reported tray state (issue #65) — see classifyTrayState.
       const trayState = classifyTrayState(name);
 
       if (trayState === 'transient' || trayState === 'unidentified') {
+        cancelPendingForTray();
         // An unidentified spool ("?") can stay that way (see classifyTrayState).
         const reason = trayState === 'unidentified' ? 'unidentified_spool' : 'transient_state';
         await createActivityLog({
@@ -195,15 +213,36 @@ export async function POST(request: NextRequest) {
       }
 
       if (trayState === 'empty') {
-        // Opt-out: users with flaky AMS reporting can disable auto-clear entirely.
-        const neverClearSetting = await prisma.settings.findUnique({ where: { key: 'never_auto_clear_tray' } });
-        if (neverClearSetting?.value === 'true') {
+        // Opt-out: users with flaky AMS reporting or passive racks (e.g. AMS 3P, #118)
+        // can disable auto-clear globally or per printer. RFID auto-matching stays active.
+        const clearSettings = await prisma.settings.findMany({
+          where: {
+            key: {
+              in: [NEVER_AUTO_CLEAR_TRAY_KEY, NEVER_AUTO_CLEAR_PRINTERS_KEY, EMPTY_TRAY_DEBOUNCE_KEY],
+            },
+          },
+        });
+        const settingsMap = new Map(clearSettings.map((s) => [s.key, s.value]));
+        const globalNeverClear = settingsMap.get(NEVER_AUTO_CLEAR_TRAY_KEY) === 'true';
+        const disabledPrinters = parseNeverAutoClearPrinters(settingsMap.get(NEVER_AUTO_CLEAR_PRINTERS_KEY));
+        const debounceSeconds = parseEmptyTrayDebounceSeconds(settingsMap.get(EMPTY_TRAY_DEBOUNCE_KEY));
+
+        if (isAutoClearDisabledForPrinter(globalNeverClear, disabledPrinters, trayInfo?.entryId)) {
+          cancelPendingForTray();
+          const scope = globalNeverClear ? 'global' : 'printer';
           await createActivityLog({
             type: 'tray_empty_detected',
-            message: `Tray ${tray_entity_id} reported empty, but auto-clear is off. Assignment kept.`,
-            details: { trayId: tray_entity_id, reason: 'auto_clear_disabled' },
+            message: scope === 'printer'
+              ? `Tray ${tray_entity_id} reported empty, but auto-clear is off for this printer. Assignment kept.`
+              : `Tray ${tray_entity_id} reported empty, but auto-clear is off. Assignment kept.`,
+            details: {
+              trayId: tray_entity_id,
+              reason: 'auto_clear_disabled',
+              scope,
+              ...(trayInfo?.entryId ? { entryId: trayInfo.entryId } : {}),
+            },
           });
-          return NextResponse.json({ status: 'ignored', reason: 'auto_clear_disabled' });
+          return NextResponse.json({ status: 'ignored', reason: 'auto_clear_disabled', scope });
         }
 
         // During an active print, an empty tray can be a real AMS runout event.
@@ -211,12 +250,149 @@ export async function POST(request: NextRequest) {
         // ran-out spool for what it fed; unassigning it here would leave that
         // usage with no spool to go to.
         if (isActivePrintState(current_print_state)) {
+          cancelPendingForTray();
           await createActivityLog({
             type: 'tray_change_ignored',
             message: `Tray ${tray_entity_id} reported empty while printer is ${current_print_state}. Assignment kept for usage tracking.`,
             details: { trayId: tray_entity_id, reason: 'active_print_empty_tray', currentPrintState: current_print_state },
           });
           return NextResponse.json({ status: 'ignored', reason: 'active_print_empty_tray' });
+        }
+
+        const findAssignedOnTray = (list: typeof spools) => {
+          const jsonTrayId = JSON.stringify(trayUniqueId);
+          const byUnique = list.find(s => s.extra?.['active_tray'] === jsonTrayId);
+          if (byUnique) return byUnique;
+          const jsonEntityId = JSON.stringify(tray_entity_id);
+          return list.find(s => s.extra?.['active_tray'] === jsonEntityId);
+        };
+
+        // Optional server-side empty-tray debounce (#118, #65): wait before confirming
+        // and unassigning so 1-5s loading or LAN reconnect flaps never clear valid
+        // assignments. Responds immediately so HA's rest_command never times out.
+        if (debounceSeconds > 0) {
+          const assignedSpool = findAssignedOnTray(spools);
+          if (!assignedSpool) {
+            cancelPendingForTray();
+            await createActivityLog({
+              type: 'tray_empty_detected',
+              message: `Detected empty tray: ${tray_entity_id} (no spool was assigned)`,
+              details: { trayId: tray_entity_id, reason: 'no_spool_assigned' },
+            });
+            return NextResponse.json({
+              status: 'ignored',
+              reason: 'tray empty and no spool was assigned',
+            });
+          }
+
+          const expectedSpoolId = assignedSpool.id;
+          const entryId = trayInfo?.entryId;
+          const printStatusEntityId = trayInfo?.printStatusEntityId;
+
+          scheduleEmptyTrayClear(trayUniqueId, debounceSeconds * 1000, async () => {
+            const latestClearSettings = await prisma.settings.findMany({
+              where: {
+                key: { in: [NEVER_AUTO_CLEAR_TRAY_KEY, NEVER_AUTO_CLEAR_PRINTERS_KEY] },
+              },
+            });
+            const latestMap = new Map(latestClearSettings.map((s) => [s.key, s.value]));
+            const latestGlobal = latestMap.get(NEVER_AUTO_CLEAR_TRAY_KEY) === 'true';
+            const latestPrinters = parseNeverAutoClearPrinters(latestMap.get(NEVER_AUTO_CLEAR_PRINTERS_KEY));
+            if (isAutoClearDisabledForPrinter(latestGlobal, latestPrinters, entryId)) {
+              await createActivityLog({
+                type: 'tray_empty_detected',
+                message: `Cancelled debounced clear for ${tray_entity_id}: auto-clear was turned off. Assignment kept.`,
+                details: { trayId: tray_entity_id, reason: 'auto_clear_disabled', spoolId: expectedSpoolId },
+              });
+              return;
+            }
+
+            try {
+              const liveHaClient = await HomeAssistantClient.fromConnection();
+              if (!liveHaClient) {
+                await createActivityLog({
+                  type: 'tray_change_ignored',
+                  message: `Could not confirm empty tray ${tray_entity_id} after debounce (Home Assistant not connected). Assignment kept.`,
+                  details: { trayId: tray_entity_id, reason: 'ha_unavailable', spoolId: expectedSpoolId },
+                });
+                return;
+              }
+              const live = await liveHaClient.getState(tray_entity_id);
+              const liveName = (live?.attributes?.name ?? '').toString();
+              const liveNameLower = liveName.toLowerCase();
+              const liveState = (live?.state ?? '').toString().toLowerCase();
+              const stillEmpty = (liveNameLower === 'empty' || liveName === '')
+                && liveState !== 'unavailable' && liveState !== 'unknown';
+              if (!stillEmpty) {
+                await createActivityLog({
+                  type: 'tray_change_ignored',
+                  message: `Tray ${tray_entity_id} recovered before debounce ended. Assignment kept.`,
+                  details: { trayId: tray_entity_id, reason: 'tray_no_longer_empty', liveName, liveState, debounceSeconds },
+                });
+                return;
+              }
+              if (printStatusEntityId) {
+                try {
+                  const statusLive = await liveHaClient.getState(printStatusEntityId);
+                  if (isActivePrintState(statusLive?.state)) {
+                    await createActivityLog({
+                      type: 'tray_change_ignored',
+                      message: `Tray ${tray_entity_id} reported empty while printer is ${statusLive.state}. Assignment kept for usage tracking.`,
+                      details: { trayId: tray_entity_id, reason: 'active_print_empty_tray', currentPrintState: statusLive.state },
+                    });
+                    return;
+                  }
+                } catch {
+                  // Best-effort print status check; live tray empty check already succeeded
+                }
+              }
+            } catch (err) {
+              console.warn('Could not re-query live HA state after debounce; preserving assignment:', err);
+              await createActivityLog({
+                type: 'tray_change_ignored',
+                message: `Could not confirm empty tray ${tray_entity_id} after debounce (Home Assistant unreachable). Assignment kept.`,
+                details: { trayId: tray_entity_id, reason: 'ha_unreachable', spoolId: expectedSpoolId },
+              });
+              return;
+            }
+
+            const freshConn = await prisma.spoolmanConnection.findFirst();
+            if (!freshConn) return;
+            const freshClient = new SpoolmanClient(freshConn.url);
+            freshClient.setEntityIdResolver(async (id: string) => (id === tray_entity_id ? trayUniqueId : id));
+            await applyLocationSync(freshClient);
+
+            const freshSpools = await freshClient.getSpools();
+            const currentAssigned = findAssignedOnTray(freshSpools);
+            if (!currentAssigned || currentAssigned.id !== expectedSpoolId) {
+              return;
+            }
+
+            console.log(`Tray ${tray_entity_id} remained empty for ${debounceSeconds}s, unassigning spool #${currentAssigned.id}`);
+            await freshClient.unassignSpoolFromTray(currentAssigned.id);
+
+            const updateEvent: SpoolUpdateEvent = {
+              type: 'unassign',
+              spoolId: currentAssigned.id,
+              spoolName: currentAssigned.filament.name,
+              trayId: tray_entity_id,
+              timestamp: Date.now(),
+            };
+            spoolEvents.emit(SPOOL_UPDATED, updateEvent);
+
+            await createActivityLog({
+              type: 'spool_unassign',
+              message: `Auto-unassigned spool #${currentAssigned.id} from ${tray_entity_id} (tray empty after ${debounceSeconds}s debounce)`,
+              details: { spoolId: currentAssigned.id, trayId: tray_entity_id, reason: 'tray_empty_debounced', debounceSeconds },
+            });
+          });
+
+          return NextResponse.json({
+            status: 'pending',
+            action: 'debounce_scheduled',
+            spoolId: expectedSpoolId,
+            debounceSeconds,
+          });
         }
 
         // Defense-in-depth: re-query the live HA state before unassigning. A 4-5s
@@ -259,13 +435,7 @@ export async function POST(request: NextRequest) {
         }
 
         // Auto-unassign any spool currently assigned to this tray
-        const jsonTrayId = JSON.stringify(trayUniqueId);
-        let assignedSpool = spools.find(s => s.extra?.['active_tray'] === jsonTrayId);
-        // Fallback: try matching by entity_id directly (pre-migration)
-        if (!assignedSpool) {
-          const jsonEntityId = JSON.stringify(tray_entity_id);
-          assignedSpool = spools.find(s => s.extra?.['active_tray'] === jsonEntityId);
-        }
+        const assignedSpool = findAssignedOnTray(spools);
 
         if (assignedSpool) {
           console.log(`Tray ${tray_entity_id} is now empty, unassigning spool #${assignedSpool.id}`);
@@ -307,6 +477,9 @@ export async function POST(request: NextRequest) {
           reason: 'tray empty and no spool was assigned',
         });
       }
+
+      // Tray is occupied again — cancel any pending debounced empty-tray clear.
+      cancelPendingForTray();
 
       // Tray has filament - try to auto-match by spool serial number
       // Uses the `tag` field (stored when the usage tracker first bills a spool from this tray)
