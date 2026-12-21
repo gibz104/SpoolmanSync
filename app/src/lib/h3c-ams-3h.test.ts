@@ -273,6 +273,33 @@ describe('watchFor / AMS 3H slicer names', () => {
     ));
   });
 
+  it('names AMS 3P trays as ha-bambulab does in print_weight ("AMS 3P Tray 7")', () => {
+    const printer: HAPrinter = {
+      brand: 'bambu_lab',
+      entity_id: 'sensor.p3c_print_status',
+      name: 'P3C',
+      state: 'idle',
+      prefix: 'p3c_serial',
+      ams_units: [{
+        entity_id: 'sensor.p3c_ams_3p_humidity',
+        name: AMS_3P_NAME,
+        ams_number: AMS_3P_NUMBER,
+        trays: [1, 4, 7].map(n => ({
+          entity_id: `sensor.p3c_ams_3p_tray_${n}`,
+          unique_id: `P3C_${SERIAL}_AMS_${AMS_SERIAL}_tray_${n}`,
+          tray_number: n,
+        })),
+      }],
+      external_spools: [],
+    };
+
+    const watch = watchFor(printer)!;
+    expect(watch.trays.map(t => t.label)).toEqual(['AMS 3P Tray 1', 'AMS 3P Tray 4', 'AMS 3P Tray 7']);
+    expect(watch.slicerNames).toEqual(Object.fromEntries(
+      [1, 4, 7].map(n => [`AMS 3P Tray ${n}`, `P3C_${SERIAL}_AMS_${AMS_SERIAL}_tray_${n}`]),
+    ));
+  });
+
   it('keeps the normal AMS and AMS HT slicer names for other units', () => {
     const printer: HAPrinter = {
       brand: 'bambu_lab',
