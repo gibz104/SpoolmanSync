@@ -73,18 +73,33 @@ update_bundled_integration() {
     fi
 
     # Only update when the bundled version is strictly newer (never downgrade).
+    # Pre-releases (e.g. 3.0.2-beta5) sort below the matching stable release
+    # (3.0.2) and above earlier stables (3.0.1), so Marketplace beta users still
+    # upgrade cleanly once the final stable release is bundled.
     # Any failure (no python, bad json, etc.) falls back to "keep".
     local decision
     decision=$(python3 -c '
 import json, re, sys
 def ver(p):
     try:
-        with open(p) as f: return json.load(f).get("version", "0")
+        with open(p) as f: return str(json.load(f).get("version", "0"))
     except Exception:
         return "0"
-def parts(v): return [int(x) for x in re.findall(r"\d+", str(v))] or [0]
-b, i = parts(ver(sys.argv[1])), parts(ver(sys.argv[2]))
-print("update" if b > i else "keep")
+def key(v):
+    s = v.strip().lstrip("vV")
+    m = re.match(r"^(\d+(?:\.\d+)*)(.*)$", s)
+    if not m:
+        return ((0, 0, 0, 0), 1, "", ())
+    core = [int(x) for x in m.group(1).split(".")]
+    while len(core) < 4:
+        core.append(0)
+    rest = m.group(2).strip()
+    if not rest:
+        return (tuple(core), 1, "", ())
+    label = re.sub(r"\d+", "", rest).strip("-._").lower()
+    pre = tuple(int(x) for x in re.findall(r"\d+", rest))
+    return (tuple(core), 0, label, pre)
+print("update" if key(ver(sys.argv[1])) > key(ver(sys.argv[2])) else "keep")
 ' "$src/manifest.json" "$dst/manifest.json" 2>/dev/null || echo keep)
 
     if [ "$decision" = "update" ]; then
