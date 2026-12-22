@@ -10,7 +10,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { toast } from 'sonner';
 import { Droplets, Flame, RefreshCw } from 'lucide-react';
-import type { HAPrinter } from '@/lib/api/homeassistant';
+import type { HAAMSEnvironment, HAPrinter } from '@/lib/api/homeassistant';
 import type { Spool } from '@/lib/api/spoolman';
 import type { ActiveAlert } from '@/lib/alerts';
 import type { RunoutWarning } from '@/lib/runout-guard';
@@ -27,6 +27,7 @@ interface PrinterWithSpools extends HAPrinter {
     model?: string;
     can_dry?: boolean;
     max_drying_temp?: number;
+    environment?: HAAMSEnvironment;
     moisture?: UnitMoistureSummary;
     is_dryer?: boolean;
     trays: Array<{
@@ -523,6 +524,28 @@ export default function Dashboard() {
     }
   };
 
+  const handleReadRfid = async (trayId: string): Promise<boolean> => {
+    try {
+      const res = await fetch('/api/printers/read-rfid', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ trayId }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        toast.warning(data.error || 'Could not request RFID re-read');
+        return false;
+      }
+      toast.success(`Requested RFID re-read${data.trayLabel ? ` on ${data.trayLabel}` : ''} — tray will update shortly`);
+      void fetchData();
+      scheduleFollowUpRefresh();
+      return true;
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to request RFID re-read');
+      return false;
+    }
+  };
+
   const handleStopDrying = async (deviceId: string, printerName: string, amsName: string) => {
     try {
       const res = await fetch('/api/printers/drying', {
@@ -885,6 +908,7 @@ export default function Dashboard() {
                               amsName: u.name,
                               model: u.model,
                               maxHardwareTemp: u.max_drying_temp ?? 65,
+                              dryingBlockedReasons: u.environment?.drying_blocked_reasons,
                               loadedSpools: u.trays.flatMap((t) => {
                                 if (t.assigned_spool) {
                                   return [{
@@ -987,6 +1011,7 @@ export default function Dashboard() {
                 onSpoolAssign={handleSpoolAssign}
                 onSpoolUnassign={handleSpoolUnassign}
                 onSyncToPrinter={handleSyncToPrinter}
+                onReadRfid={handleReadRfid}
                 onMarkDried={handleMarkDried}
                 onWeighSpool={(spoolId, weight) => updateSpoolWeight(spoolId, { weight })}
                 onApplyAmsEstimate={(trayId, trayUuid, spoolId) => updateSpoolWeight(spoolId, { trayId, trayUuid })}

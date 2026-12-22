@@ -91,6 +91,8 @@ interface TraySlotProps {
   onUnassign?: (spoolId: number) => void;
   /** Manual Bambu AMS / Creality CFS write-back for eligible trays. */
   onSyncToPrinter?: (spoolId: number, options?: SyncToPrinterOptions) => Promise<boolean>;
+  /** Ask a Bambu Lab AMS to re-read this tray's RFID tag (`bambu_lab.read_rfid`). */
+  onReadRfid?: () => Promise<boolean>;
   /** Mark the currently assigned spool as dried in Spoolman (`extra.last_dried`). */
   onMarkDried?: (spoolId: number) => Promise<void>;
   /** Update the assigned spool's remaining weight from a gross scale reading. */
@@ -171,6 +173,7 @@ export function TraySlot({
   onAssign,
   onUnassign,
   onSyncToPrinter,
+  onReadRfid,
   onMarkDried,
   onWeighSpool,
   onApplyAmsEstimate,
@@ -183,6 +186,7 @@ export function TraySlot({
 }: TraySlotProps) {
   const [open, setOpen] = useState(false);
   const [syncingPrinter, setSyncingPrinter] = useState(false);
+  const [readingRfid, setReadingRfid] = useState(false);
   const [markingDried, setMarkingDried] = useState(false);
   const [weighOpen, setWeighOpen] = useState(false);
   const [weighInput, setWeighInput] = useState('');
@@ -723,9 +727,33 @@ export function TraySlot({
         }}
       >
         <DialogHeader>
-          <DialogTitle>
-            Assign Spool to {tray.is_external ? (tray.slot_name?.trim() || 'External Slot') : `Tray ${tray.tray_number}`}
-          </DialogTitle>
+          <div className="flex flex-wrap items-center justify-between gap-2 pr-6">
+            <DialogTitle>
+              Assign Spool to {tray.is_external ? (tray.slot_name?.trim() || 'External Slot') : `Tray ${tray.tray_number}`}
+            </DialogTitle>
+            {onReadRfid && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="h-7 px-2 text-xs shrink-0"
+                disabled={readingRfid}
+                onClick={async () => {
+                  if (readingRfid) return;
+                  setReadingRfid(true);
+                  try {
+                    await onReadRfid();
+                  } finally {
+                    if (isMountedRef.current) setReadingRfid(false);
+                  }
+                }}
+                title="Tell the Bambu AMS to re-scan the RFID tag on this tray"
+              >
+                {readingRfid ? <Loader2 className="h-3 w-3 animate-spin" /> : <RefreshCw className="h-3 w-3" />}
+                Re-read RFID
+              </Button>
+            )}
+          </div>
           <DialogDescription>
             {suggested.size > 0
               ? 'SpoolmanSync doesn\'t know the Bambu spool in this tray yet. The spools that match it are listed first.'

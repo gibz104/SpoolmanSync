@@ -7,8 +7,9 @@ import { Badge } from '@/components/ui/badge';
 import { Card, CardAction, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { TraySlot, type SyncToPrinterOptions } from './tray-slot';
 import type { DryingDialogTarget } from './ams-drying-dialog';
-import type { HATray } from '@/lib/api/homeassistant';
+import type { HAAMSEnvironment, HATray } from '@/lib/api/homeassistant';
 import type { Spool } from '@/lib/api/spoolman';
+import { actionableDryingBlockers } from '@/lib/ams-drying';
 import type { SpoolMoistureWarning, UnitMoistureSummary } from '@/lib/moisture-format';
 import type { RunoutWarning } from '@/lib/runout-guard';
 
@@ -39,6 +40,7 @@ interface AMSWithSpools {
   model?: string;
   can_dry?: boolean;
   max_drying_temp?: number;
+  environment?: HAAMSEnvironment;
   trays: TrayWithSpool[];
   moisture?: UnitMoistureSummary;
   is_dryer?: boolean;
@@ -60,6 +62,7 @@ interface PrinterCardProps {
   onSpoolAssign: (trayId: string, spoolId: number, saveSerial?: boolean) => void;
   onSpoolUnassign: (spoolId: number) => void;
   onSyncToPrinter?: (trayId: string, spoolId: number, options?: SyncToPrinterOptions) => Promise<boolean>;
+  onReadRfid?: (trayId: string) => Promise<boolean>;
   onMarkDried?: (spoolId: number) => Promise<void>;
   onWeighSpool?: (spoolId: number, grossWeight: number) => Promise<boolean>;
   onApplyAmsEstimate?: (trayId: string, trayUuid: string, spoolId: number) => Promise<boolean>;
@@ -88,6 +91,7 @@ export function PrinterCard({
   onSpoolAssign,
   onSpoolUnassign,
   onSyncToPrinter,
+  onReadRfid,
   onMarkDried,
   onWeighSpool,
   onApplyAmsEstimate,
@@ -214,43 +218,51 @@ export function PrinterCard({
                       </Button>
                     )
                   ) : (
-                    onStartDrying && (
-                      <Button
-                        type="button"
-                        variant="outline"
-                        size="sm"
-                        className="h-6 px-2 text-[11px] gap-1"
-                        onClick={() =>
-                          onStartDrying({
-                            deviceId: ams.device_id!,
-                            printerName: printer.name,
-                            amsName: ams.name,
-                            model: ams.model,
-                            maxHardwareTemp: ams.max_drying_temp ?? 65,
-                            loadedSpools: ams.trays.flatMap((t) => {
-                              if (t.assigned_spool) {
-                                return [{
-                                  name: t.assigned_spool.filament.name || t.assigned_spool.filament.material || `Spool #${t.assigned_spool.id}`,
-                                  material: t.assigned_spool.filament.material || 'Unknown',
-                                }];
-                              }
-                              const trayName = t.name?.trim() || '';
-                              if (trayName && trayName.toLowerCase() !== 'empty') {
-                                return [{
-                                  name: trayName,
-                                  material: t.material || 'Unknown',
-                                }];
-                              }
-                              return [];
-                            }),
-                          })
-                        }
-                        title={`Start filament drying on ${ams.name}`}
-                      >
-                        <Flame className="h-3 w-3 text-orange-500" />
-                        Dry
-                      </Button>
-                    )
+                    onStartDrying && (() => {
+                      const dryingBlockers = actionableDryingBlockers(ams.environment?.drying_blocked_reasons);
+                      return (
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          className="h-6 px-2 text-[11px] gap-1"
+                          onClick={() =>
+                            onStartDrying({
+                              deviceId: ams.device_id!,
+                              printerName: printer.name,
+                              amsName: ams.name,
+                              model: ams.model,
+                              maxHardwareTemp: ams.max_drying_temp ?? 65,
+                              dryingBlockedReasons: ams.environment?.drying_blocked_reasons,
+                              loadedSpools: ams.trays.flatMap((t) => {
+                                if (t.assigned_spool) {
+                                  return [{
+                                    name: t.assigned_spool.filament.name || t.assigned_spool.filament.material || `Spool #${t.assigned_spool.id}`,
+                                    material: t.assigned_spool.filament.material || 'Unknown',
+                                  }];
+                                }
+                                const trayName = t.name?.trim() || '';
+                                if (trayName && trayName.toLowerCase() !== 'empty') {
+                                  return [{
+                                    name: trayName,
+                                    material: t.material || 'Unknown',
+                                  }];
+                                }
+                                return [];
+                              }),
+                            })
+                          }
+                          title={
+                            dryingBlockers.length > 0
+                              ? `Drying currently blocked: ${dryingBlockers.join('; ')}`
+                              : `Start filament drying on ${ams.name}`
+                          }
+                        >
+                          <Flame className="h-3 w-3 text-orange-500" />
+                          Dry
+                        </Button>
+                      );
+                    })()
                   )
                 )}
               </div>
@@ -268,6 +280,7 @@ export function PrinterCard({
                       onAssign={(spoolId, saveSerial) => onSpoolAssign(trayKey, spoolId, saveSerial)}
                       onUnassign={onSpoolUnassign}
                       onSyncToPrinter={tray.can_sync_to_printer && onSyncToPrinter ? (spoolId, opts) => onSyncToPrinter(trayKey, spoolId, opts) : undefined}
+                      onReadRfid={printer.brand === 'bambu_lab' && !tray.is_external && tray.entity_id.startsWith('sensor.') && onReadRfid ? () => onReadRfid(trayKey) : undefined}
                       onMarkDried={onMarkDried}
                       onWeighSpool={onWeighSpool}
                       onApplyAmsEstimate={onApplyAmsEstimate}

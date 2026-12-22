@@ -11,6 +11,48 @@ export const DRYING_MIN_TEMP = 45;
 export const DRYING_MIN_HOURS = 1;
 export const DRYING_MAX_HOURS = 24;
 
+/**
+ * Human-readable labels for `ha-bambulab` `drying_blocked` reason codes
+ * (matching upstream `AMS_DRYING_BLOCKED_REASONS` in PR #2524 / v3.0.2+).
+ */
+export const DRYING_BLOCKED_LABELS: Record<string, string> = {
+  task_occupied: 'A print or other task is running',
+  insufficient_power: 'Not enough power',
+  ams_busy: 'AMS is busy',
+  filament_at_ams_outlet: 'Filament is in the AMS outlet',
+  initiating_drying: 'Drying is starting',
+  not_supported_in_2d_mode: 'Not available in 2D mode',
+  drying_in_progress: 'Already drying',
+  upgrading: 'Firmware update in progress',
+  insufficient_power_need_plugin_power: 'Not enough power: plug-in power needed',
+  closing_drying: 'Drying is stopping',
+  filament_at_ams_outlet_manual_unload: 'Filament is in the AMS outlet: unload it by hand',
+  unknown: 'Drying is currently blocked by the printer',
+};
+
+/** Format a single `drying_blocked` reason code for display. */
+export function formatDryingBlockedReason(code: string): string {
+  const normalized = code.trim().toLowerCase();
+  if (!normalized || normalized === 'none') return '';
+  if (DRYING_BLOCKED_LABELS[normalized]) return DRYING_BLOCKED_LABELS[normalized];
+  const spaced = normalized.replace(/_/g, ' ');
+  return spaced.charAt(0).toUpperCase() + spaced.slice(1);
+}
+
+/** Return human-readable active drying blockers (excluding empty/`none`/`drying_in_progress`). */
+export function actionableDryingBlockers(reasons: string[] | undefined): string[] {
+  if (!Array.isArray(reasons) || reasons.length === 0) return [];
+  const out: string[] = [];
+  for (const raw of reasons) {
+    if (typeof raw !== 'string') continue;
+    const normalized = raw.trim().toLowerCase();
+    if (!normalized || normalized === 'none' || normalized === 'drying_in_progress') continue;
+    const label = formatDryingBlockedReason(normalized);
+    if (label && !out.includes(label)) out.push(label);
+  }
+  return out;
+}
+
 export interface DryingRecommendation {
   temp: number;
   duration: number;

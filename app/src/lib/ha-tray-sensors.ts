@@ -24,6 +24,7 @@ import prisma from '@/lib/db';
 import {
   AMS_3H_NUMBER,
   AMS_3P_NUMBER,
+  AMS_LITE_MIXED_NUMBER,
   HomeAssistantClient,
   type HAAMS,
   type HAPrinter,
@@ -191,6 +192,8 @@ export function buildTraySensorEntityId(
       slotSlug = `ams_3h_tray_${tray.tray_number}_spool`;
     } else if (unit.ams_number === AMS_3P_NUMBER) {
       slotSlug = `ams_3p_tray_${tray.tray_number}_spool`;
+    } else if (unit.ams_number === AMS_LITE_MIXED_NUMBER) {
+      slotSlug = `ams_lite_tray_${tray.tray_number}_spool`;
     } else if (unit.ams_number >= 128) {
       slotSlug = `ams_ht_${unit.ams_number - 127}_tray_${tray.tray_number}_spool`;
     } else {

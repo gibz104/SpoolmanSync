@@ -2,7 +2,15 @@
  * Which Home Assistant entities the usage tracker reads for each printer, built
  * from the same discovery the dashboard uses.
  */
-import { AMS_3H_NAME, AMS_3H_NUMBER, AMS_3P_NAME, AMS_3P_NUMBER, type HAPrinter } from '@/lib/api/homeassistant';
+import {
+  AMS_3H_NAME,
+  AMS_3H_NUMBER,
+  AMS_3P_NAME,
+  AMS_3P_NUMBER,
+  AMS_LITE_MIXED_NUMBER,
+  AMS_LITE_NAME,
+  type HAPrinter,
+} from '@/lib/api/homeassistant';
 
 export type Brand = 'bambu_lab' | 'creality';
 
@@ -75,6 +83,7 @@ export function watchFor(printer: HAPrinter): PrinterWatch | null {
       // from one is billed by which tray fed when.
       if (ams.ams_number >= 128) name(`AMS HT ${ams.ams_number - 127}`, key);
       else if (ams.ams_number <= 4) name(`AMS ${ams.ams_number} Tray ${tray.tray_number}`, key);
+      else if (ams.ams_number === AMS_LITE_MIXED_NUMBER) name(`${AMS_LITE_NAME} Tray ${tray.tray_number}`, key);
       else if (ams.ams_number === AMS_3H_NUMBER) name(`${AMS_3H_NAME} Tray ${tray.tray_number}`, key);
       else if (ams.ams_number === AMS_3P_NUMBER) name(`${AMS_3P_NAME} Tray ${tray.tray_number}`, key);
     }

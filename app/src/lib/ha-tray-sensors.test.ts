@@ -81,6 +81,7 @@ import {
   AMS_3H_NUMBER,
   AMS_3P_NAME,
   AMS_3P_NUMBER,
+  AMS_LITE_MIXED_NUMBER,
   type HAPrinter,
 } from '@/lib/api/homeassistant';
 import type { Spool } from '@/lib/api/spoolman';
@@ -212,6 +213,8 @@ describe('HA tray spool sensors (#117)', () => {
         .toBe('sensor.spoolmansync_x1c_00m09a350100123_ams_3h_tray_9_spool');
       expect(buildTraySensorEntityId(bambu, { ams_number: AMS_3P_NUMBER }, { tray_number: 7 }))
         .toBe('sensor.spoolmansync_x1c_00m09a350100123_ams_3p_tray_7_spool');
+      expect(buildTraySensorEntityId(bambu, { ams_number: AMS_LITE_MIXED_NUMBER }, { tray_number: 2 }))
+        .toBe('sensor.spoolmansync_x1c_00m09a350100123_ams_lite_tray_2_spool');
       expect(buildTraySensorEntityId(bambu, { ams_number: 128 }, { tray_number: 1 }))
         .toBe('sensor.spoolmansync_x1c_00m09a350100123_ams_ht_1_tray_1_spool');
       expect(buildTraySensorEntityId(bambu, { ams_number: 129 }, { tray_number: 1 }))

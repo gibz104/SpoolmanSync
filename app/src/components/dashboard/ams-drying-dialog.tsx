@@ -1,7 +1,7 @@
 'use client';
 
 import { useState } from 'react';
-import { Flame, Loader2 } from 'lucide-react';
+import { AlertTriangle, Flame, Loader2 } from 'lucide-react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
@@ -19,6 +19,7 @@ import {
   DRYING_MAX_HOURS,
   DRYING_MIN_HOURS,
   DRYING_MIN_TEMP,
+  actionableDryingBlockers,
   recommendDryingSettings,
 } from '@/lib/ams-drying';
 
@@ -28,6 +29,7 @@ export interface DryingDialogTarget {
   amsName: string;
   model?: string;
   maxHardwareTemp: number;
+  dryingBlockedReasons?: string[];
   loadedSpools: Array<{ name: string; material: string }>;
 }
 
@@ -61,6 +63,7 @@ function AmsDryingForm({
     target.loadedSpools.map((s) => s.material),
     target.maxHardwareTemp
   );
+  const blockers = actionableDryingBlockers(target.dryingBlockedReasons);
   const [tempInput, setTempInput] = useState(String(recommendation.temp));
   const [durationInput, setDurationInput] = useState(String(recommendation.duration));
   const [rotateTray, setRotateTray] = useState(false);
@@ -131,6 +134,16 @@ function AmsDryingForm({
       </DialogHeader>
 
       <div className="space-y-4">
+        {blockers.length > 0 && (
+          <div className="flex items-start gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-800 dark:border-amber-700 dark:bg-amber-900/20 dark:text-amber-300">
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" />
+            <div>
+              <span className="font-medium">Drying currently blocked by printer: </span>
+              {blockers.join('; ')}.
+            </div>
+          </div>
+        )}
+
         {target.loadedSpools.length > 0 && (
           <div className="rounded-lg border bg-muted/40 px-3 py-2 text-xs">
             <span className="font-medium">Loaded spools: </span>

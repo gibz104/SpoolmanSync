@@ -1,6 +1,11 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { NextRequest } from 'next/server';
-import { recommendDryingSettings, validateStartDrying } from './ams-drying';
+import {
+  actionableDryingBlockers,
+  formatDryingBlockedReason,
+  recommendDryingSettings,
+  validateStartDrying,
+} from './ams-drying';
 
 vi.mock('@/lib/db', () => ({ default: {} }));
 const mockCreateActivityLog = vi.fn();
@@ -187,5 +192,61 @@ describe('POST /api/printers/drying route guards', () => {
     const body = await res.json();
     expect(body.error).toBe('Failed to send drying command');
     expect(body.error).not.toContain('10.1.2.3');
+  });
+
+  it('surfaces Home Assistant HTTP 400 ServiceValidationError messages and allows 85C on AMS 3H', async () => {
+    const mockClient = {
+      discoverPrinters: vi.fn().mockResolvedValue([
+        {
+          brand: 'bambu_lab',
+          name: 'A1',
+          state: 'idle',
+          ams_units: [{ device_id: 'dev_ams3h', name: 'AMS 3H', can_dry: true, max_drying_temp: 85, trays: [] }],
+          external_spools: [],
+        },
+      ]),
+      callService: vi.fn()
+        .mockResolvedValueOnce({})
+        .mockRejectedValueOnce(new Error(
+          'HA API error: 400 - {"message":"Printer firmware does not support starting or stopping AMS drying remotely."}'
+        )),
+    };
+    vi.spyOn(HomeAssistantClient, 'fromConnection').mockResolvedValue(mockClient as unknown as InstanceType<typeof HomeAssistantClient>);
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    const ok85 = await dryingPost(new NextRequest('http://localhost/api/printers/drying', {
+      method: 'POST',
+      body: JSON.stringify({ action: 'start', deviceId: 'dev_ams3h', temp: 85, duration: 6 }),
+    }));
+    expect(ok85.status).toBe(200);
+    expect(mockClient.callService).toHaveBeenCalledWith('bambu_lab', 'start_filament_drying', {
+      device_id: 'dev_ams3h',
+      temp: 85,
+      duration: 6,
+      rotate_tray: false,
+    });
+
+    const validationErr = await dryingPost(new NextRequest('http://localhost/api/printers/drying', {
+      method: 'POST',
+      body: JSON.stringify({ action: 'start', deviceId: 'dev_ams3h', temp: 65, duration: 4 }),
+    }));
+    expect(validationErr.status).toBe(400);
+    expect(await validationErr.json()).toEqual({
+      error: 'Printer firmware does not support starting or stopping AMS drying remotely.',
+    });
+  });
+});
+
+describe('drying_blocked reason formatting', () => {
+  it('maps known ha-bambulab reason codes and filters non-actionable values', () => {
+    expect(formatDryingBlockedReason('insufficient_power_need_plugin_power'))
+      .toBe('Not enough power: plug-in power needed');
+    expect(formatDryingBlockedReason('filament_at_ams_outlet_manual_unload'))
+      .toBe('Filament is in the AMS outlet: unload it by hand');
+    expect(formatDryingBlockedReason('future_blocker_reason')).toBe('Future blocker reason');
+    expect(formatDryingBlockedReason('none')).toBe('');
+
+    expect(actionableDryingBlockers(['none', 'drying_in_progress', 'insufficient_power', 'ams_busy', 'ams_busy']))
+      .toEqual(['Not enough power', 'AMS is busy']);
   });
 });

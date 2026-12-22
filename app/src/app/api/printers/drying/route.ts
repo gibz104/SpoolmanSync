@@ -18,6 +18,29 @@ const BUSY_PRINTER_STATES = new Set([
 const OFFLINE_PRINTER_STATES = new Set(['unavailable', 'unknown', 'offline']);
 
 /**
+ * Extract a concise validation message from Home Assistant's HTTP 400/422 JSON
+ * response (`ServiceValidationError` -> `{"message": "..."}`), avoiding raw HTML
+ * or internal error details.
+ */
+function extractHAValidationMessage(error: unknown): string | null {
+  if (!(error instanceof Error)) return null;
+  const match = error.message.match(/^HA API error: (400|422) - ([\s\S]+)$/);
+  if (!match) return null;
+  const rawBody = match[2].trim();
+  if (!rawBody.startsWith('{')) return null;
+  try {
+    const parsed = JSON.parse(rawBody) as { message?: unknown };
+    if (typeof parsed.message === 'string') {
+      const cleaned = parsed.message.replace(/\s+/g, ' ').trim();
+      if (cleaned) return cleaned.slice(0, 200);
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+/**
  * POST /api/printers/drying
  * Start or stop Bambu Lab AMS filament drying via `bambu_lab.start_filament_drying`
  * or `bambu_lab.stop_filament_drying` (AMS 2 Pro, AMS HT, AMS 3H).
@@ -118,6 +141,10 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ success: true, action: 'start', payload: validated.payload });
   } catch (error) {
     console.error('Error controlling AMS drying:', error);
+    const haValidationMsg = extractHAValidationMessage(error);
+    if (haValidationMsg) {
+      return NextResponse.json({ error: haValidationMsg }, { status: 400 });
+    }
     const raw = error instanceof Error ? error.message : '';
     const msg = raw.includes('HA API error: 400') || raw.includes('HA API error: 500')
       ? 'Printer rejected the drying command. Check ha-bambulab version and LAN/Developer Mode.'

@@ -72,6 +72,8 @@ export interface HAAMSEnvironment {
   drying_entity_id?: string;
   /** All discovered drying remaining-time entity IDs for this unit (e.g. multi-zone AMS 3H). */
   drying_entity_ids?: string[];
+  /** Active `drying_blocked` reason codes from ha-bambulab 3.0.2+ (e.g. `insufficient_power`, `filament_at_ams_outlet`). */
+  drying_blocked_reasons?: string[];
 }
 
 export interface HASensorOption {
@@ -84,11 +86,11 @@ export interface HASensorOption {
 export interface HAAMS {
   entity_id: string;
   name: string;
-  ams_number: number;  // 1-4 for regular AMS, 33 for AMS 3H, 34 for AMS 3P, 128+ for AMS HT
+  ams_number: number;  // 1-4 for regular AMS, 17 for A2L AMS Lite, 33 for AMS 3H, 34 for AMS 3P, 128+ for AMS HT
   device_id?: string;  // HA device id for AMS services (e.g. start_filament_drying)
-  model?: string;      // HA device model (e.g. "AMS 2 Pro", "AMS HT", "AMS 3H", "AMS 3P")
+  model?: string;      // HA device model (e.g. "AMS 2 Pro", "AMS HT", "AMS 3H", "AMS 3P", "AMS Lite")
   can_dry?: boolean;   // True when unit supports bambu_lab.start_filament_drying
-  max_drying_temp?: number; // 85 for AMS HT, 65 for AMS 2 Pro / AMS 3H
+  max_drying_temp?: number; // 85 for AMS HT and AMS 3H, 65 for AMS 2 Pro
   trays: HATray[];
   environment?: HAAMSEnvironment;
   is_dryer?: boolean;
@@ -1135,11 +1137,18 @@ export class HomeAssistantClient {
 
         if (trayEntities.length > 0) {
           // The AMS 3H (H3C nine-tray) and AMS 3P (P3C seven-tray) are distinct
-          // rack AMS device types. Detect them before numbering so they keep
-          // their own display names and stable numeric ids.
+          // rack AMS device types, and an A2L's AMS Lite sits on bus unit 16
+          // (device name suffix `_AMS_17`). Detect them before numbering so they
+          // keep their own display names and stable numeric ids.
           const isAms3h = isAms3hDevice(childDevice);
           const isAms3p = !isAms3h && isAms3pDevice(childDevice);
-          const amsNumber = isAms3h ? AMS_3H_NUMBER : isAms3p ? AMS_3P_NUMBER : parseAmsNumber(childDevice);
+          const parsedAmsNumber = parseAmsNumber(childDevice);
+          const isAmsLiteMixed = !isAms3h && !isAms3p && parsedAmsNumber === AMS_LITE_MIXED_NUMBER;
+          const amsNumber = isAms3h ? AMS_3H_NUMBER : isAms3p ? AMS_3P_NUMBER : parsedAmsNumber;
+          const dryingBlockedEntity = pickBestEntity(
+            childEntities.filter(e => getEffectiveTranslationKey(e) === 'drying_blocked'),
+            stateMap
+          );
           const humidityIndexEntity = pickBestEntity(
             childEntities.filter(e => getEffectiveTranslationKey(e) === 'humidity_index'),
             stateMap
@@ -1301,6 +1310,25 @@ export class HomeAssistantClient {
             }
           }
 
+          if (dryingBlockedEntity) {
+            const st = stateMap.get(dryingBlockedEntity.entity_id);
+            const rawReasons = Array.isArray(st?.attributes?.reasons)
+              ? st.attributes.reasons
+                  .filter((r): r is string => typeof r === 'string')
+                  .map((r) => r.trim())
+                  .filter((r) => r.length > 0 && r !== 'none')
+              : [];
+            const stateReason = typeof st?.state === 'string' ? st.state.trim() : '';
+            const reasons = rawReasons.length > 0
+              ? [...new Set(rawReasons)]
+              : stateReason && stateReason !== 'none' && stateReason !== 'unavailable' && stateReason !== 'unknown'
+                ? [stateReason]
+                : [];
+            if (reasons.length > 0) {
+              environment.drying_blocked_reasons = reasons;
+            }
+          }
+
           const hasEnv = Object.keys(environment).length > 0;
           const amsModel = childDevice.model?.trim() || undefined;
           const isAmsHt = amsNumber >= 128 || /ams[- ]?ht/i.test(amsModel ?? '');
@@ -1308,18 +1336,29 @@ export class HomeAssistantClient {
           const canDry = Boolean(
             childDevice.id &&
             !isAms3p &&
-            (isAms2 || isAmsHt || isAms3h || (!amsModel && Boolean(dryingEntity) && !/^ams(\s+lite)?$/i.test(amsModel ?? '')))
+            !isAmsLiteMixed &&
+            (
+              isAms2 ||
+              isAmsHt ||
+              isAms3h ||
+              Boolean(dryingBlockedEntity) ||
+              (!amsModel && Boolean(dryingEntity) && !/^ams(\s+lite)?$/i.test(amsModel ?? ''))
+            )
           );
-          const maxDryingTemp = canDry ? (isAmsHt ? 85 : 65) : undefined;
+          // Bambu Studio dryer specs (ha-bambulab PR #2524): AMS 2 Pro caps at 65 C;
+          // AMS HT and AMS 3H support up to 85 C.
+          const maxDryingTemp = canDry ? (isAmsHt || isAms3h ? 85 : 65) : undefined;
           const ams: HAAMS = {
             entity_id: humidityIndexEntity?.entity_id || humidityPctEntity?.entity_id || zoneHumidityEntities[0]?.entity_id || trayEntities[0].entity_id,
             name: isAms3h
               ? AMS_3H_NAME
               : isAms3p
                 ? AMS_3P_NAME
-                : amsNumber >= 128
-                  ? `AMS HT${amsNumber > 128 ? ` ${amsNumber - 127}` : ''}`
-                  : `AMS ${amsNumber}`,
+                : isAmsLiteMixed
+                  ? AMS_LITE_NAME
+                  : amsNumber >= 128
+                    ? `AMS HT${amsNumber > 128 ? ` ${amsNumber - 127}` : ''}`
+                    : `AMS ${amsNumber}`,
             ams_number: amsNumber,
             device_id: childDevice.id,
             ...(amsModel ? { model: amsModel } : {}),
@@ -2343,6 +2382,13 @@ export const AMS_3H_NUMBER = 33;
 export const AMS_3H_NAME = 'AMS 3H';
 export const AMS_3P_NUMBER = 34;
 export const AMS_3P_NAME = 'AMS 3P';
+/**
+ * On an A2L printer, the AMS Lite sits on firmware bus unit 16 (not 0), so
+ * ha-bambulab names its HA device `{Model}_{Serial}_AMS_17` and reports its
+ * slicer weights under `"AMS Lite Tray 1"` .. `"AMS Lite Tray 4"` (PR #2543).
+ */
+export const AMS_LITE_MIXED_NUMBER = 17;
+export const AMS_LITE_NAME = 'AMS Lite';
 
 /**
  * Detect the AMS 3H from the device registry. The upstream merged parser keys

@@ -18,7 +18,7 @@
  *   changed by hand is left alone.
  */
 import prisma from '@/lib/db';
-import { AMS_3H_NAME, AMS_3P_NAME, HomeAssistantClient } from '@/lib/api/homeassistant';
+import { AMS_3H_NAME, AMS_3P_NAME, AMS_LITE_NAME, HomeAssistantClient } from '@/lib/api/homeassistant';
 import { getVirtualPrinters, virtualSlotKey } from '@/lib/virtual-printers';
 import {
   SPOOLMAN_LOCATION_MAX,
@@ -190,6 +190,11 @@ export function legacyTraySuffixes(
     (amsName === AMS_3P_NAME && trayNumber <= 7)
   ) {
     for (const g of [granularity, ...seenGranularities]) add(realTraySuffix('AMS 1', trayNumber, false, undefined, g));
+  }
+  // An A2L's AMS Lite sits on bus unit 16 (device suffix "_AMS_17") and was
+  // labeled "AMS 17" before SpoolmanSync recognized it as "AMS Lite".
+  if (amsName === AMS_LITE_NAME && trayNumber <= 4) {
+    for (const g of [granularity, ...seenGranularities]) add(realTraySuffix('AMS 17', trayNumber, false, undefined, g));
   }
 
   // Labels written while a different granularity was selected.

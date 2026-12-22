@@ -21,6 +21,7 @@ const discoverPrinters = vi.hoisted(() => vi.fn());
 vi.mock('@/lib/api/homeassistant', () => ({
   AMS_3H_NAME: 'AMS 3H',
   AMS_3P_NAME: 'AMS 3P',
+  AMS_LITE_NAME: 'AMS Lite',
   HomeAssistantClient: { fromConnection: async () => ({ discoverPrinters }) },
 }));
 

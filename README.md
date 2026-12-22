@@ -9,7 +9,7 @@
 
 SpoolmanSync is a web app for AMS filament management and [Spoolman](https://github.com/Donkie/Spoolman) inventory sync. It tracks which spool is loaded in each printer slot, deducts filament used during every print, monitors AMS/CFS humidity, and warns you before a spool runs out.
 
-Works with **Bambu Lab** (X1C, P1S, P2S, A1, H2D, H2C, X2D, H3C, P3C with AMS, AMS 2 Pro, AMS HT, AMS Lite, AMS 3H, AMS 3P) and **Creality** (K1, K2, K2 Plus, Hi, Ender 3 V3 with CFS or external spool). Supports filament from **any brand**. No YAML editing required.
+Works with **Bambu Lab** (X1C, P1S, P2S, A1, A2L, H2D, H2C, X2D, H3C, P3C with AMS, AMS 2 Pro, AMS HT, AMS Lite, AMS 3H, AMS 3P) and **Creality** (K1, K2, K2 Plus, Hi, Ender 3 V3 with CFS or external spool). Supports filament from **any brand**. No YAML editing required.
 
 [Install](#installation) · [Features](#features) · [Compare Tools](#how-spoolmansync-compares) · [Screenshots](#screenshots) · [FAQ](#faq)
 
@@ -22,7 +22,7 @@ Works with **Bambu Lab** (X1C, P1S, P2S, A1, H2D, H2C, X2D, H3C, P3C with AMS, A
 - **Any filament brand**: Works with Polymaker, Sunlu, Elegoo, Hatchbox, eSUN, Bambu Lab, and generic spools.
 - **Click, QR, NFC, and OpenPrintTag assignment**: Assign spools from the web UI, print QR label sheets, write NFC stickers, scan Spoolman 0.27+ spool/filament tags and slot tags, decode OpenPrintTag spools (Spoolman 0.27.1+), or pair ESPHome/PN532 hardware readers via Spoolman's tag scan relay.
 - **Quick scale weigh-in & AMS estimates**: Enter a spool's gross scale weight inside the tray dialog (`Weigh`) to sync its remaining weight in Spoolman without leaving the dashboard, or apply a one-click Bambu AMS weight estimate (`Use AMS est.`) on RFID spools when your printer reports `remaining_weight_g`.
-- **Bambu RFID auto-match**: Remembers each Bambu spool serial (`tray_uuid`) without stealing or overwriting existing serials, auto-assigns spools on future swaps, and supports disabling automatic learning in Settings.
+- **Bambu RFID auto-match & re-read**: Remembers each Bambu spool serial (`tray_uuid`) without stealing or overwriting existing serials, auto-assigns spools on future swaps, supports disabling automatic learning in Settings, and offers a one-click **Re-read RFID** action inside Bambu AMS tray dialogs (`bambu_lab.read_rfid`).
 - **Bambu AMS and Creality CFS write-back (opt-in)**: Push third-party spool material, color, and nozzle temperatures back to non-RFID Bambu slots (`bambu_lab.set_filament`, with a live searchable profile picker from `bambu_lab.get_filament_data`) or Creality CFS slots (`ha_creality_ws.set_cfs_material`, requires `ha_creality_ws` 0.9.9+, experimental).
 - **Home Assistant tray spool sensors (opt-in)**: Publish one `sensor.spoolmansync_*` entity per printer tray to Home Assistant via its REST API with remaining weight in grams and filament details (material, vendor, color, remaining %, spool ID, location, last dried), ready for HA dashboards and `ha-bambulab`'s AMS Card (`Custom Remaining Sensor`).
 - **Per-printer auto-clear & empty-tray debounce**: Disable automatic empty-tray clearing globally or per printer (while keeping Bambu RFID auto-matching active), or add a server-side empty-tray debounce (up to 5 minutes) to ignore brief filament-loading flickers.
@@ -149,7 +149,7 @@ Configure delivery once under **Settings -> Notification Channels**:
 Supported alert types and drying controls:
 - **Pre-Print Runout Guard**: Compares starting print weight (Bambu slicer + margin, or Creality minimum weight) against remaining spool weight. Ignores trays covered by a matching backup spool on the same printer. Warn only.
 - **AMS, CFS, and Dry-Box Humidity**: Displays live humidity and temperature pills on Bambu AMS (exact `%`, AMS 3H/3P zone worst-case `%`, or 1-5 index), Creality CFS, and Virtual Printers linked to HA sensors. Optional alerts warn when humidity exceeds material limits (PA/Nylon 20%, TPU/PC 25%, PETG/ABS/ASA 35%, PLA 50%). Tracks `last_dried` in Spoolman via one-tap **Mark dried**, automatic detection when Bambu AMS 2 Pro / AMS HT / AMS 3H drying finishes, or when removing a spool from a Virtual Printer marked as a dryer.
-- **AMS Drying Control**: Start or stop filament drying directly from the dashboard on AMS 2 Pro, AMS HT, and AMS 3H units (`bambu_lab.start_filament_drying` / `stop_filament_drying`). Temperature defaults to the safest limit for the lowest-temperature filament loaded in that AMS and caps at the hardware maximum (65 C on AMS 2 Pro/3H, 85 C on AMS HT).
+- **AMS Drying Control**: Start or stop filament drying directly from the dashboard on AMS 2 Pro, AMS HT, and AMS 3H units (`bambu_lab.start_filament_drying` / `stop_filament_drying`). Temperature defaults to the safest limit for the lowest-temperature filament loaded in that AMS, caps at the hardware maximum (65 C on AMS 2 Pro, 85 C on AMS HT and AMS 3H), and displays printer-reported drying blockers (`drying_blocked`) when available on `ha-bambulab` 3.0.2+.
 - **Low Stock Alerts**: Fires only when you are down to your last spool of a filament group below your percentage or gram threshold.
 
 ## Troubleshooting

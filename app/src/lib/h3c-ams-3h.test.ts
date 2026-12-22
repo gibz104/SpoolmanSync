@@ -20,6 +20,8 @@ const {
   AMS_3H_NUMBER,
   AMS_3P_NAME,
   AMS_3P_NUMBER,
+  AMS_LITE_MIXED_NUMBER,
+  AMS_LITE_NAME,
   filterNonPrinterBambuEntries,
 } = await import('./api/homeassistant');
 const { watchFor, watchedEntities } = await import('./usage/printers');
@@ -827,5 +829,102 @@ describe('HomeAssistantClient HTTP timeouts and Creality _2 deduplication', () =
     expect(k2.external_spools[0].entity_id).toBe('sensor.k2_cfs_external_filament_2');
     expect(k2.used_material_entity).toBe('sensor.k2_used_material_length_2');
     expect(k2.print_progress_entity).toBe('sensor.k2_print_progress_2');
+  });
+
+  it('discovers A2L AMS Lite (_AMS_17) as "AMS Lite", maps slicer names, and leaves A1 AMS Lite (_AMS_1) unchanged', async () => {
+    const a2lRegistry = amsRegistry({
+      printer: { model: 'A2L', name: 'A2L' },
+      ams: {
+        model: 'AMS Lite',
+        name: `A2L_${SERIAL}_AMS_17`,
+        trays: [1, 2, 3, 4].map((n) => ({ n, mode: 'placeholder' as TrayMode })),
+      },
+    });
+    const a2lPrinters = await discover(a2lRegistry);
+    expect(a2lPrinters).toHaveLength(1);
+    const a2lAms = a2lPrinters[0].ams_units[0];
+    expect(a2lAms.name).toBe(AMS_LITE_NAME);
+    expect(a2lAms.ams_number).toBe(AMS_LITE_MIXED_NUMBER);
+    expect(a2lAms.can_dry).toBeUndefined();
+
+    const a2lWatch = watchFor(a2lPrinters[0])!;
+    expect(a2lWatch.slicerNames).toEqual({
+      'AMS Lite Tray 1': `H3C_${SERIAL}_AMS_${AMS_SERIAL}_tray_1`,
+      'AMS Lite Tray 2': `H3C_${SERIAL}_AMS_${AMS_SERIAL}_tray_2`,
+      'AMS Lite Tray 3': `H3C_${SERIAL}_AMS_${AMS_SERIAL}_tray_3`,
+      'AMS Lite Tray 4': `H3C_${SERIAL}_AMS_${AMS_SERIAL}_tray_4`,
+    });
+    expect(legacyTraySuffixes(AMS_LITE_NAME, 2, false)).toContain('AMS 17 Tray 2');
+
+    // A1 / A1 mini AMS Lite sits on unit 0 (_AMS_1) and stays "AMS 1" so existing locations/slicer names never break
+    const a1Registry = amsRegistry({
+      printer: { model: 'A1', name: 'A1' },
+      ams: {
+        model: 'AMS Lite',
+        name: `A1_${SERIAL}_AMS_1`,
+        trays: [1, 2, 3, 4].map((n) => ({ n, mode: 'placeholder' as TrayMode })),
+      },
+    });
+    const a1Printers = await discover(a1Registry);
+    expect(a1Printers[0].ams_units[0].name).toBe('AMS 1');
+    expect(a1Printers[0].ams_units[0].ams_number).toBe(1);
+    expect(watchFor(a1Printers[0])!.slicerNames['AMS 1 Tray 1']).toBe(`H3C_${SERIAL}_AMS_${AMS_SERIAL}_tray_1`);
+  });
+
+  it('caps AMS 3H drying at 85C and surfaces drying_blocked reasons from ha-bambulab 3.0.2+', async () => {
+    const registry = amsRegistry({
+      ams: {
+        model: AMS_3H_NAME,
+        name: `H3C_${SERIAL}_AMS_3H`,
+        trays: [{ n: 1, mode: 'placeholder' }],
+      },
+    });
+    registry.entities.push({
+      entity_id: 'sensor.h3c_ams_3h_drying_blocked',
+      unique_id: `H3C_${SERIAL}_AMS_${AMS_SERIAL}_drying_blocked`,
+      device_id: 'devAMS',
+      platform: 'bambu_lab',
+      translation_key: 'drying_blocked',
+      translation_placeholders: null,
+      disabled_by: null,
+    });
+
+    const client = new HomeAssistantClient('http://ha.test', 'token');
+    Object.assign(client, {
+      getEntityAndDeviceRegistry: async () => registry,
+      getStates: async () => [
+        { entity_id: 'sensor.h3c_print_status', state: 'idle', attributes: {} },
+        { entity_id: 'sensor.h3c_ams_3h_tray_1', state: 'PLA', attributes: {} },
+        {
+          entity_id: 'sensor.h3c_ams_3h_drying_blocked',
+          state: 'insufficient_power_need_plugin_power',
+          attributes: { reasons: ['insufficient_power_need_plugin_power', 'filament_at_ams_outlet', 'none'] },
+        },
+      ],
+    });
+
+    const printers = await client.discoverPrinters();
+    const ams = printers[0].ams_units[0];
+    expect(ams.can_dry).toBe(true);
+    expect(ams.max_drying_temp).toBe(85);
+    expect(ams.environment?.drying_blocked_reasons).toEqual([
+      'insufficient_power_need_plugin_power',
+      'filament_at_ams_outlet',
+    ]);
+
+    // When drying_blocked reads "none" with empty reasons, drying_blocked_reasons is omitted
+    Object.assign(client, {
+      getStates: async () => [
+        { entity_id: 'sensor.h3c_print_status', state: 'idle', attributes: {} },
+        { entity_id: 'sensor.h3c_ams_3h_tray_1', state: 'PLA', attributes: {} },
+        {
+          entity_id: 'sensor.h3c_ams_3h_drying_blocked',
+          state: 'none',
+          attributes: { reasons: [] },
+        },
+      ],
+    });
+    const unblocked = await client.discoverPrinters();
+    expect(unblocked[0].ams_units[0].environment?.drying_blocked_reasons).toBeUndefined();
   });
 });
