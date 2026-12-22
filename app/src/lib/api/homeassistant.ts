@@ -918,16 +918,39 @@ export class HomeAssistantClient {
       const results: T[] = new Array(commands.length);
       let received = 0;
       let nextId = 1;
+      let settled = false;
+
+      const finishResolve = (val: T[]) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timeout);
+        ws.close();
+        resolve(val);
+      };
+
+      const finishReject = (err: Error, closeSocket = true) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timeout);
+        if (closeSocket) ws.close();
+        reject(err);
+      };
 
       const timeout = setTimeout(() => {
-        ws.close();
         const err = new Error('WebSocket command timed out after 30s');
         err.name = 'TimeoutError';
-        reject(err);
+        finishReject(err);
       }, 30000);
 
       ws.on('message', (data: WebSocket.Data) => {
-        const msg = JSON.parse(data.toString());
+        if (settled) return;
+        let msg: { type?: string; message?: string; success?: boolean; error?: unknown; id?: number; result?: T };
+        try {
+          msg = JSON.parse(data.toString());
+        } catch (parseErr) {
+          finishReject(new Error(`WebSocket invalid JSON: ${parseErr instanceof Error ? parseErr.message : String(parseErr)}`));
+          return;
+        }
 
         if (msg.type === 'auth_required') {
           ws.send(JSON.stringify({
@@ -939,30 +962,33 @@ export class HomeAssistantClient {
             ws.send(JSON.stringify({ id: nextId++, ...cmd }));
           }
         } else if (msg.type === 'auth_invalid') {
-          clearTimeout(timeout);
-          ws.close();
-          reject(new Error(`WebSocket authentication failed: ${msg.message || 'invalid token'}`));
+          finishReject(new Error(`WebSocket authentication failed: ${msg.message || 'invalid token'}`));
         } else if (msg.type === 'result') {
           if (!msg.success) {
-            clearTimeout(timeout);
-            ws.close();
-            reject(new Error(`WebSocket command failed: ${JSON.stringify(msg.error)}`));
+            finishReject(new Error(`WebSocket command failed: ${JSON.stringify(msg.error)}`));
             return;
           }
-          const idx = msg.id - 1; // ids are 1-based
-          results[idx] = msg.result;
-          received++;
-          if (received === commands.length) {
-            clearTimeout(timeout);
-            ws.close();
-            resolve(results);
+          const idx = (msg.id ?? 0) - 1; // ids are 1-based
+          if (idx >= 0 && idx < commands.length) {
+            results[idx] = msg.result as T;
+            received++;
+            if (received === commands.length) {
+              finishResolve(results);
+            }
           }
         }
       });
 
       ws.on('error', (err: Error) => {
-        clearTimeout(timeout);
-        reject(new Error(`WebSocket error: ${err.message}`, { cause: err }));
+        finishReject(new Error(`WebSocket error: ${err.message}`, { cause: err }), false);
+      });
+
+      ws.on('close', (code: number, reason: Buffer) => {
+        const reasonText = reason?.toString('utf8').trim();
+        finishReject(
+          new Error(`WebSocket closed before response (code ${code}${reasonText ? `: ${reasonText}` : ''})`),
+          false,
+        );
       });
     });
   }
@@ -2592,12 +2618,13 @@ export function isHAAuthError(err: unknown): boolean {
     /^HA API error: (?:401|403)\b/.test(err.message) ||
     /^Failed to refresh HA access token: (?:400|401|403)\b/.test(err.message) ||
     /^Access token expired\b/.test(err.message) ||
-    /^WebSocket authentication failed:/.test(err.message)
+    /^WebSocket authentication failed:/.test(err.message) ||
+    /^WebSocket error:.*Unexpected server response: (?:401|403)\b/i.test(err.message)
   );
 }
 
 export function isHAOutageError(err: unknown): boolean {
-  if (!err) return false;
+  if (!err || isHAAuthError(err)) return false;
   if (isNetworkError(err) || err instanceof TypeError) return true;
   if (typeof err === 'object') {
     const name = (err as { name?: unknown }).name;
@@ -2606,7 +2633,7 @@ export function isHAOutageError(err: unknown): boolean {
   if (err instanceof Error) {
     if (/^HA API error: (?:502|503|504)\b/.test(err.message)) return true;
     if (/^Failed to refresh HA access token: (?:502|503|504)\b/.test(err.message)) return true;
-    if (/^WebSocket error:/.test(err.message)) return true;
+    if (/^WebSocket (?:error:|closed before response\b)/.test(err.message)) return true;
   }
   return false;
 }

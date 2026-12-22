@@ -118,6 +118,7 @@ function SettingsContent() {
   // Printer states
   const [printers, setPrinters] = useState<ConfigEntry[]>([]);
   const [hiddenPrinters, setHiddenPrinters] = useState<ConfigEntry[]>([]);
+  const [printersLoaded, setPrintersLoaded] = useState(false);
   const [printersError, setPrintersError] = useState<string | null>(null);
   const [retryingPrinters, setRetryingPrinters] = useState(false);
   const printersFetchSeqRef = useRef(0);
@@ -455,6 +456,8 @@ function SettingsContent() {
 
   const fetchPrinters = async () => {
     const seq = ++printersFetchSeqRef.current;
+    const mutationEpoch = settingsMutationEpochRef.current;
+    const hadActiveMutation = activeSettingsMutationsRef.current > 0;
     try {
       const res = await fetch('/api/printers/setup');
       if (seq !== printersFetchSeqRef.current) return;
@@ -472,7 +475,17 @@ function SettingsContent() {
       if (seq !== printersFetchSeqRef.current) return;
       setPrinters(Array.isArray(data.entries) ? data.entries : []);
       setHiddenPrinters(Array.isArray(data.hiddenEntries) ? data.hiddenEntries : []);
+      setPrintersLoaded(true);
       setPrintersError(null);
+      // Sync any server-side pruning of deleted HA entries in never_auto_clear_printers
+      // so the next checkbox toggle cannot resurrect a pruned dead entry_id.
+      const canHydrateOptOuts =
+        !hadActiveMutation &&
+        activeSettingsMutationsRef.current === 0 &&
+        mutationEpoch === settingsMutationEpochRef.current;
+      if (canHydrateOptOuts && Array.isArray(data.neverAutoClearPrinters)) {
+        setNeverAutoClearPrinters(data.neverAutoClearPrinters);
+      }
     } catch (err) {
       if (seq !== printersFetchSeqRef.current) return;
       setPrintersError(err instanceof Error ? err.message : 'Failed to load printers');
@@ -490,25 +503,27 @@ function SettingsContent() {
 
   const removePrinter = async (entryId: string) => {
     setRemovingPrinter(entryId);
-    try {
-      const res = await fetch('/api/printers/setup', {
-        method: 'DELETE',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ entryId }),
-      });
+    await runSettingsMutation(async () => {
+      try {
+        const res = await fetch('/api/printers/setup', {
+          method: 'DELETE',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ entryId }),
+        });
 
-      if (!res.ok) {
-        throw new Error('Failed to remove printer');
+        if (!res.ok) {
+          throw new Error('Failed to remove printer');
+        }
+
+        toast.success('Printer removed');
+        setNeverAutoClearPrinters((prev) => prev.filter((id) => id !== entryId));
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : 'Failed to remove printer');
+      } finally {
+        setRemovingPrinter(null);
       }
-
-      toast.success('Printer removed');
-      setNeverAutoClearPrinters((prev) => prev.filter((id) => id !== entryId));
-      fetchPrinters();
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : 'Failed to remove printer');
-    } finally {
-      setRemovingPrinter(null);
-    }
+    });
+    fetchPrinters();
   };
 
   const readdPrinter = async (entryId: string) => {
@@ -613,6 +628,7 @@ function SettingsContent() {
       printersFetchSeqRef.current += 1;
       setPrinters([]);
       setHiddenPrinters([]);
+      setPrintersLoaded(false);
       setPrintersError(null);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to disconnect');
@@ -1111,15 +1127,24 @@ function SettingsContent() {
 
   const visibleEntryIds = new Set(printers.map((p) => p.entry_id));
   const hiddenTitleById = new Map(hiddenPrinters.map((h) => [h.entry_id, h.title]));
+  const printersKnown = haConnected && printersLoaded && !printersError;
   const autoClearOptions = [
-    ...printers.map((p) => ({ entryId: p.entry_id, title: p.title, unavailable: false })),
+    ...printers.map((p) => ({ entryId: p.entry_id, title: p.title, statusTag: '' })),
     ...neverAutoClearPrinters
       .filter((id) => !visibleEntryIds.has(id))
-      .map((id) => ({
-        entryId: id,
-        title: hiddenTitleById.get(id) || `Removed printer (${id})`,
-        unavailable: true,
-      })),
+      .map((id) => {
+        const hiddenTitle = hiddenTitleById.get(id);
+        if (hiddenTitle) {
+          return { entryId: id, title: hiddenTitle, statusTag: '(hidden)' };
+        }
+        if (printersKnown) {
+          return { entryId: id, title: `Removed printer (${id})`, statusTag: '(unavailable)' };
+        }
+        if (haConnected && !printersError) {
+          return { entryId: id, title: `Saved printer (${id})`, statusTag: '(loading...)' };
+        }
+        return { entryId: id, title: `Saved printer (${id})`, statusTag: '(offline)' };
+      }),
   ];
 
   const syncHaTraySensorsNow = async () => {
@@ -2100,7 +2125,7 @@ function SettingsContent() {
                               <Checkbox
                                 id={`never-auto-clear-printer-${option.entryId}`}
                                 checked={disabled}
-                                disabled={savingAutoClearPrinters}
+                                disabled={savingAutoClearPrinters || removingPrinter !== null}
                                 onCheckedChange={(checked) => {
                                   void toggleAutoClearPrinter(option, checked === true);
                                 }}
@@ -2110,8 +2135,8 @@ function SettingsContent() {
                                 className="text-sm font-normal cursor-pointer"
                               >
                                 {option.title}
-                                {option.unavailable && (
-                                  <span className="ml-1 text-xs text-muted-foreground">(unavailable)</span>
+                                {option.statusTag && (
+                                  <span className="ml-1 text-xs text-muted-foreground">{option.statusTag}</span>
                                 )}
                               </Label>
                             </div>

@@ -1322,5 +1322,89 @@ describe('Per-printer auto-clear opt-out and empty-tray debounce (#118)', () => 
     await vi.advanceTimersByTimeAsync(50);
     const afterCancelLogs = await prisma.activityLog.findMany();
     expect(afterCancelLogs.some((l) => l.details?.includes('ha_unreachable'))).toBe(false);
+
+    // Case 3: Cancelled in-flight task whose print_status getState() rejects must not log spurious print_status_unavailable
+    await prisma.activityLog.deleteMany();
+    let rejectPrintStatus!: (err: Error) => void;
+    let markPrintStatusEntered!: () => void;
+    const printStatusEntered = new Promise<void>((resolve) => { markPrintStatusEntered = resolve; });
+    fromConnection.mockResolvedValue({
+      getTrayEntityRegistry: async () => new Map([
+        [P3C_TRAY, { uniqueId: P3C_UNIQUE, platform: 'bambu_lab', entryId: 'entry_p3c', printStatusEntityId: 'sensor.p3c_print_status', printStatusEntityIds: ['sensor.p3c_print_status'] }],
+      ]),
+      getEntityIdToUniqueIdMap: async () => new Map([[P3C_TRAY, P3C_UNIQUE]]),
+      getState: (entityId: string) => {
+        if (entityId === P3C_TRAY) {
+          return Promise.resolve({ state: 'Empty', attributes: { name: 'Empty' } });
+        }
+        markPrintStatusEntered();
+        return new Promise<never>((_, reject) => { rejectPrintStatus = reject; });
+      },
+      discoverPrinters: async () => [],
+    });
+
+    await webhookPost(makeJsonReq('http://localhost/api/webhook', 'POST', {
+      event: 'tray_change',
+      tray_entity_id: P3C_TRAY,
+      name: 'Empty',
+    }));
+    vi.advanceTimersByTime(5_000);
+    await printStatusEntered;
+
+    clearAllPendingEmptyClears();
+    rejectPrintStatus(new Error('HA socket closed'));
+    await vi.advanceTimersByTimeAsync(50);
+    const afterStatusCancelLogs = await prisma.activityLog.findMany();
+    expect(afterStatusCancelLogs.some((l) => l.details?.includes('print_status_unavailable'))).toBe(false);
+  });
+
+  it('guards immediate empty-tray clear (debounceSeconds=0) against wiping a spool concurrently moved to another tray', async () => {
+    const p3cSpool = makeSpool(123, { active_tray: JSON.stringify(P3C_UNIQUE) });
+    const { spools } = installSpoolman([p3cSpool]);
+
+    let releaseState!: () => void;
+    const stateBlocked = new Promise<void>((resolve) => { releaseState = resolve; });
+    let markStateEntered!: () => void;
+    const stateEntered = new Promise<void>((resolve) => { markStateEntered = resolve; });
+
+    fromConnection.mockResolvedValue({
+      getTrayEntityRegistry: async () => new Map([
+        [P3C_TRAY, { uniqueId: P3C_UNIQUE, platform: 'bambu_lab', entryId: 'entry_p3c', printStatusEntityId: 'sensor.p3c_print_status', printStatusEntityIds: ['sensor.p3c_print_status'] }],
+        [X1C_TRAY, { uniqueId: X1C_UNIQUE, platform: 'bambu_lab', entryId: 'entry_x1c', printStatusEntityId: 'sensor.x1c_print_status', printStatusEntityIds: ['sensor.x1c_print_status'] }],
+      ]),
+      getEntityIdToUniqueIdMap: async () => new Map([
+        [P3C_TRAY, P3C_UNIQUE],
+        [X1C_TRAY, X1C_UNIQUE],
+      ]),
+      getState: async () => {
+        markStateEntered();
+        await stateBlocked;
+        return { state: 'Empty', attributes: { name: 'Empty' } };
+      },
+      discoverPrinters: async () => [],
+    });
+
+    // Tray A immediate empty webhook suspends inside HA live state confirmation
+    const emptyPromise = webhookPost(makeJsonReq('http://localhost/api/webhook', 'POST', {
+      event: 'tray_change',
+      tray_entity_id: P3C_TRAY,
+      name: 'Empty',
+    }));
+    await stateEntered;
+
+    // Concurrently move spool #123 to Tray B via POST /api/spools
+    const moveRes = await spoolsPost(makeJsonReq('http://localhost/api/spools', 'POST', {
+      spoolId: 123,
+      trayId: X1C_UNIQUE,
+    }));
+    expect(moveRes.status).toBe(200);
+    expect(spools[0].extra.active_tray).toBe(JSON.stringify(X1C_UNIQUE));
+
+    // Release Tray A's immediate empty webhook — it must detect the move and leave Tray B intact
+    releaseState();
+    const emptyRes = await emptyPromise;
+    expect(emptyRes.status).toBe(200);
+    expect(await emptyRes.json()).toMatchObject({ status: 'ignored', reason: 'spool_moved_or_unassigned' });
+    expect(spools[0].extra.active_tray).toBe(JSON.stringify(X1C_UNIQUE));
   });
 });

@@ -419,6 +419,7 @@ export async function POST(request: NextRequest) {
                       // Try remaining candidates (e.g. versioned `_2` entity); fail safe below if none succeeded
                     }
                   }
+                  if (!isCurrent()) return;
                   if (readableStatusCount === 0) {
                     await createActivityLog({
                       type: 'tray_change_ignored',
@@ -497,6 +498,9 @@ export async function POST(request: NextRequest) {
           });
         }
 
+        // Disarm any leftover debounced clear if debounce was just lowered to 0.
+        cancelPendingForTray();
+
         // Defense-in-depth: re-query the live HA state before unassigning. A 4-5s
         // empty flicker (issue #65) will already have reverted to filament by the
         // time we process this event, so we can detect and ignore it. Fail safe:
@@ -536,12 +540,23 @@ export async function POST(request: NextRequest) {
           return NextResponse.json({ status: 'ignored', reason: 'ha_unreachable' });
         }
 
-        // Auto-unassign any spool currently assigned to this tray
+        // Auto-unassign any spool currently assigned to this tray (re-verifying the
+        // spool is still on this tray right before PATCH so a concurrent move to
+        // another tray during the HA check or lazy location discovery is never wiped).
         const assignedSpool = findAssignedOnTray(spools);
 
         if (assignedSpool) {
-          console.log(`Tray ${tray_entity_id} is now empty, unassigning spool #${assignedSpool.id}`);
-          await client.unassignSpoolFromTray(assignedSpool.id);
+          const expectedTrays = trayUniqueId !== tray_entity_id
+            ? [trayUniqueId, tray_entity_id]
+            : [trayUniqueId];
+          const outcome = await client.unassignSpoolFromTrayIfOnTray(assignedSpool.id, expectedTrays);
+          if (!outcome.unassigned) {
+            return NextResponse.json({
+              status: 'ignored',
+              reason: 'spool_moved_or_unassigned',
+            });
+          }
+          console.log(`Tray ${tray_entity_id} is now empty, unassigned spool #${assignedSpool.id}`);
 
           // Emit real-time update event
           const updateEvent: SpoolUpdateEvent = {

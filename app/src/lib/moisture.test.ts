@@ -106,6 +106,15 @@ describe('evaluateUnitMoisture', () => {
     expect(wet!.warnings).toHaveLength(1);
   });
 
+  it('treats drying_blocked drying_in_progress as active drying even before drying_remaining_minutes reports', () => {
+    const summary = evaluateUnitMoisture(
+      { drying_blocked_reasons: ['drying_in_progress'] },
+      [],
+    );
+    expect(summary).not.toBeNull();
+    expect(summary!.dryingLabel).toBe('Drying');
+  });
+
   it('formats active drying remaining time for AMS 2 Pro / AMS HT', () => {
     const summary = evaluateUnitMoisture(
       { humidity_percent: 16, temperature: 55, temperature_unit: '°C', drying_active: true, drying_remaining_minutes: 145 },

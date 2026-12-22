@@ -544,6 +544,8 @@ describe('AMS 3P, zone sensors, drying capabilities, and non-printer entry filte
 
     const res = await printerSetupGet();
     expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.neverAutoClearPrinters).toEqual(['e_x1c']);
     // Only e_deleted (missing from raw HA entries) should be pruned from both hidden_printers and never_auto_clear_printers
     const hiddenCall = mockSettingsUpsert.mock.calls.find((c) => c[0].where.key === 'hidden_printers');
     expect(hiddenCall).toBeDefined();

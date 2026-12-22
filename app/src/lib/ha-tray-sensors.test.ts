@@ -679,6 +679,18 @@ describe('HA tray spool sensors (#117)', () => {
       expect(haModule.isHAAuthError(new Error('Failed to refresh HA access token: 503 - Service Unavailable'))).toBe(false);
       expect(haModule.isHAOutageError(new Error('Failed to refresh HA access token: 503 - Service Unavailable'))).toBe(true);
       expect(haModule.isHAAuthError(new Error('Failed to refresh HA access token: 400 - invalid_grant'))).toBe(true);
+
+      // WS HTTP upgrade 401/403 -> auth (not outage); premature WS close -> outage
+      const ws401 = new Error('WebSocket error: Unexpected server response: 401');
+      const ws403 = new Error('WebSocket error: Unexpected server response: 403');
+      expect(haModule.isHAAuthError(ws401)).toBe(true);
+      expect(haModule.isHAOutageError(ws401)).toBe(false);
+      expect(haModule.isHAAuthError(ws403)).toBe(true);
+      expect(haModule.isHAOutageError(ws403)).toBe(false);
+
+      const wsClosed = new Error('WebSocket closed before response (code 1001: Going Away)');
+      expect(haModule.isHAAuthError(wsClosed)).toBe(false);
+      expect(haModule.isHAOutageError(wsClosed)).toBe(true);
     });
 
     it('clears cached payload digest when stale-sensor delete fails so unhiding the printer still re-publishes', async () => {

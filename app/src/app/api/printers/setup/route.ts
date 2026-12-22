@@ -82,6 +82,7 @@ export async function GET() {
     const rawEntryIds = new Set(allEntries.map(e => e.entry_id));
     const hidden = await getHiddenPrinters();
     let activeHidden = hidden;
+    let neverAutoClearPrinters: string[] | undefined;
     if (!anyDomainFailed) {
       const staleHidden = hidden.filter(h => !rawEntryIds.has(h.entryId));
       if (staleHidden.length > 0) {
@@ -93,17 +94,16 @@ export async function GET() {
       // Also prune per-printer auto-clear opt-outs whose HA config entry no longer exists
       // so removed printers cannot leave fail-closed auto-clear protection stuck active (#118).
       const optOutRow = await prisma.settings.findUnique({ where: { key: NEVER_AUTO_CLEAR_PRINTERS_KEY } });
-      if (optOutRow) {
-        const savedOptOuts = parseNeverAutoClearPrinters(optOutRow.value);
-        const activeOptOuts = savedOptOuts.filter((id) => rawEntryIds.has(id));
-        if (activeOptOuts.length !== savedOptOuts.length) {
-          await prisma.settings.upsert({
-            where: { key: NEVER_AUTO_CLEAR_PRINTERS_KEY },
-            create: { key: NEVER_AUTO_CLEAR_PRINTERS_KEY, value: JSON.stringify(activeOptOuts) },
-            update: { value: JSON.stringify(activeOptOuts) },
-          });
-        }
+      const savedOptOuts = parseNeverAutoClearPrinters(optOutRow?.value);
+      const activeOptOuts = savedOptOuts.filter((id) => rawEntryIds.has(id));
+      if (optOutRow && activeOptOuts.length !== savedOptOuts.length) {
+        await prisma.settings.upsert({
+          where: { key: NEVER_AUTO_CLEAR_PRINTERS_KEY },
+          create: { key: NEVER_AUTO_CLEAR_PRINTERS_KEY, value: JSON.stringify(activeOptOuts) },
+          update: { value: JSON.stringify(activeOptOuts) },
+        });
       }
+      neverAutoClearPrinters = activeOptOuts;
     }
 
     // Exclude non-printer bambu_lab config entries (standalone MakerWorld / Filament Inventory)
@@ -123,7 +123,11 @@ export async function GET() {
     const hiddenEntries = allEntries.filter(e => hiddenIds.has(e.entry_id));
 
     console.log('[Printers] Found', allEntries.length, 'entries,', visibleEntries.length, 'visible,', hiddenEntries.length, 'hidden');
-    return NextResponse.json({ entries: visibleEntries, hiddenEntries });
+    return NextResponse.json({
+      entries: visibleEntries,
+      hiddenEntries,
+      ...(neverAutoClearPrinters !== undefined ? { neverAutoClearPrinters } : {}),
+    });
   } catch (error) {
     console.error('[Printers] Error getting printer entries:', error);
     return NextResponse.json({ error: 'Failed to get printer configurations' }, { status: 500 });

@@ -188,8 +188,11 @@ export function evaluateUnitMoisture(
     ? `${env.temperature}${env.temperature_unit || '°C'}`
     : undefined;
 
+  const dryingBlockedInProgress = Boolean(
+    env.drying_blocked_reasons?.some((r) => r.trim().toLowerCase() === 'drying_in_progress')
+  );
   let dryingLabel: string | undefined;
-  if (env.drying_active) {
+  if (env.drying_active || dryingBlockedInProgress) {
     if (typeof env.drying_remaining_minutes === 'number' && env.drying_remaining_minutes > 0) {
       const hours = Math.floor(env.drying_remaining_minutes / 60);
       const mins = env.drying_remaining_minutes % 60;
