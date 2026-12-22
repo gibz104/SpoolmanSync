@@ -15,6 +15,7 @@ import type { Spool } from '@/lib/api/spoolman';
 import type { ActiveAlert } from '@/lib/alerts';
 import type { RunoutWarning } from '@/lib/runout-guard';
 import type { ActiveHumidityAlert, UnitMoistureSummary } from '@/lib/moisture-format';
+import { actionableDryingBlockers } from '@/lib/ams-drying';
 import { movePrinter, sortPrinters } from '@/lib/printer-order';
 import Link from 'next/link';
 
@@ -57,6 +58,44 @@ interface Settings {
   neverAutoLearnSerial?: boolean;
 }
 
+function resolveDryingTarget(
+  target: DryingDialogTarget | null,
+  printers: PrinterWithSpools[],
+): DryingDialogTarget | null {
+  if (!target) return null;
+  for (const p of printers) {
+    for (const u of p.ams_units) {
+      if (u.device_id === target.deviceId) {
+        return {
+          deviceId: u.device_id,
+          printerName: p.name,
+          amsName: u.name,
+          model: u.model,
+          maxHardwareTemp: u.max_drying_temp ?? 65,
+          dryingBlockedReasons: u.environment?.drying_blocked_reasons,
+          loadedSpools: u.trays.flatMap((t) => {
+            if (t.assigned_spool) {
+              return [{
+                name: t.assigned_spool.filament.name || t.assigned_spool.filament.material || `Spool #${t.assigned_spool.id}`,
+                material: t.assigned_spool.filament.material || 'Unknown',
+              }];
+            }
+            const trayName = t.name?.trim() || '';
+            if (trayName && trayName.toLowerCase() !== 'empty') {
+              return [{
+                name: trayName,
+                material: t.material || 'Unknown',
+              }];
+            }
+            return [];
+          }),
+        };
+      }
+    }
+  }
+  return target;
+}
+
 export default function Dashboard() {
   const [settings, setSettings] = useState<Settings | null>(null);
   const [printers, setPrinters] = useState<PrinterWithSpools[]>([]);
@@ -71,6 +110,10 @@ export default function Dashboard() {
   const [refreshing, setRefreshing] = useState(false);
   const [savingOrder, setSavingOrder] = useState(false);
   const [dryingTarget, setDryingTarget] = useState<DryingDialogTarget | null>(null);
+  const resolvedDryingTarget = useMemo(
+    () => resolveDryingTarget(dryingTarget, printers),
+    [dryingTarget, printers],
+  );
 
   const hasLoadedRef = useRef(false);
   const mountedRef = useRef(true);
@@ -929,6 +972,9 @@ export default function Dashboard() {
                           }
                         }
                       }
+                      const dryBlockers = dryableTarget
+                        ? actionableDryingBlockers(dryableTarget.dryingBlockedReasons)
+                        : [];
                       return (
                         <div key={a.unitKey} className="flex flex-wrap items-center justify-between gap-2">
                           <span>
@@ -943,6 +989,11 @@ export default function Dashboard() {
                               size="sm"
                               className="h-6 px-2 text-xs gap-1 shrink-0 bg-background"
                               onClick={() => setDryingTarget(dryableTarget)}
+                              title={
+                                dryBlockers.length > 0
+                                  ? `Drying currently blocked: ${dryBlockers.join('; ')}`
+                                  : `Start filament drying on ${dryableTarget.amsName}`
+                              }
                             >
                               <Flame className="h-3 w-3 text-orange-500" />
                               Start drying
@@ -1030,7 +1081,7 @@ export default function Dashboard() {
         )}
       </main>
       <AmsDryingDialog
-        target={dryingTarget}
+        target={resolvedDryingTarget}
         onClose={() => setDryingTarget(null)}
         onStarted={() => {
           void fetchData();

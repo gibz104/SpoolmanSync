@@ -26,6 +26,8 @@ import {
   AMS_3P_NUMBER,
   AMS_LITE_MIXED_NUMBER,
   HomeAssistantClient,
+  isHAAuthError,
+  isHAOutageError,
   type HAAMS,
   type HAPrinter,
   type HATray,
@@ -78,6 +80,8 @@ export interface HATraySensorPayload {
   };
 }
 
+export type HATraySensorSyncErrorCode = 'unconfigured' | 'auth' | 'unreachable' | 'sync_failed';
+
 export interface HATraySensorSyncResult {
   enabled: boolean;
   published: string[];
@@ -86,6 +90,7 @@ export interface HATraySensorSyncResult {
   removed: number;
   failed: number;
   error?: string;
+  errorCode?: HATraySensorSyncErrorCode;
 }
 
 export interface HATraySensorSyncDeps {
@@ -94,11 +99,17 @@ export interface HATraySensorSyncDeps {
   getHiddenPrinters: () => Promise<{ entryId: string; title: string }[]>;
 }
 
+interface QueuedSync {
+  promise: Promise<HATraySensorSyncResult>;
+  resolve: (result: HATraySensorSyncResult) => void;
+  reject: (err: unknown) => void;
+  force: boolean;
+  deps: HATraySensorSyncDeps;
+}
+
 interface SyncRuntimeState {
   inFlight: Promise<HATraySensorSyncResult> | null;
-  nextRun: Promise<HATraySensorSyncResult> | null;
-  pendingForce: boolean;
-  pendingDeps: HATraySensorSyncDeps | null;
+  queued: QueuedSync | null;
   debounceTimer: NodeJS.Timeout | null;
   debounceForce: boolean;
   lastPayloads: Map<string, string>;
@@ -108,9 +119,7 @@ interface SyncRuntimeState {
 function getRuntimeState(): SyncRuntimeState {
   return processGlobal('ha-tray-sensors:runtime', (): SyncRuntimeState => ({
     inFlight: null,
-    nextRun: null,
-    pendingForce: false,
-    pendingDeps: null,
+    queued: null,
     debounceTimer: null,
     debounceForce: false,
     lastPayloads: new Map(),
@@ -337,7 +346,8 @@ export function buildDesiredTraySensors(
     if (!desired.has(baseId)) return baseId;
     for (let suffix = 2; suffix < 100; suffix++) {
       const tag = `_${suffix}`;
-      const candidate = `${baseId.slice(0, MAX_ENTITY_ID_LENGTH - tag.length)}${tag}`;
+      const stem = baseId.slice(0, MAX_ENTITY_ID_LENGTH - tag.length).replace(/_+$/g, '');
+      const candidate = `${stem}${tag}`;
       if (!desired.has(candidate)) return candidate;
     }
     return baseId;
@@ -376,18 +386,40 @@ async function runWithConcurrency<T>(
   items: T[],
   limit: number,
   worker: (item: T) => Promise<void>,
-): Promise<void> {
-  if (items.length === 0) return;
+  shouldStop?: () => boolean,
+): Promise<T[]> {
+  if (items.length === 0) return [];
   let index = 0;
   const count = Math.min(limit, items.length);
   await Promise.all(
     Array.from({ length: count }, async () => {
       while (index < items.length) {
+        if (shouldStop?.()) return;
         const current = items[index++];
         await worker(current);
       }
     })
   );
+  return items.slice(index);
+}
+
+function classifySyncError(err: unknown): { code: HATraySensorSyncErrorCode; message: string } {
+  if (isHAAuthError(err)) {
+    return {
+      code: 'auth',
+      message: 'Home Assistant authentication failed. Reconnect Home Assistant in Settings.',
+    };
+  }
+  if (isHAOutageError(err)) {
+    return {
+      code: 'unreachable',
+      message: 'Could not reach Home Assistant.',
+    };
+  }
+  return {
+    code: 'sync_failed',
+    message: 'Could not sync tray sensors with Home Assistant and Spoolman.',
+  };
 }
 
 const defaultDeps: HATraySensorSyncDeps = {
@@ -426,33 +458,66 @@ async function performSyncPass(
         removed: 0,
         failed: previouslyPublished.length,
         error: 'Home Assistant not connected',
+        errorCode: 'unconfigured',
       };
     }
 
     let removed = 0;
     let failed = 0;
+    let fatal: { code: HATraySensorSyncErrorCode; message: string } | null = null;
     const stillPresent: string[] = [];
+    const batchController = new AbortController();
 
-    await runWithConcurrency(previouslyPublished, MAX_CONCURRENCY, async (entityId) => {
-      try {
-        await ha.deleteState(entityId);
-        removed++;
-      } catch (err) {
-        failed++;
-        stillPresent.push(entityId);
-        console.warn(`[ha-tray-sensors] Failed to delete ${entityId}:`, err instanceof Error ? err.message : err);
-      }
-    });
+    const unattempted = await runWithConcurrency(
+      previouslyPublished,
+      MAX_CONCURRENCY,
+      async (entityId) => {
+        if (batchController.signal.aborted) {
+          stillPresent.push(entityId);
+          failed++;
+          return;
+        }
+        try {
+          const signal = AbortSignal.any([batchController.signal, AbortSignal.timeout(15_000)]);
+          await ha.deleteState(entityId, signal);
+          removed++;
+        } catch (err) {
+          failed++;
+          stillPresent.push(entityId);
+          if (!fatal && (isHAAuthError(err) || isHAOutageError(err))) {
+            fatal = classifySyncError(err);
+            batchController.abort(err);
+          }
+          console.warn(`[ha-tray-sensors] Failed to delete ${entityId}:`, err instanceof Error ? err.message : err);
+        }
+      },
+      () => batchController.signal.aborted,
+    );
 
-    await savePublishedHATraySensors(stillPresent);
+    if (unattempted.length > 0) {
+      stillPresent.push(...unattempted);
+      failed += unattempted.length;
+    }
+
+    const persisted = [...new Set(stillPresent)].sort();
+    await savePublishedHATraySensors(persisted);
+    const fatalInfo = fatal as { code: HATraySensorSyncErrorCode; message: string } | null;
     return {
       enabled: false,
-      published: [...stillPresent].sort(),
+      published: persisted,
       updated: 0,
       skipped: 0,
       removed,
       failed,
+      ...(fatalInfo ? { error: fatalInfo.message, errorCode: fatalInfo.code } : {}),
     };
+  }
+
+  // Clear cached payloads immediately on a forced sync (for example, after an HA
+  // restart wipes runtime states) so if this pass fails early, the next non-forced
+  // pass still repopulates every unchanged tray sensor.
+  if (force) {
+    runtime.lastPayloads.clear();
   }
 
   const [ha, spoolman] = await Promise.all([deps.getHA(), deps.getSpoolman()]);
@@ -465,6 +530,7 @@ async function performSyncPass(
       removed: 0,
       failed: 0,
       error: !ha ? 'Home Assistant not connected' : 'Spoolman not connected',
+      errorCode: 'unconfigured',
     };
   }
 
@@ -479,8 +545,8 @@ async function performSyncPass(
     printers = filterHiddenPrinters(rawPrinters, hidden).filter((p) => !p.is_virtual);
     spools = fetchedSpools;
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    console.warn(`[ha-tray-sensors] Sync skipped because discovery/Spoolman fetch failed: ${msg}`);
+    const classified = classifySyncError(err);
+    console.warn(`[ha-tray-sensors] Sync skipped because discovery/Spoolman fetch failed:`, err instanceof Error ? err.message : err);
     return {
       enabled: true,
       published: previouslyPublished,
@@ -488,7 +554,8 @@ async function performSyncPass(
       skipped: 0,
       removed: 0,
       failed: 0,
-      error: msg,
+      error: classified.message,
+      errorCode: classified.code,
     };
   }
 
@@ -501,46 +568,91 @@ async function performSyncPass(
   let skipped = 0;
   let removed = 0;
   let failed = 0;
+  let fatal: { code: HATraySensorSyncErrorCode; message: string } | null = null;
+  const batchController = new AbortController();
 
   const activePublished = new Set<string>();
 
-  await runWithConcurrency(desiredEntries, MAX_CONCURRENCY, async ([entityId, payload]) => {
-    const digest = JSON.stringify(payload);
-    if (!force && runtime.lastPayloads.get(entityId) === digest && prevSet.has(entityId)) {
-      skipped++;
-      activePublished.add(entityId);
-      return;
-    }
+  const unattemptedUpserts = await runWithConcurrency(
+    desiredEntries,
+    MAX_CONCURRENCY,
+    async ([entityId, payload]) => {
+      if (batchController.signal.aborted) {
+        runtime.lastPayloads.delete(entityId);
+        if (prevSet.has(entityId)) activePublished.add(entityId);
+        failed++;
+        return;
+      }
+      const digest = JSON.stringify(payload);
+      if (!force && runtime.lastPayloads.get(entityId) === digest && prevSet.has(entityId)) {
+        skipped++;
+        activePublished.add(entityId);
+        return;
+      }
 
-    try {
-      await ha.setState(entityId, payload.state, payload.attributes);
-      runtime.lastPayloads.set(entityId, digest);
-      activePublished.add(entityId);
-      updated++;
-    } catch (err) {
-      failed++;
-      runtime.lastPayloads.delete(entityId);
-      // Keep tracking an entity that was already published previously so disable/cleanup still removes it.
-      if (prevSet.has(entityId)) activePublished.add(entityId);
-      console.warn(`[ha-tray-sensors] Failed to publish ${entityId}:`, err instanceof Error ? err.message : err);
-    }
-  });
+      try {
+        const signal = AbortSignal.any([batchController.signal, AbortSignal.timeout(15_000)]);
+        await ha.setState(entityId, payload.state, payload.attributes, signal);
+        runtime.lastPayloads.set(entityId, digest);
+        activePublished.add(entityId);
+        updated++;
+      } catch (err) {
+        failed++;
+        runtime.lastPayloads.delete(entityId);
+        // Keep tracking an entity that was already published previously so disable/cleanup still removes it.
+        if (prevSet.has(entityId)) activePublished.add(entityId);
+        if (!fatal && (isHAAuthError(err) || isHAOutageError(err))) {
+          fatal = classifySyncError(err);
+          batchController.abort(err);
+        }
+        console.warn(`[ha-tray-sensors] Failed to publish ${entityId}:`, err instanceof Error ? err.message : err);
+      }
+    },
+    () => batchController.signal.aborted,
+  );
 
-  await runWithConcurrency(staleIds, MAX_CONCURRENCY, async (entityId) => {
-    try {
-      await ha.deleteState(entityId);
-      runtime.lastPayloads.delete(entityId);
-      removed++;
-    } catch (err) {
-      failed++;
-      activePublished.add(entityId);
-      console.warn(`[ha-tray-sensors] Failed to remove stale sensor ${entityId}:`, err instanceof Error ? err.message : err);
-    }
-  });
+  for (const [entityId] of unattemptedUpserts) {
+    runtime.lastPayloads.delete(entityId);
+    if (prevSet.has(entityId)) activePublished.add(entityId);
+    failed++;
+  }
+
+  const unattemptedDeletes = await runWithConcurrency(
+    staleIds,
+    MAX_CONCURRENCY,
+    async (entityId) => {
+      if (batchController.signal.aborted) {
+        activePublished.add(entityId);
+        failed++;
+        return;
+      }
+      try {
+        const signal = AbortSignal.any([batchController.signal, AbortSignal.timeout(15_000)]);
+        await ha.deleteState(entityId, signal);
+        runtime.lastPayloads.delete(entityId);
+        removed++;
+      } catch (err) {
+        failed++;
+        activePublished.add(entityId);
+        if (!fatal && (isHAAuthError(err) || isHAOutageError(err))) {
+          fatal = classifySyncError(err);
+          batchController.abort(err);
+        }
+        console.warn(`[ha-tray-sensors] Failed to remove stale sensor ${entityId}:`, err instanceof Error ? err.message : err);
+      }
+    },
+    () => batchController.signal.aborted,
+  );
+
+  for (const entityId of unattemptedDeletes) {
+    activePublished.add(entityId);
+    failed++;
+  }
 
   const persisted = [...activePublished].sort();
   await savePublishedHATraySensors(persisted);
 
+  const fatalInfo = fatal as { code: HATraySensorSyncErrorCode; message: string } | null;
   return {
     enabled: true,
     published: persisted,
@@ -548,15 +660,17 @@ async function performSyncPass(
     skipped,
     removed,
     failed,
+    ...(fatalInfo ? { error: fatalInfo.message, errorCode: fatalInfo.code } : {}),
   };
 }
 
 /**
  * Synchronize all tray spool sensors with Home Assistant.
  *
- * Calls are serialized and coalesced: if a sync is already running, callers wait
- * for a single follow-up pass that starts strictly after the in-flight pass
- * completes, guaranteeing toggles and rapid edits never race or lose updates.
+ * Calls are strictly serialized and coalesced: while a pass is in flight, any
+ * new callers share one queued follow-up pass that starts synchronously on the
+ * active pass's completion handoff before `inFlight` can ever become null, so
+ * overlapping passes can never run concurrently or steal `force`/deps flags.
  */
 export function syncHATraySensors(
   options: { force?: boolean; deps?: HATraySensorSyncDeps } = {},
@@ -573,38 +687,63 @@ export function syncHATraySensors(
     runtime.debounceForce = false;
   }
 
-  const startRun = (runForce: boolean, runDeps: HATraySensorSyncDeps): Promise<HATraySensorSyncResult> => {
-    const runPromise: Promise<HATraySensorSyncResult> = performSyncPass(runForce, runDeps).finally(() => {
-      if (runtime.inFlight === runPromise) {
+  const startRun = (
+    runForce: boolean,
+    runDeps: HATraySensorSyncDeps,
+    deferred?: Pick<QueuedSync, 'resolve' | 'reject'>,
+  ): Promise<HATraySensorSyncResult> => {
+    const runSlot: { promise?: Promise<HATraySensorSyncResult> } = {};
+    const runPromise = (async (): Promise<HATraySensorSyncResult> => {
+      let result!: HATraySensorSyncResult;
+      let caught: unknown;
+      let hasError = false;
+      try {
+        result = await performSyncPass(runForce, runDeps);
+      } catch (err) {
+        caught = err;
+        hasError = true;
+      }
+
+      // Synchronously hand off to any queued follow-up pass BEFORE resolving
+      // runPromise so callers resuming after `await p1` immediately see the
+      // follow-up pass in `runtime.inFlight` and cannot race with it.
+      if (runtime.queued) {
+        const next = runtime.queued;
+        runtime.queued = null;
+        void startRun(next.force, next.deps, next).catch(() => {});
+      } else if (runtime.inFlight === runSlot.promise) {
         runtime.inFlight = null;
       }
-    });
+
+      if (hasError) {
+        deferred?.reject(caught);
+        throw caught;
+      }
+      deferred?.resolve(result);
+      return result;
+    })();
+    runSlot.promise = runPromise;
     runtime.inFlight = runPromise;
     return runPromise;
   };
 
   if (runtime.inFlight) {
-    if (force) runtime.pendingForce = true;
-    runtime.pendingDeps = deps;
-    if (!runtime.nextRun) {
-      runtime.nextRun = runtime.inFlight
-        .then(() => undefined, () => undefined)
-        .then(() => {
-          runtime.nextRun = null;
-          const nextForce = runtime.pendingForce;
-          const nextDeps = runtime.pendingDeps ?? defaultDeps;
-          runtime.pendingForce = false;
-          runtime.pendingDeps = null;
-          return startRun(nextForce, nextDeps);
-        });
+    if (runtime.queued) {
+      if (force) runtime.queued.force = true;
+      runtime.queued.deps = deps;
+      return runtime.queued.promise;
     }
-    return runtime.nextRun;
+    let resolve!: (result: HATraySensorSyncResult) => void;
+    let reject!: (err: unknown) => void;
+    const promise = new Promise<HATraySensorSyncResult>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    runtime.queued = { promise, resolve, reject, force, deps };
+    return promise;
   }
 
-  const runForce = force || runtime.pendingForce;
-  runtime.pendingForce = false;
-  runtime.pendingDeps = null;
-  return startRun(runForce, deps);
+  return startRun(force, deps);
 }
 
 /**
@@ -660,8 +799,6 @@ export function resetHATraySensorStateForTests(): void {
   const runtime = getRuntimeState();
   stopHATraySensorListener();
   runtime.inFlight = null;
-  runtime.nextRun = null;
-  runtime.pendingForce = false;
-  runtime.pendingDeps = null;
+  runtime.queued = null;
   runtime.lastPayloads.clear();
 }

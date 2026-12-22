@@ -168,5 +168,11 @@ describe('POST /api/printers/read-rfid', () => {
     const body = await err500.json();
     expect(body.error).toBe('Failed to request RFID re-read');
     expect(body.error).not.toContain('10.0.0.5');
+
+    // Non-JSON HA 422 response falls back to generic rejected-command error
+    mockClient.callService.mockRejectedValueOnce(new Error('HA API error: 422 - Unprocessable Entity'));
+    const err422 = await readRfidPost(makeReq({ trayId: 'X1C_SERIAL_AMS1_tray_2' }));
+    expect(err422.status).toBe(500);
+    expect((await err422.json()).error).toMatch(/rejected the RFID re-read command/i);
   });
 });

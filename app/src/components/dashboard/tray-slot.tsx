@@ -231,6 +231,7 @@ export function TraySlot({
   }
 
   const isMountedRef = useRef(true);
+  const searchInputRef = useRef<HTMLInputElement>(null);
   const profileFetchSeqRef = useRef(0);
   const profileFetchAbortRef = useRef<AbortController | null>(null);
   const printerDeviceIdRef = useRef(printerDeviceId);
@@ -719,6 +720,11 @@ export function TraySlot({
       <DialogContent
         className="max-h-[90dvh] overflow-y-auto sm:max-w-lg"
         showCloseButton={!creatingFromTag}
+        onOpenAutoFocus={(e) => {
+          if (confirming || !searchInputRef.current) return;
+          e.preventDefault();
+          searchInputRef.current.focus();
+        }}
         onEscapeKeyDown={(e) => {
           if (creatingFromTag || creatingFromTagRef.current) e.preventDefault();
         }}
@@ -1113,7 +1119,7 @@ export function TraySlot({
                 </Select>
               </div>
             )}
-            <CommandInput placeholder="Search spools by name, vendor, material, ID, or any field..." />
+            <CommandInput ref={searchInputRef} placeholder="Search spools by name, vendor, material, ID, or any field..." />
             <CommandList className="max-h-[300px]">
               <CommandEmpty>No spools found matching your filters.</CommandEmpty>
               {suggestedSpools.length > 0 && (

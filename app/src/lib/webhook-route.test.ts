@@ -961,4 +961,178 @@ describe('Per-printer auto-clear opt-out and empty-tray debounce (#118)', () => 
     expect(addon.neverAutoClearPrinters).toEqual(['entry_p3c']);
     expect(addon.emptyTrayDebounceSeconds).toBe(15);
   });
+
+  it('fails safe when per-printer opt-outs exist but HA entity registry lookup fails', async () => {
+    await prisma.settings.create({
+      data: { key: NEVER_AUTO_CLEAR_PRINTERS_KEY, value: JSON.stringify(['entry_p3c']) },
+    });
+
+    const p3cSpool = makeSpool(123, { active_tray: JSON.stringify(P3C_TRAY) });
+    const { spools } = installSpoolman([p3cSpool]);
+
+    fromConnection.mockResolvedValue({
+      getTrayEntityRegistry: vi.fn().mockRejectedValue(new Error('WS temporarily down')),
+      getEntityIdToUniqueIdMap: vi.fn().mockRejectedValue(new Error('WS temporarily down')),
+      getState: vi.fn().mockResolvedValue({ state: 'Empty', attributes: { name: 'Empty' } }),
+      discoverPrinters: vi.fn().mockResolvedValue([]),
+    });
+
+    const res = await webhookPost(makeJsonReq('http://localhost/api/webhook', 'POST', {
+      event: 'tray_change',
+      tray_entity_id: P3C_TRAY,
+      name: 'Empty',
+    }));
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({
+      status: 'ignored',
+      reason: 'printer_identity_unknown',
+      scope: 'unknown_printer',
+    });
+    expect(spools.find((s) => s.id === 123)?.extra?.['active_tray']).toBe(JSON.stringify(P3C_TRAY));
+  });
+
+  it('aborts an already-running debounced clear if a non-RFID occupied webhook arrives mid-await', async () => {
+    vi.useFakeTimers();
+    await prisma.settings.create({
+      data: { key: EMPTY_TRAY_DEBOUNCE_KEY, value: '5' },
+    });
+
+    const p3cSpool = makeSpool(123, { active_tray: JSON.stringify(P3C_UNIQUE) });
+    const { spools } = installSpoolman([p3cSpool]);
+
+    let releaseStateCheck!: () => void;
+    const stateCheckBlocked = new Promise<void>((resolve) => { releaseStateCheck = resolve; });
+    let stateCalls = 0;
+
+    fromConnection.mockResolvedValue({
+      getTrayEntityRegistry: async () => new Map([
+        [P3C_TRAY, { uniqueId: P3C_UNIQUE, platform: 'bambu_lab', entryId: 'entry_p3c', printStatusEntityId: 'sensor.p3c_print_status', printStatusEntityIds: ['sensor.p3c_print_status'] }],
+      ]),
+      getEntityIdToUniqueIdMap: async () => new Map([[P3C_TRAY, P3C_UNIQUE]]),
+      getState: async (entityId: string) => {
+        if (entityId === P3C_TRAY) {
+          stateCalls++;
+          if (stateCalls === 1) {
+            await stateCheckBlocked;
+          }
+          return { state: 'Empty', attributes: { name: 'Empty' } };
+        }
+        return { state: 'idle', attributes: {} };
+      },
+      discoverPrinters: async () => [],
+    });
+
+    // Schedule debounced clear
+    await webhookPost(makeJsonReq('http://localhost/api/webhook', 'POST', {
+      event: 'tray_change',
+      tray_entity_id: P3C_TRAY,
+      name: 'Empty',
+    }));
+
+    // Fire the timer so the debounced task enters getState(P3C_TRAY) and suspends
+    vi.advanceTimersByTime(5_000);
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // While the debounced task is mid-await, a non-RFID occupied webhook arrives
+    const occupied = await webhookPost(makeJsonReq('http://localhost/api/webhook', 'POST', {
+      event: 'tray_change',
+      tray_entity_id: P3C_TRAY,
+      name: 'Generic PETG',
+      material: 'PETG',
+    }));
+    expect(occupied.status).toBe(200);
+
+    // Release the suspended debounced task — its isCurrent() check must abort before unassigning
+    releaseStateCheck();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(spools.find((s) => s.id === 123)?.extra?.['active_tray']).toBe(JSON.stringify(P3C_UNIQUE));
+  });
+
+  it('checks all versioned print_status candidates and fails safe when none are readable during debounce', async () => {
+    vi.useFakeTimers();
+    await prisma.settings.create({
+      data: { key: EMPTY_TRAY_DEBOUNCE_KEY, value: '5' },
+    });
+
+    const p3cSpool = makeSpool(123, { active_tray: JSON.stringify(P3C_UNIQUE) });
+    const { spools } = installSpoolman([p3cSpool]);
+
+    const liveStates: Record<string, { state: string; attributes: Record<string, unknown> }> = {
+      [P3C_TRAY]: { state: 'Empty', attributes: { name: 'Empty' } },
+      'sensor.p3c_print_status': { state: 'unavailable', attributes: {} },
+      'sensor.p3c_print_status_2': { state: 'running', attributes: {} },
+    };
+
+    fromConnection.mockResolvedValue({
+      getTrayEntityRegistry: async () => new Map([
+        [P3C_TRAY, {
+          uniqueId: P3C_UNIQUE,
+          platform: 'bambu_lab',
+          entryId: 'entry_p3c',
+          printStatusEntityId: 'sensor.p3c_print_status',
+          printStatusEntityIds: ['sensor.p3c_print_status', 'sensor.p3c_print_status_2'],
+        }],
+      ]),
+      getEntityIdToUniqueIdMap: async () => new Map([[P3C_TRAY, P3C_UNIQUE]]),
+      getState: async (entityId: string) => liveStates[entityId] ?? { state: 'unavailable', attributes: {} },
+      discoverPrinters: async () => [],
+    });
+
+    // Case 1: base print_status is unavailable, _2 is running -> assignment kept
+    await webhookPost(makeJsonReq('http://localhost/api/webhook', 'POST', {
+      event: 'tray_change',
+      tray_entity_id: P3C_TRAY,
+      name: 'Empty',
+    }));
+    await vi.advanceTimersByTimeAsync(5_500);
+    expect(spools.find((s) => s.id === 123)?.extra?.['active_tray']).toBe(JSON.stringify(P3C_UNIQUE));
+
+    // Case 2: BOTH print_status entities are unavailable -> fail safe, assignment kept
+    liveStates['sensor.p3c_print_status_2'] = { state: 'unavailable', attributes: {} };
+    await webhookPost(makeJsonReq('http://localhost/api/webhook', 'POST', {
+      event: 'tray_change',
+      tray_entity_id: P3C_TRAY,
+      name: 'Empty',
+    }));
+    await vi.advanceTimersByTimeAsync(5_500);
+    expect(spools.find((s) => s.id === 123)?.extra?.['active_tray']).toBe(JSON.stringify(P3C_UNIQUE));
+  });
+
+  it('does not let a phantom serial report cancel a pending debounced empty-tray clear', async () => {
+    vi.useFakeTimers();
+    await prisma.settings.create({
+      data: { key: EMPTY_TRAY_DEBOUNCE_KEY, value: '10' },
+    });
+
+    const p3cSpool = makeSpool(123, { active_tray: JSON.stringify(P3C_UNIQUE) });
+    const { spools } = installSpoolman([p3cSpool]);
+    installTwoPrinterHa({
+      [P3C_TRAY]: { state: 'Empty', attributes: { name: 'Empty', empty: true } },
+      'sensor.p3c_print_status': { state: 'idle', attributes: {} },
+    });
+
+    await webhookPost(makeJsonReq('http://localhost/api/webhook', 'POST', {
+      event: 'tray_change',
+      tray_entity_id: P3C_TRAY,
+      name: 'Empty',
+    }));
+    expect(getPendingEmptyClearCount()).toBe(1);
+
+    // Phantom serial webhook arrives while live HA still reports the slot as empty
+    const phantom = await webhookPost(makeJsonReq('http://localhost/api/webhook', 'POST', {
+      event: 'tray_change',
+      tray_entity_id: P3C_TRAY,
+      name: 'Bambu PLA Basic',
+      tray_uuid: SERIAL,
+    }));
+    expect(phantom.status).toBe(200);
+    expect(await phantom.json()).toMatchObject({ status: 'ignored', reason: 'phantom_serial' });
+    // Debounce timer must STILL be pending and unassign once elapsed
+    expect(getPendingEmptyClearCount()).toBe(1);
+
+    await vi.advanceTimersByTimeAsync(10_500);
+    expect(spools.find((s) => s.id === 123)?.extra?.['active_tray']).toBeFalsy();
+  });
 });

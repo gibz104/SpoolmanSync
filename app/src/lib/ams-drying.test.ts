@@ -234,16 +234,27 @@ describe('POST /api/printers/drying route guards', () => {
     expect(await validationErr.json()).toEqual({
       error: 'Printer firmware does not support starting or stopping AMS drying remotely.',
     });
+
+    // Non-JSON HA 422 response falls back to generic rejected-command error
+    mockClient.callService.mockRejectedValueOnce(new Error('HA API error: 422 - Unprocessable Entity'));
+    const err422 = await dryingPost(new NextRequest('http://localhost/api/printers/drying', {
+      method: 'POST',
+      body: JSON.stringify({ action: 'start', deviceId: 'dev_ams3h', temp: 65, duration: 4 }),
+    }));
+    expect(err422.status).toBe(500);
+    expect((await err422.json()).error).toMatch(/rejected the drying command/i);
   });
 });
 
 describe('drying_blocked reason formatting', () => {
-  it('maps known ha-bambulab reason codes and filters non-actionable values', () => {
+  it('maps known ha-bambulab reason codes, ignores prototype keys safely, and filters non-actionable values', () => {
     expect(formatDryingBlockedReason('insufficient_power_need_plugin_power'))
       .toBe('Not enough power: plug-in power needed');
     expect(formatDryingBlockedReason('filament_at_ams_outlet_manual_unload'))
       .toBe('Filament is in the AMS outlet: unload it by hand');
     expect(formatDryingBlockedReason('future_blocker_reason')).toBe('Future blocker reason');
+    expect(formatDryingBlockedReason('toString')).toBe('Tostring');
+    expect(formatDryingBlockedReason('constructor')).toBe('Constructor');
     expect(formatDryingBlockedReason('none')).toBe('');
 
     expect(actionableDryingBlockers(['none', 'drying_in_progress', 'insufficient_power', 'ams_busy', 'ams_busy']))

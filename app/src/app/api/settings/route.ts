@@ -41,6 +41,7 @@ import { CREALITY_WRITEBACK_KEY } from '@/lib/creality-writeback';
 import {
   PUBLISH_HA_TRAY_SENSORS_KEY,
   PUBLISHED_HA_TRAY_SENSORS_KEY,
+  getPublishedHATraySensors,
   isHATraySensorListenerRunning,
   parsePublishedHATraySensors,
   syncHATraySensors,
@@ -73,6 +74,9 @@ export async function GET() {
             activeSpoolmanConnection = { id: '', url: envSpoolmanUrl, createdAt: new Date(), updatedAt: new Date() };
             console.log(`Spoolman auto-configured from addon config: ${envSpoolmanUrl}`);
             await createActivityLog({ type: 'connection', message: 'Spoolman connected via addon configuration' });
+            if (isHATraySensorListenerRunning()) {
+              triggerHATraySensorSync({ force: true });
+            }
           } else {
             console.log(`Spoolman URL from addon config is not reachable: ${envSpoolmanUrl}`);
           }
@@ -645,7 +649,10 @@ export async function POST(request: NextRequest) {
     if (type === PUBLISH_HA_TRAY_SENSORS_KEY) {
       // Opt-in publishing of per-tray Spoolman sensors (`sensor.spoolmansync_*`)
       // via Home Assistant's REST API (#117). Off by default.
-      const enabled = body.enabled === true;
+      if (typeof body.enabled !== 'boolean') {
+        return NextResponse.json({ error: 'enabled must be a boolean' }, { status: 400 });
+      }
+      const enabled = body.enabled;
       await prisma.settings.upsert({
         where: { key: PUBLISH_HA_TRAY_SENSORS_KEY },
         create: { key: PUBLISH_HA_TRAY_SENSORS_KEY, value: String(enabled) },
@@ -663,16 +670,16 @@ export async function POST(request: NextRequest) {
           ...(result.error ? { syncError: result.error } : {}),
         });
       } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Failed to sync tray sensors';
-        console.warn('[Settings] Failed to sync HA tray sensors after toggle:', msg);
+        console.warn('[Settings] Failed to sync HA tray sensors after toggle:', err instanceof Error ? err.message : err);
+        const existingPublished = await getPublishedHATraySensors().catch(() => []);
         return NextResponse.json({
           success: true,
           publishHaTraySensors: enabled,
-          publishedHaTraySensors: [],
+          publishedHaTraySensors: existingPublished,
           updated: 0,
           removed: 0,
           failed: 0,
-          syncError: msg,
+          syncError: 'Failed to sync tray sensors with Home Assistant.',
         });
       }
     }
@@ -687,7 +694,10 @@ export async function POST(request: NextRequest) {
         return NextResponse.json({
           error: result.error,
           publishedHaTraySensors: result.published,
-        }, { status: 502 });
+          updated: result.updated,
+          removed: result.removed,
+          failed: result.failed,
+        }, { status: result.errorCode === 'unconfigured' ? 400 : 502 });
       }
       return NextResponse.json({
         success: true,

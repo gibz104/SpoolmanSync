@@ -34,7 +34,7 @@ export const DRYING_BLOCKED_LABELS: Record<string, string> = {
 export function formatDryingBlockedReason(code: string): string {
   const normalized = code.trim().toLowerCase();
   if (!normalized || normalized === 'none') return '';
-  if (DRYING_BLOCKED_LABELS[normalized]) return DRYING_BLOCKED_LABELS[normalized];
+  if (Object.hasOwn(DRYING_BLOCKED_LABELS, normalized)) return DRYING_BLOCKED_LABELS[normalized];
   const spaced = normalized.replace(/_/g, ' ');
   return spaced.charAt(0).toUpperCase() + spaced.slice(1);
 }

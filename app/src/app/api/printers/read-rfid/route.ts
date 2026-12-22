@@ -143,7 +143,7 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: haValidationMsg }, { status: 400 });
     }
     const raw = error instanceof Error ? error.message : '';
-    const msg = raw.includes('HA API error: 400') || raw.includes('HA API error: 500')
+    const msg = /^HA API error: (400|422|500)\b/.test(raw)
       ? 'Printer rejected the RFID re-read command. Check ha-bambulab version and LAN/Developer Mode.'
       : 'Failed to request RFID re-read';
     return NextResponse.json({ error: msg }, { status: 500 });

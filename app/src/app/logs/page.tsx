@@ -285,6 +285,7 @@ export default function LogsPage() {
       case 'spool_measured':
       case 'spool_dried':
       case 'ams_drying':
+      case 'bambu_rfid_read':
       case 'virtual_printer_created':
       case 'automation_created':
       case 'alert_resolved':
@@ -330,6 +331,8 @@ export default function LogsPage() {
         return 'Spool Dried';
       case 'ams_drying':
         return 'AMS Drying';
+      case 'bambu_rfid_read':
+        return 'RFID Re-read';
       case 'bambu_writeback':
         return 'Bambu Sync';
       case 'creality_writeback':

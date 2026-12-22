@@ -926,5 +926,76 @@ describe('HomeAssistantClient HTTP timeouts and Creality _2 deduplication', () =
     });
     const unblocked = await client.discoverPrinters();
     expect(unblocked[0].ams_units[0].environment?.drying_blocked_reasons).toBeUndefined();
+
+    // Unavailable drying_blocked entity ignores stale attributes.reasons
+    Object.assign(client, {
+      getStates: async () => [
+        { entity_id: 'sensor.h3c_print_status', state: 'idle', attributes: {} },
+        { entity_id: 'sensor.h3c_ams_3h_tray_1', state: 'PLA', attributes: {} },
+        {
+          entity_id: 'sensor.h3c_ams_3h_drying_blocked',
+          state: 'unavailable',
+          attributes: { reasons: ['insufficient_power'] },
+        },
+      ],
+    });
+    const unavailable = await client.discoverPrinters();
+    expect(unavailable[0].ams_units[0].environment?.drying_blocked_reasons).toBeUndefined();
+  });
+
+  it('never marks classic AMS or A1 AMS Lite as drying-capable even if a drying_blocked entity exists, while allowing future models with available drying_blocked', async () => {
+    for (const amsCase of [
+      { model: 'AMS', name: `X1C_${SERIAL}_AMS_1` },
+      { model: 'AMS Lite', name: `A1_${SERIAL}_AMS_1` },
+    ]) {
+      const reg = amsRegistry({
+        ams: { ...amsCase, trays: [{ n: 1, mode: 'placeholder' }] },
+      });
+      reg.entities.push({
+        entity_id: 'sensor.ams_drying_blocked',
+        unique_id: `${amsCase.name}_drying_blocked`,
+        device_id: 'devAMS',
+        platform: 'bambu_lab',
+        translation_key: 'drying_blocked',
+        translation_placeholders: null,
+        disabled_by: null,
+      });
+      const client = new HomeAssistantClient('http://ha.test', 'token');
+      Object.assign(client, {
+        getEntityAndDeviceRegistry: async () => reg,
+        getStates: async () => [
+          { entity_id: 'sensor.h3c_print_status', state: 'idle', attributes: {} },
+          { entity_id: 'sensor.h3c_ams_3h_tray_1', state: 'PLA', attributes: {} },
+          { entity_id: 'sensor.ams_drying_blocked', state: 'none', attributes: { reasons: [] } },
+        ],
+      });
+      const discovered = await client.discoverPrinters();
+      expect(discovered[0].ams_units[0].can_dry).toBeUndefined();
+    }
+
+    // A future drying-capable model (not in explicit non-drying list) with an available drying_blocked sensor is detected
+    const futureReg = amsRegistry({
+      ams: { model: 'AMS 4 Pro', name: `X2_${SERIAL}_AMS_1`, trays: [{ n: 1, mode: 'placeholder' }] },
+    });
+    futureReg.entities.push({
+      entity_id: 'sensor.ams4_drying_blocked',
+      unique_id: `X2_${SERIAL}_AMS_1_drying_blocked`,
+      device_id: 'devAMS',
+      platform: 'bambu_lab',
+      translation_key: 'drying_blocked',
+      translation_placeholders: null,
+      disabled_by: null,
+    });
+    const futureClient = new HomeAssistantClient('http://ha.test', 'token');
+    Object.assign(futureClient, {
+      getEntityAndDeviceRegistry: async () => futureReg,
+      getStates: async () => [
+        { entity_id: 'sensor.h3c_print_status', state: 'idle', attributes: {} },
+        { entity_id: 'sensor.h3c_ams_3h_tray_1', state: 'PLA', attributes: {} },
+        { entity_id: 'sensor.ams4_drying_blocked', state: 'none', attributes: { reasons: [] } },
+      ],
+    });
+    const futureDiscovered = await futureClient.discoverPrinters();
+    expect(futureDiscovered[0].ams_units[0].can_dry).toBe(true);
   });
 });

@@ -76,30 +76,51 @@ update_bundled_integration() {
     # Pre-releases (e.g. 3.0.2-beta5) sort below the matching stable release
     # (3.0.2) and above earlier stables (3.0.1), so Marketplace beta users still
     # upgrade cleanly once the final stable release is bundled.
-    # Any failure (no python, bad json, etc.) falls back to "keep".
+    # Any failure (no python, bad/missing json, non-numeric custom version like
+    # "main") falls back to "keep" so custom installs are never overwritten.
     local decision
     decision=$(python3 -c '
 import json, re, sys
-def ver(p):
+def read_ver(p):
     try:
-        with open(p) as f: return str(json.load(f).get("version", "0"))
+        with open(p) as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            return None
+        v = data.get("version")
+        return v.strip() if isinstance(v, str) and v.strip() else None
     except Exception:
-        return "0"
-def key(v):
-    s = v.strip().lstrip("vV")
+        return None
+def parse_ver(v):
+    if not v:
+        return None
+    try:
+        from packaging.version import Version
+        return ("pep440", Version(v))
+    except Exception:
+        pass
+    s = v.lstrip("vV").split("+", 1)[0].strip()
     m = re.match(r"^(\d+(?:\.\d+)*)(.*)$", s)
     if not m:
-        return ((0, 0, 0, 0), 1, "", ())
+        return None
     core = [int(x) for x in m.group(1).split(".")]
-    while len(core) < 4:
-        core.append(0)
+    while len(core) > 1 and core[-1] == 0:
+        core.pop()
     rest = m.group(2).strip()
     if not rest:
-        return (tuple(core), 1, "", ())
-    label = re.sub(r"\d+", "", rest).strip("-._").lower()
-    pre = tuple(int(x) for x in re.findall(r"\d+", rest))
-    return (tuple(core), 0, label, pre)
-print("update" if key(ver(sys.argv[1])) > key(ver(sys.argv[2])) else "keep")
+        return ("fallback", (tuple(core), 4, ()))
+    pm = re.match(r"^[-._]?(dev|alpha|a|beta|b|rc|pre|post|p)[-._]?(\d*)$", rest, re.IGNORECASE)
+    if not pm:
+        return None
+    ranks = {"dev": 0, "a": 1, "alpha": 1, "b": 2, "beta": 2, "rc": 3, "pre": 3, "post": 5, "p": 5}
+    rank = ranks[pm.group(1).lower()]
+    num = (int(pm.group(2)),) if pm.group(2) else (0,)
+    return ("fallback", (tuple(core), rank, num))
+b, i = parse_ver(read_ver(sys.argv[1])), parse_ver(read_ver(sys.argv[2]))
+if b is None or i is None or b[0] != i[0]:
+    print("keep")
+else:
+    print("update" if b[1] > i[1] else "keep")
 ' "$src/manifest.json" "$dst/manifest.json" 2>/dev/null || echo keep)
 
     if [ "$decision" = "update" ]; then

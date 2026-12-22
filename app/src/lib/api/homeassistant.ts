@@ -789,6 +789,7 @@ export class HomeAssistantClient {
       throw signal.reason ?? new DOMException('Aborted', 'AbortError');
     }
 
+    const safeEntityId = pathSegment(entityId, 'entity ID');
     await this.ensureValidToken();
 
     const headers: Record<string, string> = {};
@@ -797,7 +798,7 @@ export class HomeAssistantClient {
     }
 
     const response = await fetch(
-      `${this.baseUrl}/api/states/${pathSegment(entityId, 'entity ID')}`,
+      `${this.baseUrl}/api/states/${safeEntityId}`,
       {
         method: 'DELETE',
         headers,
@@ -1312,20 +1313,22 @@ export class HomeAssistantClient {
 
           if (dryingBlockedEntity) {
             const st = stateMap.get(dryingBlockedEntity.entity_id);
-            const rawReasons = Array.isArray(st?.attributes?.reasons)
-              ? st.attributes.reasons
-                  .filter((r): r is string => typeof r === 'string')
-                  .map((r) => r.trim())
-                  .filter((r) => r.length > 0 && r !== 'none')
-              : [];
-            const stateReason = typeof st?.state === 'string' ? st.state.trim() : '';
-            const reasons = rawReasons.length > 0
-              ? [...new Set(rawReasons)]
-              : stateReason && stateReason !== 'none' && stateReason !== 'unavailable' && stateReason !== 'unknown'
-                ? [stateReason]
+            const stateReason = typeof st?.state === 'string' ? st.state.trim().toLowerCase() : '';
+            if (stateReason !== 'unavailable') {
+              const rawReasons = Array.isArray(st?.attributes?.reasons)
+                ? st.attributes.reasons
+                    .filter((r): r is string => typeof r === 'string')
+                    .map((r) => r.trim().toLowerCase())
+                    .filter((r) => r.length > 0 && r !== 'none' && r !== 'unavailable' && r !== 'unknown')
                 : [];
-            if (reasons.length > 0) {
-              environment.drying_blocked_reasons = reasons;
+              const reasons = rawReasons.length > 0
+                ? [...new Set(rawReasons)]
+                : stateReason && stateReason !== 'none' && stateReason !== 'unknown'
+                  ? [stateReason]
+                  : [];
+              if (reasons.length > 0) {
+                environment.drying_blocked_reasons = reasons;
+              }
             }
           }
 
@@ -1333,17 +1336,15 @@ export class HomeAssistantClient {
           const amsModel = childDevice.model?.trim() || undefined;
           const isAmsHt = amsNumber >= 128 || /ams[- ]?ht/i.test(amsModel ?? '');
           const isAms2 = /^ams\s*2(\s+pro)?$/i.test(amsModel ?? '');
+          const isNonDryingModel = isAms3p || isAmsLiteMixed || /^ams(\s+lite)?$/i.test(amsModel ?? '');
+          const dryingBlockedAvailable = Boolean(
+            dryingBlockedEntity &&
+            (stateMap.get(dryingBlockedEntity.entity_id)?.state ?? '').trim().toLowerCase() !== 'unavailable'
+          );
           const canDry = Boolean(
             childDevice.id &&
-            !isAms3p &&
-            !isAmsLiteMixed &&
-            (
-              isAms2 ||
-              isAmsHt ||
-              isAms3h ||
-              Boolean(dryingBlockedEntity) ||
-              (!amsModel && Boolean(dryingEntity) && !/^ams(\s+lite)?$/i.test(amsModel ?? ''))
-            )
+            !isNonDryingModel &&
+            (isAms2 || isAmsHt || isAms3h || Boolean(dryingEntity) || dryingBlockedAvailable)
           );
           // Bambu Studio dryer specs (ha-bambulab PR #2524): AMS 2 Pro caps at 65 C;
           // AMS HT and AMS 3H support up to 85 C.
@@ -1781,7 +1782,16 @@ export class HomeAssistantClient {
    * runs on every tray change.
    */
   async getTrayEntityRegistry(): Promise<
-    Map<string, { uniqueId: string; platform: string; entryId?: string; printStatusEntityId?: string }>
+    Map<
+      string,
+      {
+        uniqueId: string;
+        platform: string;
+        entryId?: string;
+        printStatusEntityId?: string;
+        printStatusEntityIds?: string[];
+      }
+    >
   > {
     const supportedPlatforms = new Set(['bambu_lab', 'ha_creality_ws']);
     const { entities, devices } = await this.getEntityAndDeviceRegistry();
@@ -1800,33 +1810,45 @@ export class HomeAssistantClient {
       return currentId;
     };
 
-    const printStatusByPrinterDevice = new Map<string, string>();
+    const printStatusByPrinterDevice = new Map<string, string[]>();
+    const addPrintStatus = (deviceId: string, entityId: string) => {
+      const list = printStatusByPrinterDevice.get(deviceId) ?? [];
+      if (!list.includes(entityId)) list.push(entityId);
+      printStatusByPrinterDevice.set(deviceId, list);
+    };
     for (const entity of entities) {
       if (entity.disabled_by || !entity.device_id || !entity.entity_id.startsWith('sensor.')) continue;
       if (entity.platform === 'bambu_lab' && getEffectiveTranslationKey(entity) === 'print_status') {
-        if (!printStatusByPrinterDevice.has(entity.device_id)) {
-          printStatusByPrinterDevice.set(entity.device_id, entity.entity_id);
-        }
+        addPrintStatus(entity.device_id, entity.entity_id);
       } else if (entity.platform === 'ha_creality_ws' && crealityKey('print_status').test(entity.entity_id)) {
-        if (!printStatusByPrinterDevice.has(entity.device_id)) {
-          printStatusByPrinterDevice.set(entity.device_id, entity.entity_id);
-        }
+        addPrintStatus(entity.device_id, entity.entity_id);
       }
     }
 
-    const map = new Map<string, { uniqueId: string; platform: string; entryId?: string; printStatusEntityId?: string }>();
+    const map = new Map<
+      string,
+      {
+        uniqueId: string;
+        platform: string;
+        entryId?: string;
+        printStatusEntityId?: string;
+        printStatusEntityIds?: string[];
+      }
+    >();
     for (const entity of entities) {
       if (!supportedPlatforms.has(entity.platform)) continue;
       const dev = entity.device_id ? deviceById.get(entity.device_id) : undefined;
       const rootDeviceId = findRootDeviceId(entity.device_id);
       const rootDev = rootDeviceId ? deviceById.get(rootDeviceId) : undefined;
       const entryId = deviceConfigEntryId(rootDev) ?? deviceConfigEntryId(dev);
-      const printStatusEntityId = rootDeviceId ? printStatusByPrinterDevice.get(rootDeviceId) : undefined;
+      const printStatusEntityIds = rootDeviceId ? printStatusByPrinterDevice.get(rootDeviceId) : undefined;
+      const printStatusEntityId = printStatusEntityIds?.[0];
       map.set(entity.entity_id, {
         uniqueId: entity.unique_id,
         platform: entity.platform,
         ...(entryId ? { entryId } : {}),
         ...(printStatusEntityId ? { printStatusEntityId } : {}),
+        ...(printStatusEntityIds && printStatusEntityIds.length > 0 ? { printStatusEntityIds } : {}),
       });
     }
     return map;
@@ -2559,7 +2581,7 @@ function getExternalSpoolIndex(uniqueId: string): number {
 const ENV_SENSOR_TEMPLATE =
   "{{ states.sensor | selectattr('attributes.device_class', 'defined') | selectattr('attributes.device_class', 'in', ['humidity', 'temperature']) | map(attribute='entity_id') | list | tojson }}";
 
-function isHAAuthError(err: unknown): boolean {
+export function isHAAuthError(err: unknown): boolean {
   if (!(err instanceof Error)) return false;
   return (
     /^HA API error: (?:401|403)\b/.test(err.message) ||
@@ -2568,7 +2590,7 @@ function isHAAuthError(err: unknown): boolean {
   );
 }
 
-function isHAOutageError(err: unknown): boolean {
+export function isHAOutageError(err: unknown): boolean {
   if (!err) return false;
   if (isNetworkError(err) || err instanceof TypeError) return true;
   if (typeof err === 'object') {

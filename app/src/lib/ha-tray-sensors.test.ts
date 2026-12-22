@@ -381,8 +381,22 @@ describe('HA tray spool sensors (#117)', () => {
       fetchSpy.mockResolvedValueOnce(new Response('Internal error', { status: 500 }));
       await expect(client.deleteState('sensor.spoolmansync_x1c_ams_1_tray_1_spool')).rejects.toThrow('HA API error: 500');
 
-      // Rejects invalid path segments
+      // Rejects invalid path segments BEFORE refreshing token or issuing any HTTP request
+      fetchSpy.mockClear();
       await expect(client.deleteState('../bad')).rejects.toThrow();
+      expect(fetchSpy).not.toHaveBeenCalled();
+    });
+
+    it('avoids double underscores when deduplicating colliding 255-char entity IDs', () => {
+      const longPrefix = `${'a'.repeat(220)}_`;
+      const p1 = makeBambuPrinter({ prefix: longPrefix, name: 'Printer 1' });
+      const p2 = makeBambuPrinter({ prefix: longPrefix, name: 'Printer 2' });
+      const desired = buildDesiredTraySensors([p1, p2], []);
+      expect(desired.size).toBe(6);
+      for (const id of desired.keys()) {
+        expect(id.length).toBeLessThanOrEqual(255);
+        expect(id).not.toContain('__');
+      }
     });
   });
 
@@ -435,6 +449,7 @@ describe('HA tray spool sensors (#117)', () => {
         'sensor.spoolmansync_x1c_00m09a350100123_ams_1_tray_1_spool',
         '750',
         expect.objectContaining({ remaining_weight: 750, remaining_percent: 75 }),
+        expect.any(AbortSignal),
       );
 
       // Pass 4 (force: true, e.g. HA restarted): re-pushes all 3 even though unchanged
@@ -531,9 +546,135 @@ describe('HA tray spool sensors (#117)', () => {
       expect(mockDiscoverPrinters).toHaveBeenCalledTimes(1);
       expect(mockSetState).toHaveBeenCalledTimes(3);
     });
+
+    it('never runs two passes concurrently and preserves queued force flags across handoff', async () => {
+      settingsStore.set(PUBLISH_HA_TRAY_SENSORS_KEY, 'true');
+      const printer = makeBambuPrinter();
+      mockGetSpools.mockResolvedValue([makeSpool()]);
+
+      // Seed cache with an initial non-forced pass
+      mockDiscoverPrinters.mockResolvedValueOnce([printer]);
+      await syncHATraySensors();
+      mockSetState.mockClear();
+
+      let active = 0;
+      let maxActive = 0;
+      let releaseFirst!: () => void;
+      const firstBlocked = new Promise<void>((resolve) => { releaseFirst = resolve; });
+
+      mockDiscoverPrinters
+        .mockImplementationOnce(async () => {
+          active++;
+          maxActive = Math.max(maxActive, active);
+          try {
+            await firstBlocked;
+            return [printer];
+          } finally {
+            active--;
+          }
+        })
+        .mockImplementation(async () => {
+          active++;
+          maxActive = Math.max(maxActive, active);
+          try {
+            await Promise.resolve();
+            return [printer];
+          } finally {
+            active--;
+          }
+        });
+
+      const p1 = syncHATraySensors();
+      await Promise.resolve();
+      // Queue a forced pass while p1 is still in flight
+      const p2 = syncHATraySensors({ force: true });
+
+      releaseFirst();
+      await p1;
+      // Immediately enqueue a non-forced p3 right when p1 resolves
+      const p3 = syncHATraySensors();
+      const [r2, r3] = await Promise.all([p2, p3]);
+
+      expect(maxActive).toBe(1);
+      // p2 MUST have run with force: true (re-POSTed all 3 unchanged sensors)
+      expect(r2.updated).toBe(3);
+      expect(r2.skipped).toBe(0);
+      // p3 either coalesced with p2 or ran after and saw clean cache
+      expect(r3.failed).toBe(0);
+    });
+
+    it('clears cached payloads even when a forced HA-restart sync fails so the next non-forced pass still republishes', async () => {
+      settingsStore.set(PUBLISH_HA_TRAY_SENSORS_KEY, 'true');
+      const printer = makeBambuPrinter();
+      mockDiscoverPrinters.mockResolvedValueOnce([printer]);
+      mockGetSpools.mockResolvedValue([makeSpool()]);
+
+      // Initial sync populates lastPayloads
+      const initial = await syncHATraySensors();
+      expect(initial.updated).toBe(3);
+      mockSetState.mockClear();
+
+      // Forced sync (e.g. HA restarted) fails transiently during discovery
+      const connRefused = Object.assign(new Error('connect ECONNREFUSED 10.0.0.5:8123'), { code: 'ECONNREFUSED' });
+      mockDiscoverPrinters.mockRejectedValueOnce(new TypeError('fetch failed', { cause: connRefused }));
+      const failedForced = await syncHATraySensors({ force: true });
+      expect(failedForced.error).toBeDefined();
+      expect(failedForced.error).not.toContain('10.0.0.5');
+      expect(failedForced.errorCode).toBe('unreachable');
+
+      // Next regular (non-forced) sync MUST still re-POST all 3 sensors instead of skipping them
+      mockDiscoverPrinters.mockResolvedValueOnce([printer]);
+      const recovery = await syncHATraySensors();
+      expect(recovery.updated).toBe(3);
+      expect(recovery.skipped).toBe(0);
+      expect(mockSetState).toHaveBeenCalledTimes(3);
+    });
+
+    it('circuit-breaks remaining deletes on 401 auth errors and retains unattempted sensor IDs', async () => {
+      settingsStore.set(PUBLISH_HA_TRAY_SENSORS_KEY, 'false');
+      const tenSensors = Array.from({ length: 10 }, (_, i) => `sensor.spoolmansync_x1c_ams_1_tray_${i + 1}_spool`);
+      settingsStore.set(PUBLISHED_HA_TRAY_SENSORS_KEY, JSON.stringify(tenSensors));
+
+      mockDeleteState.mockRejectedValue(new Error('HA API error: 401 - Unauthorized (Bearer secret-tok)'));
+
+      const result = await syncHATraySensors({ force: true });
+      expect(mockDeleteState.mock.calls.length).toBeLessThan(10);
+      expect(result.removed).toBe(0);
+      expect(result.failed).toBe(10);
+      expect(result.errorCode).toBe('auth');
+      expect(result.error).toMatch(/authentication failed/i);
+      expect(result.error).not.toContain('secret-tok');
+      const expectedSorted = [...tenSensors].sort();
+      expect(result.published).toEqual(expectedSorted);
+      expect(parsePublishedHATraySensors(settingsStore.get(PUBLISHED_HA_TRAY_SENSORS_KEY))).toEqual(expectedSorted);
+    });
   });
 
   describe('/api/settings integration', () => {
+    it('rejects non-boolean publish_ha_tray_sensors and maps unconfigured vs unreachable sync errors cleanly', async () => {
+      const badBool = await settingsPost(makeJsonReq({ type: PUBLISH_HA_TRAY_SENSORS_KEY, enabled: 'true' }));
+      expect(badBool.status).toBe(400);
+
+      // Enable while HA is unconfigured -> sync_ha_tray_sensors returns 400 (not 502)
+      settingsStore.set(PUBLISH_HA_TRAY_SENSORS_KEY, 'true');
+      mockHAConnection = null;
+      const unconfigured = await settingsPost(makeJsonReq({ type: 'sync_ha_tray_sensors' }));
+      expect(unconfigured.status).toBe(400);
+
+      // Unreachable HA returns 502 with sanitized error (never leaking internal IP)
+      mockHAConnection = {
+        url: 'http://10.1.2.3:8123',
+        accessToken: 'tok',
+        refreshToken: null,
+        expiresAt: null,
+        clientId: 'http://spoolmansync',
+      };
+      mockDiscoverPrinters.mockRejectedValueOnce(new Error('fetch failed: ECONNREFUSED 10.1.2.3:8123'));
+      const unreachable = await settingsPost(makeJsonReq({ type: 'sync_ha_tray_sensors' }));
+      expect(unreachable.status).toBe(502);
+      const body = await unreachable.json();
+      expect(body.error).not.toContain('10.1.2.3');
+    });
     it('round-trips publish_ha_tray_sensors and sync_ha_tray_sensors in external and add-on modes', async () => {
       mockDiscoverPrinters.mockResolvedValue([
         makeBambuPrinter({

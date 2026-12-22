@@ -150,6 +150,10 @@ function SettingsContent() {
   const [neverAutoClearPrinters, setNeverAutoClearPrinters] = useState<string[]>([]);
   const [savingAutoClearPrinters, setSavingAutoClearPrinters] = useState(false);
   const [emptyTrayDebounceSeconds, setEmptyTrayDebounceSeconds] = useState(0);
+  const [savingEmptyTrayDebounce, setSavingEmptyTrayDebounce] = useState(false);
+  const settingsFetchSeqRef = useRef(0);
+  const settingsMutationEpochRef = useRef(0);
+  const activeSettingsMutationsRef = useRef(0);
   const [ignoreColorMismatch, setIgnoreColorMismatch] = useState(false);
   const [suggestSpoolsForSerial, setSuggestSpoolsForSerial] = useState(false);
   const [neverAutoLearnSerial, setNeverAutoLearnSerial] = useState(false);
@@ -347,12 +351,29 @@ function SettingsContent() {
     }
   }, [embeddedWaitingForHa]);
 
+  const runSettingsMutation = async <T,>(fn: () => Promise<T>): Promise<T> => {
+    activeSettingsMutationsRef.current += 1;
+    settingsMutationEpochRef.current += 1;
+    try {
+      return await fn();
+    } finally {
+      activeSettingsMutationsRef.current = Math.max(0, activeSettingsMutationsRef.current - 1);
+      settingsMutationEpochRef.current += 1;
+    }
+  };
+
   const fetchSettings = async () => {
+    const seq = ++settingsFetchSeqRef.current;
+    const mutationEpoch = settingsMutationEpochRef.current;
+    const hadActiveMutation = activeSettingsMutationsRef.current > 0;
     try {
       const res = await fetch('/api/settings');
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         throw new Error(data.error || `Failed to load settings (HTTP ${res.status})`);
+      }
+      if (seq !== settingsFetchSeqRef.current) {
+        return;
       }
       setSettings(data);
 
@@ -368,44 +389,52 @@ function SettingsContent() {
         seededQrBaseUrl.current = true;
         setQrBaseUrl(data.qrBaseUrl);
       }
-      if (data.showSpoolLocation !== undefined) {
-        setShowSpoolLocation(data.showSpoolLocation);
-      }
-      if (data.ignoreColorMismatch !== undefined) {
-        setIgnoreColorMismatch(data.ignoreColorMismatch);
-      }
-      if (data.suggestSpoolsForSerial !== undefined) {
-        setSuggestSpoolsForSerial(data.suggestSpoolsForSerial);
-      }
-      if (data.neverAutoLearnSerial !== undefined) {
-        setNeverAutoLearnSerial(data.neverAutoLearnSerial);
-      }
-      if (data.bambuFilamentWriteback !== undefined) {
-        setBambuFilamentWriteback(data.bambuFilamentWriteback);
-      }
-      if (data.crealityFilamentWriteback !== undefined) {
-        setCrealityFilamentWriteback(data.crealityFilamentWriteback);
-      }
-      if (data.neverAutoClearTray !== undefined) {
-        setNeverAutoClearTray(data.neverAutoClearTray);
-      }
-      if (Array.isArray(data.neverAutoClearPrinters)) {
-        setNeverAutoClearPrinters(data.neverAutoClearPrinters);
-      }
-      if (typeof data.emptyTrayDebounceSeconds === 'number') {
-        setEmptyTrayDebounceSeconds(data.emptyTrayDebounceSeconds);
-      }
-      if (data.syncSpoolmanLocation !== undefined) {
-        setSyncSpoolmanLocation(data.syncSpoolmanLocation);
-      }
-      if (data.locationGranularity === 'tray' || data.locationGranularity === 'ams') {
-        setLocationGranularity(data.locationGranularity);
-      }
-      if (data.publishHaTraySensors !== undefined) {
-        setPublishHaTraySensors(data.publishHaTraySensors);
-      }
-      if (Array.isArray(data.publishedHaTraySensors)) {
-        setPublishedHaTraySensors(data.publishedHaTraySensors);
+      // Drop stale preference snapshots if a user toggle/select mutation was
+      // active or started while this background poll was in flight.
+      const canHydratePreferences =
+        !hadActiveMutation &&
+        activeSettingsMutationsRef.current === 0 &&
+        mutationEpoch === settingsMutationEpochRef.current;
+      if (canHydratePreferences) {
+        if (data.showSpoolLocation !== undefined) {
+          setShowSpoolLocation(data.showSpoolLocation);
+        }
+        if (data.ignoreColorMismatch !== undefined) {
+          setIgnoreColorMismatch(data.ignoreColorMismatch);
+        }
+        if (data.suggestSpoolsForSerial !== undefined) {
+          setSuggestSpoolsForSerial(data.suggestSpoolsForSerial);
+        }
+        if (data.neverAutoLearnSerial !== undefined) {
+          setNeverAutoLearnSerial(data.neverAutoLearnSerial);
+        }
+        if (data.bambuFilamentWriteback !== undefined) {
+          setBambuFilamentWriteback(data.bambuFilamentWriteback);
+        }
+        if (data.crealityFilamentWriteback !== undefined) {
+          setCrealityFilamentWriteback(data.crealityFilamentWriteback);
+        }
+        if (data.neverAutoClearTray !== undefined) {
+          setNeverAutoClearTray(data.neverAutoClearTray);
+        }
+        if (Array.isArray(data.neverAutoClearPrinters)) {
+          setNeverAutoClearPrinters(data.neverAutoClearPrinters);
+        }
+        if (typeof data.emptyTrayDebounceSeconds === 'number') {
+          setEmptyTrayDebounceSeconds(data.emptyTrayDebounceSeconds);
+        }
+        if (data.syncSpoolmanLocation !== undefined) {
+          setSyncSpoolmanLocation(data.syncSpoolmanLocation);
+        }
+        if (data.locationGranularity === 'tray' || data.locationGranularity === 'ams') {
+          setLocationGranularity(data.locationGranularity);
+        }
+        if (data.publishHaTraySensors !== undefined) {
+          setPublishHaTraySensors(data.publishHaTraySensors);
+        }
+        if (Array.isArray(data.publishedHaTraySensors)) {
+          setPublishedHaTraySensors(data.publishedHaTraySensors);
+        }
       }
       // Seed once. fetchSettings() also runs on a 3s poll in embedded mode while
       // HA finishes onboarding, and this is a controlled input saved on blur —
@@ -998,22 +1027,24 @@ function SettingsContent() {
   const saveLocationGranularity = async (granularity: 'tray' | 'ams') => {
     const previous = locationGranularity;
     setLocationGranularity(granularity); // optimistic, reverted below on failure
-    try {
-      const res = await fetch('/api/settings', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ type: 'location_granularity', granularity }),
-      });
-      if (!res.ok) throw new Error();
-      toast.success(
-        granularity === 'ams'
-          ? 'Spools will be filed by AMS unit'
-          : 'Spools will be filed by individual tray'
-      );
-    } catch {
-      setLocationGranularity(previous);
-      toast.error('Failed to save location detail');
-    }
+    await runSettingsMutation(async () => {
+      try {
+        const res = await fetch('/api/settings', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ type: 'location_granularity', granularity }),
+        });
+        if (!res.ok) throw new Error();
+        toast.success(
+          granularity === 'ams'
+            ? 'Spools will be filed by AMS unit'
+            : 'Spools will be filed by individual tray'
+        );
+      } catch {
+        setLocationGranularity(previous);
+        toast.error('Failed to save location detail');
+      }
+    });
   };
 
   const saveUnassignedLocation = async () => {
@@ -1047,30 +1078,38 @@ function SettingsContent() {
 
   const syncHaTraySensorsNow = async () => {
     setSyncingHaTraySensors(true);
-    try {
-      const res = await fetch('/api/settings', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ type: 'sync_ha_tray_sensors' }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (Array.isArray(data.publishedHaTraySensors)) {
-        setPublishedHaTraySensors(data.publishedHaTraySensors);
+    await runSettingsMutation(async () => {
+      try {
+        const res = await fetch('/api/settings', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ type: 'sync_ha_tray_sensors' }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (Array.isArray(data.publishedHaTraySensors)) {
+          setPublishedHaTraySensors(data.publishedHaTraySensors);
+        }
+        if (!res.ok) {
+          throw new Error(data.error || 'Failed to sync tray sensors');
+        }
+        const updated = typeof data.updated === 'number' ? data.updated : 0;
+        const skipped = typeof data.skipped === 'number' ? data.skipped : 0;
+        const failed = typeof data.failed === 'number' ? data.failed : 0;
+        const count = Array.isArray(data.publishedHaTraySensors) ? data.publishedHaTraySensors.length : 0;
+        if (failed > 0) {
+          toast.warning(`Synced ${updated} tray sensor${updated === 1 ? '' : 's'} (${failed} failed)`);
+        } else if (updated === 0 && skipped > 0) {
+          toast.success(`All ${count} tray sensor${count === 1 ? '' : 's'} already up to date`);
+        } else {
+          const synced = updated > 0 ? updated : count;
+          toast.success(`Synced ${synced} tray sensor${synced === 1 ? '' : 's'} to Home Assistant`);
+        }
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : 'Failed to sync tray sensors');
+      } finally {
+        setSyncingHaTraySensors(false);
       }
-      if (!res.ok) {
-        throw new Error(data.error || 'Failed to sync tray sensors');
-      }
-      const count = Array.isArray(data.publishedHaTraySensors) ? data.publishedHaTraySensors.length : 0;
-      if (typeof data.failed === 'number' && data.failed > 0) {
-        toast.warning(`Synced ${count} tray sensor${count === 1 ? '' : 's'} (${data.failed} failed)`);
-      } else {
-        toast.success(`Synced ${count} tray sensor${count === 1 ? '' : 's'} to Home Assistant`);
-      }
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : 'Failed to sync tray sensors');
-    } finally {
-      setSyncingHaTraySensors(false);
-    }
+    });
   };
 
   const fetchExistingLocations = async () => {
@@ -1927,18 +1966,20 @@ function SettingsContent() {
                       onCheckedChange={async (checked) => {
                         const enabled = checked === true;
                         setShowSpoolLocation(enabled);
-                        try {
-                          const res = await fetch('/api/settings', {
-                            method: 'POST',
-                            headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({ type: 'show_spool_location', enabled }),
-                          });
-                          if (!res.ok) throw new Error();
-                          toast.success(enabled ? 'Spool location enabled on dashboard' : 'Spool location hidden on dashboard');
-                        } catch {
-                          setShowSpoolLocation(!enabled);
-                          toast.error('Failed to save setting');
-                        }
+                        await runSettingsMutation(async () => {
+                          try {
+                            const res = await fetch('/api/settings', {
+                              method: 'POST',
+                              headers: { 'Content-Type': 'application/json' },
+                              body: JSON.stringify({ type: 'show_spool_location', enabled }),
+                            });
+                            if (!res.ok) throw new Error();
+                            toast.success(enabled ? 'Spool location enabled on dashboard' : 'Spool location hidden on dashboard');
+                          } catch {
+                            setShowSpoolLocation(!enabled);
+                            toast.error('Failed to save setting');
+                          }
+                        });
                       }}
                     />
                     <LabelWithHint
@@ -1956,18 +1997,20 @@ function SettingsContent() {
                       onCheckedChange={async (checked) => {
                         const enabled = checked === true;
                         setNeverAutoClearTray(enabled);
-                        try {
-                          const res = await fetch('/api/settings', {
-                            method: 'POST',
-                            headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({ type: 'never_auto_clear_tray', enabled }),
-                          });
-                          if (!res.ok) throw new Error();
-                          toast.success(enabled ? 'Tray assignments will no longer be auto-cleared' : 'Auto-clear of tray assignments re-enabled');
-                        } catch {
-                          setNeverAutoClearTray(!enabled);
-                          toast.error('Failed to save setting');
-                        }
+                        await runSettingsMutation(async () => {
+                          try {
+                            const res = await fetch('/api/settings', {
+                              method: 'POST',
+                              headers: { 'Content-Type': 'application/json' },
+                              body: JSON.stringify({ type: 'never_auto_clear_tray', enabled }),
+                            });
+                            if (!res.ok) throw new Error();
+                            toast.success(enabled ? 'Tray assignments will no longer be auto-cleared' : 'Auto-clear of tray assignments re-enabled');
+                          } catch {
+                            setNeverAutoClearTray(!enabled);
+                            toast.error('Failed to save setting');
+                          }
+                        });
                       }}
                     />
                     <LabelWithHint
@@ -1983,12 +2026,16 @@ function SettingsContent() {
                   {!neverAutoClearTray && printers.length > 0 && (
                     <div className="ml-7 space-y-2">
                       <LabelWithHint
-                        htmlFor="never-auto-clear-printers"
+                        id="never-auto-clear-printers-label"
                         hint="Disable automatic empty-tray clearing for specific printers (such as a P3C with a passive AMS 3P) while keeping automatic clearing active on your other printers. Automatic Bambu RFID matching still runs."
                       >
                         Disable auto-clear for specific printers
                       </LabelWithHint>
-                      <div id="never-auto-clear-printers" className="space-y-2 pt-0.5">
+                      <div
+                        role="group"
+                        aria-labelledby="never-auto-clear-printers-label"
+                        className="space-y-2 pt-0.5"
+                      >
                         {printers.map((printer) => {
                           const disabled = neverAutoClearPrinters.includes(printer.entry_id);
                           return (
@@ -2005,24 +2052,26 @@ function SettingsContent() {
                                     : prev.filter((id) => id !== printer.entry_id);
                                   setNeverAutoClearPrinters(next);
                                   setSavingAutoClearPrinters(true);
-                                  try {
-                                    const res = await fetch('/api/settings', {
-                                      method: 'POST',
-                                      headers: { 'Content-Type': 'application/json' },
-                                      body: JSON.stringify({ type: 'never_auto_clear_printers', entryIds: next }),
-                                    });
-                                    if (!res.ok) throw new Error();
-                                    toast.success(
-                                      nextDisabled
-                                        ? `Auto-clear disabled for ${printer.title}`
-                                        : `Auto-clear enabled for ${printer.title}`
-                                    );
-                                  } catch {
-                                    setNeverAutoClearPrinters(prev);
-                                    toast.error('Failed to save setting');
-                                  } finally {
-                                    setSavingAutoClearPrinters(false);
-                                  }
+                                  await runSettingsMutation(async () => {
+                                    try {
+                                      const res = await fetch('/api/settings', {
+                                        method: 'POST',
+                                        headers: { 'Content-Type': 'application/json' },
+                                        body: JSON.stringify({ type: 'never_auto_clear_printers', entryIds: next }),
+                                      });
+                                      if (!res.ok) throw new Error();
+                                      toast.success(
+                                        nextDisabled
+                                          ? `Auto-clear disabled for ${printer.title}`
+                                          : `Auto-clear enabled for ${printer.title}`
+                                      );
+                                    } catch {
+                                      setNeverAutoClearPrinters(prev);
+                                      toast.error('Failed to save setting');
+                                    } finally {
+                                      setSavingAutoClearPrinters(false);
+                                    }
+                                  });
                                 }}
                               />
                               <Label
@@ -2049,28 +2098,35 @@ function SettingsContent() {
                       <select
                         id="empty-tray-debounce"
                         value={String(emptyTrayDebounceSeconds)}
+                        disabled={savingEmptyTrayDebounce}
                         onChange={async (e) => {
+                          if (savingEmptyTrayDebounce) return;
                           const prev = emptyTrayDebounceSeconds;
                           const seconds = Number(e.target.value);
                           setEmptyTrayDebounceSeconds(seconds);
-                          try {
-                            const res = await fetch('/api/settings', {
-                              method: 'POST',
-                              headers: { 'Content-Type': 'application/json' },
-                              body: JSON.stringify({ type: 'empty_tray_debounce_seconds', seconds }),
-                            });
-                            if (!res.ok) throw new Error();
-                            toast.success(
-                              seconds === 0
-                                ? 'Empty-tray debounce disabled (immediate)'
-                                : `Empty-tray debounce set to ${seconds}s`
-                            );
-                          } catch {
-                            setEmptyTrayDebounceSeconds(prev);
-                            toast.error('Failed to save setting');
-                          }
+                          setSavingEmptyTrayDebounce(true);
+                          await runSettingsMutation(async () => {
+                            try {
+                              const res = await fetch('/api/settings', {
+                                method: 'POST',
+                                headers: { 'Content-Type': 'application/json' },
+                                body: JSON.stringify({ type: 'empty_tray_debounce_seconds', seconds }),
+                              });
+                              if (!res.ok) throw new Error();
+                              toast.success(
+                                seconds === 0
+                                  ? 'Empty-tray debounce disabled (immediate)'
+                                  : `Empty-tray debounce set to ${seconds}s`
+                              );
+                            } catch {
+                              setEmptyTrayDebounceSeconds(prev);
+                              toast.error('Failed to save setting');
+                            } finally {
+                              setSavingEmptyTrayDebounce(false);
+                            }
+                          });
                         }}
-                        className="flex h-10 w-full max-w-sm rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
+                        className="flex h-10 w-full max-w-sm rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
                       >
                         <option value="0">Immediate (0 seconds)</option>
                         <option value="5">5 seconds</option>
@@ -2096,18 +2152,20 @@ function SettingsContent() {
                       onCheckedChange={async (checked) => {
                         const enabled = checked === true;
                         setIgnoreColorMismatch(enabled);
-                        try {
-                          const res = await fetch('/api/settings', {
-                            method: 'POST',
-                            headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({ type: 'ignore_color_mismatch', enabled }),
-                          });
-                          if (!res.ok) throw new Error();
-                          toast.success(enabled ? 'Spool warnings now compare material only' : 'Spool warnings compare material and color again');
-                        } catch {
-                          setIgnoreColorMismatch(!enabled);
-                          toast.error('Failed to save setting');
-                        }
+                        await runSettingsMutation(async () => {
+                          try {
+                            const res = await fetch('/api/settings', {
+                              method: 'POST',
+                              headers: { 'Content-Type': 'application/json' },
+                              body: JSON.stringify({ type: 'ignore_color_mismatch', enabled }),
+                            });
+                            if (!res.ok) throw new Error();
+                            toast.success(enabled ? 'Spool warnings now compare material only' : 'Spool warnings compare material and color again');
+                          } catch {
+                            setIgnoreColorMismatch(!enabled);
+                            toast.error('Failed to save setting');
+                          }
+                        });
                       }}
                     />
                     <LabelWithHint
@@ -2125,18 +2183,20 @@ function SettingsContent() {
                       onCheckedChange={async (checked) => {
                         const enabled = checked === true;
                         setSuggestSpoolsForSerial(enabled);
-                        try {
-                          const res = await fetch('/api/settings', {
-                            method: 'POST',
-                            headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({ type: 'suggest_spools_for_serial', enabled }),
-                          });
-                          if (!res.ok) throw new Error();
-                          toast.success(enabled ? 'Matching spools will be suggested for new Bambu spools' : 'Spool suggestions turned off');
-                        } catch {
-                          setSuggestSpoolsForSerial(!enabled);
-                          toast.error('Failed to save setting');
-                        }
+                        await runSettingsMutation(async () => {
+                          try {
+                            const res = await fetch('/api/settings', {
+                              method: 'POST',
+                              headers: { 'Content-Type': 'application/json' },
+                              body: JSON.stringify({ type: 'suggest_spools_for_serial', enabled }),
+                            });
+                            if (!res.ok) throw new Error();
+                            toast.success(enabled ? 'Matching spools will be suggested for new Bambu spools' : 'Spool suggestions turned off');
+                          } catch {
+                            setSuggestSpoolsForSerial(!enabled);
+                            toast.error('Failed to save setting');
+                          }
+                        });
                       }}
                     />
                     <LabelWithHint
@@ -2154,18 +2214,20 @@ function SettingsContent() {
                       onCheckedChange={async (checked) => {
                         const enabled = checked === true;
                         setNeverAutoLearnSerial(enabled);
-                        try {
-                          const res = await fetch('/api/settings', {
-                            method: 'POST',
-                            headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({ type: 'never_auto_learn_serial', enabled }),
-                          });
-                          if (!res.ok) throw new Error();
-                          toast.success(enabled ? 'Automatic Bambu serial learning turned off' : 'Automatic Bambu serial learning turned on');
-                        } catch {
-                          setNeverAutoLearnSerial(!enabled);
-                          toast.error('Failed to save setting');
-                        }
+                        await runSettingsMutation(async () => {
+                          try {
+                            const res = await fetch('/api/settings', {
+                              method: 'POST',
+                              headers: { 'Content-Type': 'application/json' },
+                              body: JSON.stringify({ type: 'never_auto_learn_serial', enabled }),
+                            });
+                            if (!res.ok) throw new Error();
+                            toast.success(enabled ? 'Automatic Bambu serial learning turned off' : 'Automatic Bambu serial learning turned on');
+                          } catch {
+                            setNeverAutoLearnSerial(!enabled);
+                            toast.error('Failed to save setting');
+                          }
+                        });
                       }}
                     />
                     <LabelWithHint
@@ -2183,18 +2245,20 @@ function SettingsContent() {
                       onCheckedChange={async (checked) => {
                         const enabled = checked === true;
                         setBambuFilamentWriteback(enabled);
-                        try {
-                          const res = await fetch('/api/settings', {
-                            method: 'POST',
-                            headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({ type: 'bambu_filament_writeback', enabled }),
-                          });
-                          if (!res.ok) throw new Error();
-                          toast.success(enabled ? 'Bambu tray write-back enabled' : 'Bambu tray write-back disabled');
-                        } catch {
-                          setBambuFilamentWriteback(!enabled);
-                          toast.error('Failed to save setting');
-                        }
+                        await runSettingsMutation(async () => {
+                          try {
+                            const res = await fetch('/api/settings', {
+                              method: 'POST',
+                              headers: { 'Content-Type': 'application/json' },
+                              body: JSON.stringify({ type: 'bambu_filament_writeback', enabled }),
+                            });
+                            if (!res.ok) throw new Error();
+                            toast.success(enabled ? 'Bambu tray write-back enabled' : 'Bambu tray write-back disabled');
+                          } catch {
+                            setBambuFilamentWriteback(!enabled);
+                            toast.error('Failed to save setting');
+                          }
+                        });
                       }}
                     />
                     <LabelWithHint
@@ -2212,18 +2276,20 @@ function SettingsContent() {
                       onCheckedChange={async (checked) => {
                         const enabled = checked === true;
                         setCrealityFilamentWriteback(enabled);
-                        try {
-                          const res = await fetch('/api/settings', {
-                            method: 'POST',
-                            headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({ type: 'creality_filament_writeback', enabled }),
-                          });
-                          if (!res.ok) throw new Error();
-                          toast.success(enabled ? 'Creality CFS write-back enabled' : 'Creality CFS write-back disabled');
-                        } catch {
-                          setCrealityFilamentWriteback(!enabled);
-                          toast.error('Failed to save setting');
-                        }
+                        await runSettingsMutation(async () => {
+                          try {
+                            const res = await fetch('/api/settings', {
+                              method: 'POST',
+                              headers: { 'Content-Type': 'application/json' },
+                              body: JSON.stringify({ type: 'creality_filament_writeback', enabled }),
+                            });
+                            if (!res.ok) throw new Error();
+                            toast.success(enabled ? 'Creality CFS write-back enabled' : 'Creality CFS write-back disabled');
+                          } catch {
+                            setCrealityFilamentWriteback(!enabled);
+                            toast.error('Failed to save setting');
+                          }
+                        });
                       }}
                     />
                     <LabelWithHint
@@ -2241,18 +2307,20 @@ function SettingsContent() {
                       onCheckedChange={async (checked) => {
                         const enabled = checked === true;
                         setSyncSpoolmanLocation(enabled);
-                        try {
-                          const res = await fetch('/api/settings', {
-                            method: 'POST',
-                            headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({ type: 'sync_spoolman_location', enabled }),
-                          });
-                          if (!res.ok) throw new Error();
-                          toast.success(enabled ? 'Spool locations will sync to Spoolman' : 'Spool location sync disabled');
-                        } catch {
-                          setSyncSpoolmanLocation(!enabled);
-                          toast.error('Failed to save setting');
-                        }
+                        await runSettingsMutation(async () => {
+                          try {
+                            const res = await fetch('/api/settings', {
+                              method: 'POST',
+                              headers: { 'Content-Type': 'application/json' },
+                              body: JSON.stringify({ type: 'sync_spoolman_location', enabled }),
+                            });
+                            if (!res.ok) throw new Error();
+                            toast.success(enabled ? 'Spool locations will sync to Spoolman' : 'Spool location sync disabled');
+                          } catch {
+                            setSyncSpoolmanLocation(!enabled);
+                            toast.error('Failed to save setting');
+                          }
+                        });
                       }}
                     />
                     <LabelWithHint
@@ -2315,46 +2383,60 @@ function SettingsContent() {
                     <Checkbox
                       id="publish-ha-tray-sensors"
                       checked={publishHaTraySensors}
-                      disabled={savingPublishHaTraySensors}
+                      disabled={savingPublishHaTraySensors || syncingHaTraySensors}
                       onCheckedChange={async (checked) => {
                         const enabled = checked === true;
                         setPublishHaTraySensors(enabled);
                         setSavingPublishHaTraySensors(true);
-                        try {
-                          const res = await fetch('/api/settings', {
-                            method: 'POST',
-                            headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({ type: 'publish_ha_tray_sensors', enabled }),
-                          });
-                          const data = await res.json().catch(() => ({}));
-                          if (!res.ok) throw new Error(data.error || 'Failed to save setting');
-                          if (Array.isArray(data.publishedHaTraySensors)) {
-                            setPublishedHaTraySensors(data.publishedHaTraySensors);
-                          }
-                          if (data.syncError) {
-                            toast.warning(
-                              enabled
-                                ? `Saved, but initial sync failed: ${data.syncError}`
-                                : `Disabled, but could not remove sensors from HA: ${data.syncError}`
-                            );
-                          } else if (enabled) {
+                        await runSettingsMutation(async () => {
+                          try {
+                            const res = await fetch('/api/settings', {
+                              method: 'POST',
+                              headers: { 'Content-Type': 'application/json' },
+                              body: JSON.stringify({ type: 'publish_ha_tray_sensors', enabled }),
+                            });
+                            const data = await res.json().catch(() => ({}));
+                            if (!res.ok) throw new Error(data.error || 'Failed to save setting');
+                            if (Array.isArray(data.publishedHaTraySensors)) {
+                              setPublishedHaTraySensors(data.publishedHaTraySensors);
+                            }
+                            const failed = typeof data.failed === 'number' ? data.failed : 0;
+                            const updated = typeof data.updated === 'number' ? data.updated : 0;
                             const count = Array.isArray(data.publishedHaTraySensors)
                               ? data.publishedHaTraySensors.length
                               : 0;
-                            toast.success(
-                              count > 0
-                                ? `Published ${count} tray spool sensor${count === 1 ? '' : 's'} to Home Assistant`
-                                : 'Home Assistant tray spool sensors enabled'
-                            );
-                          } else {
-                            toast.success('Home Assistant tray spool sensors disabled and removed');
+                            if (data.syncError) {
+                              toast.warning(
+                                enabled
+                                  ? `Saved, but initial sync failed: ${data.syncError}`
+                                  : `Disabled, but could not remove sensors from HA: ${data.syncError}`
+                              );
+                            } else if (enabled) {
+                              if (failed > 0) {
+                                toast.warning(
+                                  `Published ${updated} tray sensor${updated === 1 ? '' : 's'} (${failed} failed)`
+                                );
+                              } else {
+                                toast.success(
+                                  count > 0
+                                    ? `Published ${count} tray spool sensor${count === 1 ? '' : 's'} to Home Assistant`
+                                    : 'Home Assistant tray spool sensors enabled'
+                                );
+                              }
+                            } else if (failed > 0) {
+                              toast.warning(
+                                `Disabled, but ${failed} sensor${failed === 1 ? '' : 's'} could not be removed from Home Assistant`
+                              );
+                            } else {
+                              toast.success('Home Assistant tray spool sensors disabled and removed');
+                            }
+                          } catch (err) {
+                            setPublishHaTraySensors(!enabled);
+                            toast.error(err instanceof Error ? err.message : 'Failed to save setting');
+                          } finally {
+                            setSavingPublishHaTraySensors(false);
                           }
-                        } catch (err) {
-                          setPublishHaTraySensors(!enabled);
-                          toast.error(err instanceof Error ? err.message : 'Failed to save setting');
-                        } finally {
-                          setSavingPublishHaTraySensors(false);
-                        }
+                        });
                       }}
                     />
                     <LabelWithHint
@@ -2369,11 +2451,13 @@ function SettingsContent() {
                     <div className="ml-7 space-y-2.5">
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <p className="text-xs text-muted-foreground">
-                          {publishedHaTraySensors.length > 0
-                            ? `${publishedHaTraySensors.length} sensor${publishedHaTraySensors.length === 1 ? '' : 's'} published to Home Assistant.`
-                            : haConnected
-                              ? 'No tray sensors published yet. Click Sync now to push sensors for your discovered printers.'
-                              : 'Connect Home Assistant to publish tray sensors.'}
+                          {!haConnected
+                            ? publishedHaTraySensors.length > 0
+                              ? `Home Assistant is disconnected. ${publishedHaTraySensors.length} sensor${publishedHaTraySensors.length === 1 ? '' : 's'} were previously published.`
+                              : 'Connect Home Assistant to publish tray sensors.'
+                            : publishedHaTraySensors.length > 0
+                              ? `${publishedHaTraySensors.length} sensor${publishedHaTraySensors.length === 1 ? '' : 's'} published to Home Assistant.`
+                              : 'No tray sensors published yet. Click Sync now to push sensors for your discovered printers.'}
                         </p>
                         <Button
                           type="button"
@@ -2389,12 +2473,15 @@ function SettingsContent() {
                         <div className="max-h-48 overflow-y-auto rounded-md border bg-muted/40 p-2 space-y-1">
                           {publishedHaTraySensors.map((entityId) => (
                             <div key={entityId} className="flex items-center justify-between gap-2 text-xs">
-                              <code className="truncate font-mono text-foreground">{entityId}</code>
+                              <code className="truncate font-mono text-foreground" title={entityId}>
+                                {entityId}
+                              </code>
                               <Button
                                 type="button"
                                 variant="ghost"
                                 size="sm"
                                 className="h-6 px-2 shrink-0 text-xs"
+                                aria-label={`Copy ${entityId}`}
                                 onClick={() => copyToClipboard(entityId, 'Entity ID')}
                               >
                                 Copy

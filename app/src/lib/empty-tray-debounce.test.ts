@@ -3,6 +3,7 @@ import {
   cancelPendingEmptyClear,
   clearAllPendingEmptyClears,
   getPendingEmptyClearCount,
+  isAutoClearBlockedByPrinterOptOut,
   isAutoClearDisabledForPrinter,
   MAX_EMPTY_TRAY_DEBOUNCE_SECONDS,
   parseEmptyTrayDebounceSeconds,
@@ -37,11 +38,63 @@ describe('empty-tray debounce and per-printer auto-clear helpers (#118)', () => 
     expect(parseEmptyTrayDebounceSeconds('999')).toBe(MAX_EMPTY_TRAY_DEBOUNCE_SECONDS);
   });
 
-  it('checks global and per-printer auto-clear opt-out independently', () => {
+  it('checks global and per-printer auto-clear opt-out independently and fails safe when entryId is unknown', () => {
     expect(isAutoClearDisabledForPrinter(true, [], 'entry_x1c')).toBe(true);
     expect(isAutoClearDisabledForPrinter(false, ['entry_p3c'], 'entry_p3c')).toBe(true);
     expect(isAutoClearDisabledForPrinter(false, ['entry_p3c'], 'entry_x1c')).toBe(false);
     expect(isAutoClearDisabledForPrinter(false, ['entry_p3c'], undefined)).toBe(false);
+
+    expect(isAutoClearBlockedByPrinterOptOut(true, [], undefined)).toEqual({ blocked: true, scope: 'global' });
+    expect(isAutoClearBlockedByPrinterOptOut(false, ['entry_p3c'], 'entry_p3c')).toEqual({ blocked: true, scope: 'printer' });
+    expect(isAutoClearBlockedByPrinterOptOut(false, ['entry_p3c'], 'entry_x1c')).toEqual({ blocked: false });
+    expect(isAutoClearBlockedByPrinterOptOut(false, ['entry_p3c'], undefined)).toEqual({ blocked: true, scope: 'unknown_printer' });
+    expect(isAutoClearBlockedByPrinterOptOut(false, [], undefined)).toEqual({ blocked: false });
+  });
+
+  it('invalidates in-flight tasks via isCurrent() when cancelled by canonical key, alias key, or shutdown', async () => {
+    vi.useFakeTimers();
+
+    // Case 1: cancelled mid-flight by alias key (e.g. tray_entity_id when scheduled by trayUniqueId)
+    let releaseTask!: () => void;
+    const paused = new Promise<void>((r) => { releaseTask = r; });
+    let beforeAwait = false;
+    let afterAwait = true;
+    scheduleEmptyTrayClear(
+      'unique_tray_1',
+      1_000,
+      async (isCurrent) => {
+        beforeAwait = isCurrent();
+        await paused;
+        afterAwait = isCurrent();
+      },
+      ['sensor.p3c_tray_1'],
+    );
+
+    vi.advanceTimersByTime(1_000);
+    await Promise.resolve();
+    expect(beforeAwait).toBe(true);
+    // Cancel via alias key while the async callback is suspended
+    cancelPendingEmptyClear('sensor.p3c_tray_1');
+    releaseTask();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(afterAwait).toBe(false);
+
+    // Case 2: cancelled mid-flight by clearAllPendingEmptyClears()
+    let releaseSecond!: () => void;
+    const pausedSecond = new Promise<void>((r) => { releaseSecond = r; });
+    let secondAfterAwait = true;
+    scheduleEmptyTrayClear('unique_tray_2', 1_000, async (isCurrent) => {
+      await pausedSecond;
+      secondAfterAwait = isCurrent();
+    });
+    vi.advanceTimersByTime(1_000);
+    await Promise.resolve();
+    clearAllPendingEmptyClears();
+    releaseSecond();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(secondAfterAwait).toBe(false);
   });
 
   it('schedules, resets on duplicate empty reports, cancels cleanly, and clears all on shutdown', async () => {
@@ -194,17 +247,75 @@ describe('HomeAssistantClient.getTrayEntityRegistry metadata resolution (#118)',
       platform: 'bambu_lab',
       entryId: 'entry_p3c',
       printStatusEntityId: 'sensor.p3c_print_status',
+      printStatusEntityIds: ['sensor.p3c_print_status'],
     });
     expect(registry.get('sensor.k2_plus_cfs_box_1_slot_1_filament')).toEqual({
       uniqueId: 'k2_cfs_1_1',
       platform: 'ha_creality_ws',
       entryId: 'entry_k2',
       printStatusEntityId: 'sensor.k2_plus_print_status',
+      printStatusEntityIds: ['sensor.k2_plus_print_status'],
     });
     expect(registry.get('sensor.cyc_tray_1')).toMatchObject({
       uniqueId: 'cyc_tray_1',
       platform: 'bambu_lab',
       entryId: 'entry_cyc',
+    });
+  });
+
+  it('collects duplicate versioned (_2) print_status entities on the same printer device', async () => {
+    const client = new HomeAssistantClient('http://supervisor/core', 'token', null, null, false, 'http://spoolmansync', true);
+    vi.spyOn(client, 'getEntityAndDeviceRegistry').mockResolvedValue({
+      devices: [
+        {
+          id: 'dev_p3c',
+          identifiers: [['bambu_lab', 'P3C001']],
+          via_device_id: null,
+          manufacturer: 'Bambu Lab',
+          model: 'P3C',
+          name: 'P3C',
+          name_by_user: null,
+          config_entry_id: 'entry_p3c',
+        },
+      ],
+      entities: [
+        {
+          entity_id: 'sensor.p3c_print_status',
+          platform: 'bambu_lab',
+          device_id: 'dev_p3c',
+          translation_key: 'print_status',
+          translation_placeholders: null,
+          disabled_by: null,
+          unique_id: 'P3C_print_status_old',
+        },
+        {
+          entity_id: 'sensor.p3c_print_status_2',
+          platform: 'bambu_lab',
+          device_id: 'dev_p3c',
+          translation_key: 'print_status',
+          translation_placeholders: null,
+          disabled_by: null,
+          unique_id: 'P3C_print_status_new',
+        },
+        {
+          entity_id: 'sensor.p3c_external_spool',
+          platform: 'bambu_lab',
+          device_id: 'dev_p3c',
+          translation_key: 'external_spool',
+          translation_placeholders: null,
+          disabled_by: null,
+          unique_id: 'P3C_ext',
+        },
+      ],
+    });
+
+    const registry = await client.getTrayEntityRegistry();
+    expect(registry.get('sensor.p3c_external_spool')).toEqual({
+      uniqueId: 'P3C_ext',
+      platform: 'bambu_lab',
+      entryId: 'entry_p3c',
+      printStatusEntityId: 'sensor.p3c_print_status',
+      printStatusEntityIds: ['sensor.p3c_print_status', 'sensor.p3c_print_status_2'],
     });
   });
 });

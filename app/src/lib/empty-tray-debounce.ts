@@ -47,65 +47,138 @@ export function isAutoClearDisabledForPrinter(
   return disabledEntryIds.includes(entryId);
 }
 
-interface PendingEmptyClear {
-  timer: ReturnType<typeof setTimeout>;
-  token: symbol;
+/**
+ * Fail-safe check used by the webhook handler: when the user has disabled
+ * auto-clear for specific printers (`disabledEntryIds.length > 0`) and we
+ * cannot identify which printer owns this tray (`!entryId`, e.g. HA WebSocket
+ * registry lookup failed), preserve the assignment instead of failing open.
+ */
+export function isAutoClearBlockedByPrinterOptOut(
+  globalDisabled: boolean,
+  disabledEntryIds: readonly string[],
+  entryId?: string,
+): { blocked: boolean; scope?: 'global' | 'printer' | 'unknown_printer' } {
+  if (globalDisabled) return { blocked: true, scope: 'global' };
+  if (disabledEntryIds.length === 0) return { blocked: false };
+  if (!entryId) return { blocked: true, scope: 'unknown_printer' };
+  if (disabledEntryIds.includes(entryId)) return { blocked: true, scope: 'printer' };
+  return { blocked: false };
 }
 
-function pendingMap(): Map<string, PendingEmptyClear> {
-  return processGlobal('webhook:pending-empty-clears', () => new Map<string, PendingEmptyClear>());
+interface PendingEmptyClear {
+  timer: ReturnType<typeof setTimeout>;
+  generation: number;
+  aliases: string[];
+}
+
+interface DebounceStore {
+  pending: Map<string, PendingEmptyClear>;
+  /** Alias key (e.g. tray entity_id) -> canonical trayKey currently/recently tracked. */
+  aliasToCanonical: Map<string, string>;
+  /** Monotonic per-key generation incremented on schedule, cancel, and clearAll. */
+  generations: Map<string, number>;
+  /** Global epoch incremented by clearAllPendingEmptyClears() to invalidate in-flight tasks. */
+  globalEpoch: number;
+}
+
+function debounceStore(): DebounceStore {
+  return processGlobal('webhook:pending-empty-clears:v2', (): DebounceStore => ({
+    pending: new Map(),
+    aliasToCanonical: new Map(),
+    generations: new Map(),
+    globalEpoch: 0,
+  }));
+}
+
+function bumpGeneration(store: DebounceStore, key: string): number {
+  const next = (store.generations.get(key) ?? 0) + 1;
+  store.generations.set(key, next);
+  return next;
 }
 
 /**
  * Schedule (or reset) a debounced empty-tray clear for `trayKey`.
- * Any previous pending timer for the same tray is cancelled so the tray must
- * stay continuously empty for the full `delayMs` window.
+ * Any previous pending timer for the same tray (or any of its `aliasKeys`) is
+ * cancelled, and a monotonic generation guard `isCurrent()` is passed to `task`
+ * so an in-flight async check/unassign can detect a concurrent cancel/re-assign
+ * or shutdown before mutating Spoolman.
  */
 export function scheduleEmptyTrayClear(
   trayKey: string,
   delayMs: number,
-  task: () => Promise<void>,
+  task: (isCurrent: () => boolean) => Promise<void>,
+  aliasKeys: string[] = [],
 ): void {
-  const map = pendingMap();
-  const existing = map.get(trayKey);
-  if (existing) {
-    clearTimeout(existing.timer);
+  const store = debounceStore();
+  const cleanAliases = [...new Set(aliasKeys.filter((k) => k && k !== trayKey))];
+
+  // Cancel any existing timer stored under either trayKey or any alias
+  for (const key of [trayKey, ...cleanAliases]) {
+    const existingCanonical = store.aliasToCanonical.get(key) ?? key;
+    const existing = store.pending.get(existingCanonical);
+    if (existing) {
+      clearTimeout(existing.timer);
+      store.pending.delete(existingCanonical);
+      bumpGeneration(store, existingCanonical);
+    }
   }
 
-  const token = Symbol(trayKey);
+  const generation = bumpGeneration(store, trayKey);
+  const epoch = store.globalEpoch;
+  for (const alias of cleanAliases) {
+    store.aliasToCanonical.set(alias, trayKey);
+  }
+
+  const isCurrent = (): boolean =>
+    store.globalEpoch === epoch && store.generations.get(trayKey) === generation;
+
   const timer = setTimeout(() => {
-    const current = map.get(trayKey);
-    if (!current || current.token !== token) return;
-    map.delete(trayKey);
-    void task().catch((err) => {
+    const current = store.pending.get(trayKey);
+    if (!current || current.generation !== generation || !isCurrent()) return;
+    store.pending.delete(trayKey);
+    void task(isCurrent).catch((err) => {
       console.error(`[webhook] Debounced empty-tray clear failed for ${trayKey}:`, err);
     });
   }, delayMs);
   timer.unref?.();
 
-  map.set(trayKey, { timer, token });
+  store.pending.set(trayKey, { timer, generation, aliases: cleanAliases });
 }
 
-/** Cancel any pending debounced empty-tray clear for `trayKey`. */
+/**
+ * Cancel any pending or in-flight debounced empty-tray clear for `trayKey`
+ * (accepting either the canonical `unique_id` or an associated `entity_id` alias).
+ * Always increments the tray's generation so an already-fired async task's
+ * `isCurrent()` immediately returns `false`.
+ */
 export function cancelPendingEmptyClear(trayKey: string): boolean {
-  const map = pendingMap();
-  const existing = map.get(trayKey);
+  const store = debounceStore();
+  const canonical = store.aliasToCanonical.get(trayKey) ?? trayKey;
+  bumpGeneration(store, canonical);
+  if (canonical !== trayKey) {
+    bumpGeneration(store, trayKey);
+  }
+
+  const existing = store.pending.get(canonical);
   if (!existing) return false;
   clearTimeout(existing.timer);
-  map.delete(trayKey);
+  store.pending.delete(canonical);
   return true;
 }
 
-/** Cancel all pending debounced empty-tray clears (used on shutdown and in tests). */
+/** Cancel all pending and in-flight debounced empty-tray clears (used on shutdown and in tests). */
 export function clearAllPendingEmptyClears(): void {
-  const map = pendingMap();
-  for (const { timer } of map.values()) {
+  const store = debounceStore();
+  store.globalEpoch += 1;
+  for (const { timer } of store.pending.values()) {
     clearTimeout(timer);
   }
-  map.clear();
+  store.pending.clear();
+  store.aliasToCanonical.clear();
+  store.generations.clear();
 }
 
 /** Number of currently scheduled empty-tray clears (for diagnostics and tests). */
 export function getPendingEmptyClearCount(): number {
-  return pendingMap().size;
+  return debounceStore().pending.size;
 }

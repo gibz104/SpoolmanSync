@@ -11,8 +11,9 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip
  * too, since touch screens have no hover; a tap on the label still toggles the
  * control it labels.
  */
-export function LabelWithHint({ htmlFor, hint, children }: {
-  htmlFor: string;
+export function LabelWithHint({ htmlFor, id, hint, children }: {
+  htmlFor?: string;
+  id?: string;
   hint: React.ReactNode;
   children: React.ReactNode;
 }) {
@@ -22,9 +23,15 @@ export function LabelWithHint({ htmlFor, hint, children }: {
     <Tooltip open={open} onOpenChange={setOpen} delayDuration={300}>
       <TooltipTrigger asChild>
         <span className="inline-flex items-center gap-1.5">
-          <Label htmlFor={htmlFor} className="cursor-pointer">
-            {children}
-          </Label>
+          {htmlFor ? (
+            <Label htmlFor={htmlFor} id={id} className="cursor-pointer">
+              {children}
+            </Label>
+          ) : (
+            <span id={id} className="text-sm font-medium leading-none select-none">
+              {children}
+            </span>
+          )}
           <button
             type="button"
             aria-label="More about this setting"
