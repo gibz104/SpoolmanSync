@@ -119,9 +119,13 @@ function SettingsContent() {
   const [printers, setPrinters] = useState<ConfigEntry[]>([]);
   const [hiddenPrinters, setHiddenPrinters] = useState<ConfigEntry[]>([]);
   const [printersLoaded, setPrintersLoaded] = useState(false);
+  const [printersPartial, setPrintersPartial] = useState(false);
   const [printersError, setPrintersError] = useState<string | null>(null);
   const [retryingPrinters, setRetryingPrinters] = useState(false);
   const printersFetchSeqRef = useRef(0);
+  const printerMutatingRef = useRef(false);
+  const sensorRefreshTimersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
+  const mountedRef = useRef(true);
   const [addPrinterOpen, setAddPrinterOpen] = useState(false);
   const [removingPrinter, setRemovingPrinter] = useState<string | null>(null);
   const [readdingPrinter, setReaddingPrinter] = useState<string | null>(null);
@@ -241,6 +245,16 @@ function SettingsContent() {
   const [creatingVp, setCreatingVp] = useState(false);
   const [mutatingVp, setMutatingVp] = useState<string | null>(null);
   const [editingVpName, setEditingVpName] = useState<Record<string, string>>({});
+
+  useEffect(() => {
+    mountedRef.current = true;
+    const timers = sensorRefreshTimersRef.current;
+    return () => {
+      mountedRef.current = false;
+      timers.forEach((t) => clearTimeout(t));
+      timers.clear();
+    };
+  }, []);
 
   useEffect(() => {
     fetchSettings();
@@ -473,9 +487,11 @@ function SettingsContent() {
       }
       const data = await res.json();
       if (seq !== printersFetchSeqRef.current) return;
+      const completeList = Array.isArray(data.neverAutoClearPrinters);
       setPrinters(Array.isArray(data.entries) ? data.entries : []);
       setHiddenPrinters(Array.isArray(data.hiddenEntries) ? data.hiddenEntries : []);
-      setPrintersLoaded(true);
+      setPrintersLoaded(completeList);
+      setPrintersPartial(!completeList);
       setPrintersError(null);
       // Sync any server-side pruning of deleted HA entries in never_auto_clear_printers
       // so the next checkbox toggle cannot resurrect a pruned dead entry_id.
@@ -483,12 +499,40 @@ function SettingsContent() {
         !hadActiveMutation &&
         activeSettingsMutationsRef.current === 0 &&
         mutationEpoch === settingsMutationEpochRef.current;
-      if (canHydrateOptOuts && Array.isArray(data.neverAutoClearPrinters)) {
+      if (canHydrateOptOuts && completeList) {
         setNeverAutoClearPrinters(data.neverAutoClearPrinters);
       }
     } catch (err) {
       if (seq !== printersFetchSeqRef.current) return;
       setPrintersError(err instanceof Error ? err.message : 'Failed to load printers');
+    }
+  };
+
+  const schedulePublishedSensorsRefresh = () => {
+    if (!publishHaTraySensors) return;
+    for (const delayMs of [1000, 3000]) {
+      const timer = setTimeout(() => {
+        sensorRefreshTimersRef.current.delete(timer);
+        if (!mountedRef.current) return;
+        const mutationEpoch = settingsMutationEpochRef.current;
+        const hadActiveMutation = activeSettingsMutationsRef.current > 0;
+        fetch('/api/settings')
+          .then((res) => (res.ok ? res.json() : null))
+          .then((data) => {
+            if (!mountedRef.current || !data || !Array.isArray(data.publishedHaTraySensors)) return;
+            if (
+              !hadActiveMutation &&
+              activeSettingsMutationsRef.current === 0 &&
+              mutationEpoch === settingsMutationEpochRef.current
+            ) {
+              setPublishedHaTraySensors(data.publishedHaTraySensors);
+            }
+          })
+          .catch(() => {
+            // Best-effort refresh
+          });
+      }, delayMs);
+      sensorRefreshTimersRef.current.add(timer);
     }
   };
 
@@ -502,7 +546,10 @@ function SettingsContent() {
   };
 
   const removePrinter = async (entryId: string) => {
+    if (printerMutatingRef.current) return;
+    printerMutatingRef.current = true;
     setRemovingPrinter(entryId);
+    let removedOk = false;
     await runSettingsMutation(async () => {
       try {
         const res = await fetch('/api/printers/setup', {
@@ -515,18 +562,23 @@ function SettingsContent() {
           throw new Error('Failed to remove printer');
         }
 
+        removedOk = true;
         toast.success('Printer removed');
         setNeverAutoClearPrinters((prev) => prev.filter((id) => id !== entryId));
       } catch (err) {
         toast.error(err instanceof Error ? err.message : 'Failed to remove printer');
       } finally {
+        printerMutatingRef.current = false;
         setRemovingPrinter(null);
       }
     });
     fetchPrinters();
+    if (removedOk) schedulePublishedSensorsRefresh();
   };
 
   const readdPrinter = async (entryId: string) => {
+    if (printerMutatingRef.current) return;
+    printerMutatingRef.current = true;
     setReaddingPrinter(entryId);
     try {
       const res = await fetch('/api/printers/setup', {
@@ -541,9 +593,11 @@ function SettingsContent() {
 
       toast.success('Printer added back to SpoolmanSync');
       fetchPrinters();
+      schedulePublishedSensorsRefresh();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to re-add printer');
     } finally {
+      printerMutatingRef.current = false;
       setReaddingPrinter(null);
     }
   };
@@ -629,6 +683,7 @@ function SettingsContent() {
       setPrinters([]);
       setHiddenPrinters([]);
       setPrintersLoaded(false);
+      setPrintersPartial(false);
       setPrintersError(null);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to disconnect');
@@ -1097,6 +1152,8 @@ function SettingsContent() {
     option: { entryId: string; title: string },
     nextDisabled: boolean,
   ) => {
+    if (printerMutatingRef.current) return;
+    printerMutatingRef.current = true;
     const prev = neverAutoClearPrinters;
     const next = nextDisabled
       ? [...new Set([...prev, option.entryId])]
@@ -1120,6 +1177,7 @@ function SettingsContent() {
         setNeverAutoClearPrinters(prev);
         toast.error('Failed to save setting');
       } finally {
+        printerMutatingRef.current = false;
         setSavingAutoClearPrinters(false);
       }
     });
@@ -1140,7 +1198,7 @@ function SettingsContent() {
         if (printersKnown) {
           return { entryId: id, title: `Removed printer (${id})`, statusTag: '(unavailable)' };
         }
-        if (haConnected && !printersError) {
+        if (haConnected && !printersError && !printersPartial) {
           return { entryId: id, title: `Saved printer (${id})`, statusTag: '(loading...)' };
         }
         return { entryId: id, title: `Saved printer (${id})`, statusTag: '(offline)' };
@@ -1744,7 +1802,7 @@ function SettingsContent() {
                         variant="outline"
                         size="sm"
                         onClick={() => removePrinter(printer.entry_id)}
-                        disabled={removingPrinter === printer.entry_id}
+                        disabled={removingPrinter !== null || readdingPrinter !== null || savingAutoClearPrinters}
                       >
                         {removingPrinter === printer.entry_id ? 'Removing...' : 'Remove'}
                       </Button>
@@ -1767,7 +1825,7 @@ function SettingsContent() {
                             variant="outline"
                             size="sm"
                             onClick={() => readdPrinter(printer.entry_id)}
-                            disabled={readdingPrinter === printer.entry_id}
+                            disabled={readdingPrinter !== null || removingPrinter !== null || savingAutoClearPrinters}
                           >
                             {readdingPrinter === printer.entry_id ? 'Adding...' : 'Re-add'}
                           </Button>
@@ -2125,7 +2183,7 @@ function SettingsContent() {
                               <Checkbox
                                 id={`never-auto-clear-printer-${option.entryId}`}
                                 checked={disabled}
-                                disabled={savingAutoClearPrinters || removingPrinter !== null}
+                                disabled={savingAutoClearPrinters || removingPrinter !== null || readdingPrinter !== null}
                                 onCheckedChange={(checked) => {
                                   void toggleAutoClearPrinter(option, checked === true);
                                 }}
@@ -3290,7 +3348,10 @@ function SettingsContent() {
         <AddPrinterDialog
           open={addPrinterOpen}
           onOpenChange={setAddPrinterOpen}
-          onSuccess={fetchPrinters}
+          onSuccess={() => {
+            fetchPrinters();
+            schedulePublishedSensorsRefresh();
+          }}
         />
       </main>
     </div>
