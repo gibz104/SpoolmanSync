@@ -20,6 +20,7 @@ import {
   reportRunoutWarnings,
 } from '@/lib/runout-guard';
 import { checkBackgroundHumidityAlerts } from '@/lib/moisture';
+import { triggerHATraySensorSync } from '@/lib/ha-tray-sensors';
 import { spoolEvents, SPOOL_UPDATED, type SpoolUpdateEvent } from '@/lib/events';
 import { filterHiddenPrinters } from '@/lib/hidden-printers';
 import { processGlobal } from '@/lib/process-global';
@@ -71,6 +72,10 @@ export interface TrackerDeps {
   onDryingFinished?: (printerName: string, amsName: string, trayKeys: string[], trayEntityIds?: Array<string | null>, zoneLabel?: string) => Promise<void>;
   /** Periodic background humidity evaluation for AMS/CFS/dry-box alerts when no dashboard is open. */
   checkMoisture?: () => Promise<void>;
+  /** Called each time the Home Assistant WebSocket connects or reconnects (e.g. after an HA restart). */
+  onConnected?: () => void;
+  /** Called after printer discovery completes so dependent features (e.g. HA tray sensors) stay in sync. */
+  onRediscover?: () => void;
   source: (onChange: (touched: string[]) => void, onStatus: (connected: boolean, detail?: string) => void) => {
     states: EntityMap;
     readonly connected: boolean;
@@ -160,6 +165,7 @@ export class UsageTracker {
         this.unchecked = new Set(this.watches.keys());
         void this.rediscover();
         void this.removeLeftovers();
+        this.deps.onConnected?.();
       },
     );
   }
@@ -261,6 +267,7 @@ export class UsageTracker {
         if (!watchedDrying.has(entityId)) this.dryingRemaining.delete(entityId);
       }
       this.source.watch(watchedEntities([...this.watches.values()]));
+      this.deps.onRediscover?.();
     } catch (err) {
       console.warn('[usage] Could not discover printers:', err instanceof Error ? err.message : err);
     }
@@ -969,10 +976,17 @@ export async function startUsageTracker(): Promise<void> {
     onDryingFinished: async (printerName, amsName, trayKeys, trayEntityIds, zoneLabel) => {
       const spoolman = await spoolmanClient();
       if (!spoolman) return;
-      await recordAmsDryingFinished(spoolman, printerName, amsName, trayKeys, trayEntityIds, zoneLabel);
+      const stamped = await recordAmsDryingFinished(spoolman, printerName, amsName, trayKeys, trayEntityIds, zoneLabel);
+      if (stamped.length > 0) triggerHATraySensorSync();
     },
     checkMoisture: async () => {
       await checkBackgroundHumidityAlerts();
+    },
+    onConnected: () => {
+      triggerHATraySensorSync({ force: true });
+    },
+    onRediscover: () => {
+      triggerHATraySensorSync();
     },
     source: (onChange, onStatus) => new EntitySubscription({
       connect: async () => {

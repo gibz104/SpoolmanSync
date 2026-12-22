@@ -10,6 +10,8 @@ export async function register() {
   // handles. Were the tracker to fail to load, a stop would hang until killed.
   const { handleShutdownSignals } = await import('./lib/shutdown');
   handleShutdownSignals();
+  const { startHATraySensorListener } = await import('./lib/ha-tray-sensors');
+  startHATraySensorListener();
   const { startUsageTracker } = await import('./lib/usage/tracker');
   startUsageTracker().catch(err => console.error('[usage] Could not start the usage tracker:', err));
 }

@@ -38,6 +38,14 @@ import {
 import { SUGGEST_SPOOLS_KEY } from '@/lib/spool-suggestions';
 import { BAMBU_WRITEBACK_KEY } from '@/lib/bambu-writeback';
 import { CREALITY_WRITEBACK_KEY } from '@/lib/creality-writeback';
+import {
+  PUBLISH_HA_TRAY_SENSORS_KEY,
+  PUBLISHED_HA_TRAY_SENSORS_KEY,
+  isHATraySensorListenerRunning,
+  parsePublishedHATraySensors,
+  syncHATraySensors,
+  triggerHATraySensorSync,
+} from '@/lib/ha-tray-sensors';
 
 export async function GET() {
   try {
@@ -87,6 +95,8 @@ export async function GET() {
       const syncLocationSetting = await prisma.settings.findUnique({ where: { key: 'sync_spoolman_location' } });
       const unassignedLocationSetting = await prisma.settings.findUnique({ where: { key: UNASSIGNED_LOCATION_KEY } });
       const locationGranularitySetting = await prisma.settings.findUnique({ where: { key: LOCATION_GRANULARITY_KEY } });
+      const publishHaTraySensorsSetting = await prisma.settings.findUnique({ where: { key: PUBLISH_HA_TRAY_SENSORS_KEY } });
+      const publishedHaTraySensorsSetting = await prisma.settings.findUnique({ where: { key: PUBLISHED_HA_TRAY_SENSORS_KEY } });
       const webhookAuthEnabled = await isWebhookAuthEnabled();
       const hasWebhookSecret = !!(await getWebhookSecret());
       const webhookTokenRotated = await isWebhookTokenRotated();
@@ -116,6 +126,8 @@ export async function GET() {
         syncSpoolmanLocation: syncLocationSetting?.value === 'true',
         unassignedSpoolLocation: unassignedLocationSetting?.value ?? '',
         locationGranularity: parseLocationGranularity(locationGranularitySetting?.value),
+        publishHaTraySensors: publishHaTraySensorsSetting?.value === 'true',
+        publishedHaTraySensors: parsePublishedHATraySensors(publishedHaTraySensorsSetting?.value),
         webhookConfigured: webhookAuthEnabled,
         hasWebhookSecret,
         webhookTokenRotated,
@@ -314,6 +326,8 @@ export async function GET() {
     const syncLocationSetting = await prisma.settings.findUnique({ where: { key: 'sync_spoolman_location' } });
     const unassignedLocationSetting = await prisma.settings.findUnique({ where: { key: UNASSIGNED_LOCATION_KEY } });
     const locationGranularitySetting = await prisma.settings.findUnique({ where: { key: LOCATION_GRANULARITY_KEY } });
+    const publishHaTraySensorsSetting = await prisma.settings.findUnique({ where: { key: PUBLISH_HA_TRAY_SENSORS_KEY } });
+    const publishedHaTraySensorsSetting = await prisma.settings.findUnique({ where: { key: PUBLISHED_HA_TRAY_SENSORS_KEY } });
     const webhookAuthEnabled = await isWebhookAuthEnabled();
     const hasWebhookSecret = !!(await getWebhookSecret());
     const webhookTokenRotated = await isWebhookTokenRotated();
@@ -339,6 +353,8 @@ export async function GET() {
       syncSpoolmanLocation: syncLocationSetting?.value === 'true',
       unassignedSpoolLocation: unassignedLocationSetting?.value ?? '',
       locationGranularity: parseLocationGranularity(locationGranularitySetting?.value),
+      publishHaTraySensors: publishHaTraySensorsSetting?.value === 'true',
+      publishedHaTraySensors: parsePublishedHATraySensors(publishedHaTraySensorsSetting?.value),
       webhookConfigured: webhookAuthEnabled,
       hasWebhookSecret,
       webhookTokenRotated,
@@ -626,6 +642,63 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ success: true });
     }
 
+    if (type === PUBLISH_HA_TRAY_SENSORS_KEY) {
+      // Opt-in publishing of per-tray Spoolman sensors (`sensor.spoolmansync_*`)
+      // via Home Assistant's REST API (#117). Off by default.
+      const enabled = body.enabled === true;
+      await prisma.settings.upsert({
+        where: { key: PUBLISH_HA_TRAY_SENSORS_KEY },
+        create: { key: PUBLISH_HA_TRAY_SENSORS_KEY, value: String(enabled) },
+        update: { value: String(enabled) },
+      });
+      try {
+        const result = await syncHATraySensors({ force: true });
+        return NextResponse.json({
+          success: true,
+          publishHaTraySensors: enabled,
+          publishedHaTraySensors: result.published,
+          updated: result.updated,
+          removed: result.removed,
+          failed: result.failed,
+          ...(result.error ? { syncError: result.error } : {}),
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Failed to sync tray sensors';
+        console.warn('[Settings] Failed to sync HA tray sensors after toggle:', msg);
+        return NextResponse.json({
+          success: true,
+          publishHaTraySensors: enabled,
+          publishedHaTraySensors: [],
+          updated: 0,
+          removed: 0,
+          failed: 0,
+          syncError: msg,
+        });
+      }
+    }
+
+    if (type === 'sync_ha_tray_sensors') {
+      const enabledSetting = await prisma.settings.findUnique({ where: { key: PUBLISH_HA_TRAY_SENSORS_KEY } });
+      if (enabledSetting?.value !== 'true') {
+        return NextResponse.json({ error: 'Enable Home Assistant tray sensors first' }, { status: 400 });
+      }
+      const result = await syncHATraySensors({ force: true });
+      if (result.error) {
+        return NextResponse.json({
+          error: result.error,
+          publishedHaTraySensors: result.published,
+        }, { status: 502 });
+      }
+      return NextResponse.json({
+        success: true,
+        publishedHaTraySensors: result.published,
+        updated: result.updated,
+        skipped: result.skipped,
+        removed: result.removed,
+        failed: result.failed,
+      });
+    }
+
     if (type === 'regenerate_webhook_secret') {
       // Rotate the webhook shared secret if it was exposed (#110).
       // Do not echo the new secret here; Automations renders it when needed.
@@ -715,6 +788,10 @@ export async function POST(request: NextRequest) {
         type: 'connection',
         message: 'Spoolman connected successfully',
       });
+
+      if (isHATraySensorListenerRunning()) {
+        triggerHATraySensorSync({ force: true });
+      }
 
       return NextResponse.json({ success: true });
     }

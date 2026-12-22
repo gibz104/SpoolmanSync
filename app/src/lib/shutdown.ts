@@ -37,6 +37,8 @@ async function shutdown(signal: NodeJS.Signals): Promise<void> {
   try {
     const { clearAllPendingEmptyClears } = await import('@/lib/empty-tray-debounce');
     clearAllPendingEmptyClears();
+    const { stopHATraySensorListener } = await import('@/lib/ha-tray-sensors');
+    stopHATraySensorListener();
     const { usageTracker } = await import('@/lib/usage/tracker');
     await usageTracker()?.shutdown();
     const { default: prisma } = await import('@/lib/db');

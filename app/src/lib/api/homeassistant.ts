@@ -758,6 +758,60 @@ export class HomeAssistantClient {
   }
 
   /**
+   * Create or update a runtime state entity via Home Assistant's REST API
+   * (`POST /api/states/<entity_id>`). Used for opt-in tray spool sensors (#117).
+   */
+  async setState(
+    entityId: string,
+    state: string,
+    attributes: Record<string, unknown> = {},
+    signal?: AbortSignal,
+  ): Promise<HAState> {
+    return this.fetch(
+      `/states/${pathSegment(entityId, 'entity ID')}`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ state, attributes }),
+        ...(signal ? { signal } : {}),
+      }
+    );
+  }
+
+  /**
+   * Delete a runtime state entity via Home Assistant's REST API
+   * (`DELETE /api/states/<entity_id>`). Treats HTTP 404 as success (already absent)
+   * and does not parse a JSON body because HA returns an empty 200 response.
+   */
+  async deleteState(entityId: string, signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted) {
+      throw signal.reason ?? new DOMException('Aborted', 'AbortError');
+    }
+
+    await this.ensureValidToken();
+
+    const headers: Record<string, string> = {};
+    if (this.accessToken) {
+      headers['Authorization'] = `Bearer ${this.accessToken}`;
+    }
+
+    const response = await fetch(
+      `${this.baseUrl}/api/states/${pathSegment(entityId, 'entity ID')}`,
+      {
+        method: 'DELETE',
+        headers,
+        signal: signal ?? AbortSignal.timeout(15_000),
+      }
+    );
+
+    if (response.status === 404 || response.ok) {
+      return;
+    }
+
+    const error = await response.text();
+    throw new Error(`HA API error: ${response.status} - ${error}`);
+  }
+
+  /**
    * Fetch states for a specific list of entity IDs with bounded concurrency.
    * Isolates SpoolmanSync from unrelated Home Assistant integrations that break
    * global `GET /api/states` (for example, non-JSON-serializable state attributes).

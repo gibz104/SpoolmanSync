@@ -59,6 +59,8 @@ interface Settings {
   syncSpoolmanLocation?: boolean;
   unassignedSpoolLocation?: string;
   locationGranularity?: 'tray' | 'ams';
+  publishHaTraySensors?: boolean;
+  publishedHaTraySensors?: string[];
   webhookConfigured?: boolean;
   hasWebhookSecret?: boolean;
   webhookTokenRotated?: boolean;
@@ -160,6 +162,10 @@ function SettingsContent() {
   const [unassignedSpoolLocation, setUnassignedSpoolLocation] = useState('');
   const [savedUnassignedLocation, setSavedUnassignedLocation] = useState('');
   const seededUnassignedLocation = useRef(false);
+  const [publishHaTraySensors, setPublishHaTraySensors] = useState(false);
+  const [publishedHaTraySensors, setPublishedHaTraySensors] = useState<string[]>([]);
+  const [savingPublishHaTraySensors, setSavingPublishHaTraySensors] = useState(false);
+  const [syncingHaTraySensors, setSyncingHaTraySensors] = useState(false);
 
   // QR base URL state
   const [qrBaseUrl, setQrBaseUrl] = useState('');
@@ -394,6 +400,12 @@ function SettingsContent() {
       }
       if (data.locationGranularity === 'tray' || data.locationGranularity === 'ams') {
         setLocationGranularity(data.locationGranularity);
+      }
+      if (data.publishHaTraySensors !== undefined) {
+        setPublishHaTraySensors(data.publishHaTraySensors);
+      }
+      if (Array.isArray(data.publishedHaTraySensors)) {
+        setPublishedHaTraySensors(data.publishedHaTraySensors);
       }
       // Seed once. fetchSettings() also runs on a 3s poll in embedded mode while
       // HA finishes onboarding, and this is a controlled input saved on blur —
@@ -1030,6 +1042,34 @@ function SettingsContent() {
     } catch {
       setUnassignedSpoolLocation(savedUnassignedLocation);
       toast.error('Failed to save setting');
+    }
+  };
+
+  const syncHaTraySensorsNow = async () => {
+    setSyncingHaTraySensors(true);
+    try {
+      const res = await fetch('/api/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ type: 'sync_ha_tray_sensors' }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (Array.isArray(data.publishedHaTraySensors)) {
+        setPublishedHaTraySensors(data.publishedHaTraySensors);
+      }
+      if (!res.ok) {
+        throw new Error(data.error || 'Failed to sync tray sensors');
+      }
+      const count = Array.isArray(data.publishedHaTraySensors) ? data.publishedHaTraySensors.length : 0;
+      if (typeof data.failed === 'number' && data.failed > 0) {
+        toast.warning(`Synced ${count} tray sensor${count === 1 ? '' : 's'} (${data.failed} failed)`);
+      } else {
+        toast.success(`Synced ${count} tray sensor${count === 1 ? '' : 's'} to Home Assistant`);
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to sync tray sensors');
+    } finally {
+      setSyncingHaTraySensors(false);
     }
   };
 
@@ -2268,6 +2308,104 @@ function SettingsContent() {
                           if (e.key === 'Enter') e.currentTarget.blur();
                         }}
                       />
+                    </div>
+                  )}
+
+                  <div className="flex items-center space-x-3">
+                    <Checkbox
+                      id="publish-ha-tray-sensors"
+                      checked={publishHaTraySensors}
+                      disabled={savingPublishHaTraySensors}
+                      onCheckedChange={async (checked) => {
+                        const enabled = checked === true;
+                        setPublishHaTraySensors(enabled);
+                        setSavingPublishHaTraySensors(true);
+                        try {
+                          const res = await fetch('/api/settings', {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ type: 'publish_ha_tray_sensors', enabled }),
+                          });
+                          const data = await res.json().catch(() => ({}));
+                          if (!res.ok) throw new Error(data.error || 'Failed to save setting');
+                          if (Array.isArray(data.publishedHaTraySensors)) {
+                            setPublishedHaTraySensors(data.publishedHaTraySensors);
+                          }
+                          if (data.syncError) {
+                            toast.warning(
+                              enabled
+                                ? `Saved, but initial sync failed: ${data.syncError}`
+                                : `Disabled, but could not remove sensors from HA: ${data.syncError}`
+                            );
+                          } else if (enabled) {
+                            const count = Array.isArray(data.publishedHaTraySensors)
+                              ? data.publishedHaTraySensors.length
+                              : 0;
+                            toast.success(
+                              count > 0
+                                ? `Published ${count} tray spool sensor${count === 1 ? '' : 's'} to Home Assistant`
+                                : 'Home Assistant tray spool sensors enabled'
+                            );
+                          } else {
+                            toast.success('Home Assistant tray spool sensors disabled and removed');
+                          }
+                        } catch (err) {
+                          setPublishHaTraySensors(!enabled);
+                          toast.error(err instanceof Error ? err.message : 'Failed to save setting');
+                        } finally {
+                          setSavingPublishHaTraySensors(false);
+                        }
+                      }}
+                    />
+                    <LabelWithHint
+                      htmlFor="publish-ha-tray-sensors"
+                      hint="Pushes one Home Assistant sensor (sensor.spoolmansync_*) per printer tray with remaining weight in grams and filament details (material, vendor, color, remaining %) via Home Assistant's REST API. Works with dashboards and ha-bambulab's AMS Card (Custom Remaining Sensor). Entities repopulate automatically after Home Assistant restarts and are deleted if you turn this off."
+                    >
+                      Publish tray spool sensors to Home Assistant
+                    </LabelWithHint>
+                  </div>
+
+                  {publishHaTraySensors && (
+                    <div className="ml-7 space-y-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <p className="text-xs text-muted-foreground">
+                          {publishedHaTraySensors.length > 0
+                            ? `${publishedHaTraySensors.length} sensor${publishedHaTraySensors.length === 1 ? '' : 's'} published to Home Assistant.`
+                            : haConnected
+                              ? 'No tray sensors published yet. Click Sync now to push sensors for your discovered printers.'
+                              : 'Connect Home Assistant to publish tray sensors.'}
+                        </p>
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          onClick={syncHaTraySensorsNow}
+                          disabled={syncingHaTraySensors || savingPublishHaTraySensors || !haConnected}
+                        >
+                          {syncingHaTraySensors ? 'Syncing...' : 'Sync now'}
+                        </Button>
+                      </div>
+                      {publishedHaTraySensors.length > 0 && (
+                        <div className="max-h-48 overflow-y-auto rounded-md border bg-muted/40 p-2 space-y-1">
+                          {publishedHaTraySensors.map((entityId) => (
+                            <div key={entityId} className="flex items-center justify-between gap-2 text-xs">
+                              <code className="truncate font-mono text-foreground">{entityId}</code>
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="sm"
+                                className="h-6 px-2 shrink-0 text-xs"
+                                onClick={() => copyToClipboard(entityId, 'Entity ID')}
+                              >
+                                Copy
+                              </Button>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                      <p className="text-xs text-muted-foreground">
+                        In ha-bambulab&apos;s AMS Card editor, select these entities under Custom Remaining Sensor (Tray 1–9).
+                      </p>
                     </div>
                   )}
                 </CardContent>

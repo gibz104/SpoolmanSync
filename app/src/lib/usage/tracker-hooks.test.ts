@@ -883,4 +883,31 @@ describe('UsageTracker hooks (runout guard, AMS drying finish, & background mois
     await tracker.flush();
     expect(onDryingFinished).toHaveBeenCalledTimes(1);
   });
+
+  it('invokes onConnected on HA reconnect and onRediscover after printer discovery', async () => {
+    const onConnected = vi.fn();
+    const onRediscover = vi.fn();
+    const printer = bambuPrinter();
+    bambuIdle(ha);
+
+    tracker = new UsageTracker({
+      discover: async () => [printer],
+      spoolman: async () => spoolman as unknown as SpoolmanClient,
+      onConnected,
+      onRediscover,
+      source: (onChange, onStatus) => ha.source(onChange, onStatus),
+      now: () => ha.now,
+    });
+    await tracker.start();
+    // start() calls rediscover() and starts the source (which emits connected=true)
+    expect(onConnected).toHaveBeenCalledTimes(1);
+    expect(onRediscover).toHaveBeenCalled();
+
+    const prevConnected = onConnected.mock.calls.length;
+    const prevRediscover = onRediscover.mock.calls.length;
+    tracker.reconnect();
+    await Promise.resolve();
+    expect(onConnected).toHaveBeenCalledTimes(prevConnected + 1);
+    expect(onRediscover.mock.calls.length).toBeGreaterThanOrEqual(prevRediscover + 1);
+  });
 });
