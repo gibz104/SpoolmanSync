@@ -36,6 +36,7 @@ import { SpoolmanClient, type Spool } from '@/lib/api/spoolman';
 import { spoolEvents, SPOOL_UPDATED } from '@/lib/events';
 import { filterHiddenPrinters } from '@/lib/hidden-printers';
 import { parseLastDried } from '@/lib/moisture-format';
+import { isNetworkError } from '@/lib/network-error';
 import { processGlobal } from '@/lib/process-global';
 import { assignedSpools } from '@/lib/usage/ledger';
 import { isPathSegment } from '@/lib/url-safety';
@@ -422,6 +423,24 @@ function classifySyncError(err: unknown): { code: HATraySensorSyncErrorCode; mes
   };
 }
 
+function classifySpoolmanSyncError(err: unknown): { code: HATraySensorSyncErrorCode; message: string } {
+  const isOutage =
+    isNetworkError(err) ||
+    err instanceof TypeError ||
+    (typeof err === 'object' && err !== null && ['TimeoutError', 'AbortError'].includes(String((err as { name?: unknown }).name))) ||
+    (err instanceof Error && /\b(?:502|503|504)\b/.test(err.message));
+  if (isOutage) {
+    return {
+      code: 'unreachable',
+      message: 'Could not reach Spoolman.',
+    };
+  }
+  return {
+    code: 'sync_failed',
+    message: 'Could not load spools from Spoolman.',
+  };
+}
+
 const defaultDeps: HATraySensorSyncDeps = {
   getHA: () => HomeAssistantClient.fromConnection(),
   getSpoolman: async () => {
@@ -534,19 +553,17 @@ async function performSyncPass(
     };
   }
 
-  let printers: HAPrinter[];
-  let spools: Spool[];
-  try {
-    const [rawPrinters, hidden, fetchedSpools] = await Promise.all([
-      ha.discoverPrinters(),
-      deps.getHiddenPrinters(),
-      spoolman.getSpools(),
-    ]);
-    printers = filterHiddenPrinters(rawPrinters, hidden).filter((p) => !p.is_virtual);
-    spools = fetchedSpools;
-  } catch (err) {
-    const classified = classifySyncError(err);
-    console.warn(`[ha-tray-sensors] Sync skipped because discovery/Spoolman fetch failed:`, err instanceof Error ? err.message : err);
+  const [haResult, hiddenResult, spoolmanResult] = await Promise.allSettled([
+    ha.discoverPrinters(),
+    deps.getHiddenPrinters(),
+    spoolman.getSpools(),
+  ]);
+  if (haResult.status === 'rejected') {
+    const classified = classifySyncError(haResult.reason);
+    console.warn(
+      '[ha-tray-sensors] Sync skipped because Home Assistant discovery failed:',
+      haResult.reason instanceof Error ? haResult.reason.message : haResult.reason,
+    );
     return {
       enabled: true,
       published: previouslyPublished,
@@ -558,6 +575,41 @@ async function performSyncPass(
       errorCode: classified.code,
     };
   }
+  if (spoolmanResult.status === 'rejected') {
+    const classified = classifySpoolmanSyncError(spoolmanResult.reason);
+    console.warn(
+      '[ha-tray-sensors] Sync skipped because Spoolman spool fetch failed:',
+      spoolmanResult.reason instanceof Error ? spoolmanResult.reason.message : spoolmanResult.reason,
+    );
+    return {
+      enabled: true,
+      published: previouslyPublished,
+      updated: 0,
+      skipped: 0,
+      removed: 0,
+      failed: 0,
+      error: classified.message,
+      errorCode: classified.code,
+    };
+  }
+  if (hiddenResult.status === 'rejected') {
+    console.warn(
+      '[ha-tray-sensors] Sync skipped because hidden printer settings failed to load:',
+      hiddenResult.reason instanceof Error ? hiddenResult.reason.message : hiddenResult.reason,
+    );
+    return {
+      enabled: true,
+      published: previouslyPublished,
+      updated: 0,
+      skipped: 0,
+      removed: 0,
+      failed: 0,
+      error: 'Could not load printer settings.',
+      errorCode: 'sync_failed',
+    };
+  }
+  const printers = filterHiddenPrinters(haResult.value, hiddenResult.value).filter((p) => !p.is_virtual);
+  const spools = spoolmanResult.value;
 
   const desired = buildDesiredTraySensors(printers, spools);
   const desiredEntries = [...desired.entries()];
@@ -633,6 +685,9 @@ async function performSyncPass(
         removed++;
       } catch (err) {
         failed++;
+        // Clear cached digest so if HA actually deleted the entity before timing out
+        // and the printer is later unhidden, the next non-forced sync re-publishes it.
+        runtime.lastPayloads.delete(entityId);
         activePublished.add(entityId);
         if (!fatal && (isHAAuthError(err) || isHAOutageError(err))) {
           fatal = classifySyncError(err);

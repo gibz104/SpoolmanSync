@@ -72,6 +72,7 @@ function resolveDryingTarget(
           amsName: u.name,
           model: u.model,
           maxHardwareTemp: u.max_drying_temp ?? 65,
+          dryingLabel: u.moisture?.dryingLabel,
           dryingBlockedReasons: u.environment?.drying_blocked_reasons,
           loadedSpools: u.trays.flatMap((t) => {
             if (t.assigned_spool) {

@@ -1135,4 +1135,192 @@ describe('Per-printer auto-clear opt-out and empty-tray debounce (#118)', () => 
     await vi.advanceTimersByTimeAsync(10_500);
     expect(spools.find((s) => s.id === 123)?.extra?.['active_tray']).toBeFalsy();
   });
+
+  it('does not let an in-flight debounced clear wipe a spool concurrently moved to another tray, and cancels timers on RFID move and manual unassign', async () => {
+    vi.useFakeTimers();
+    await prisma.settings.createMany({
+      data: [
+        { key: EMPTY_TRAY_DEBOUNCE_KEY, value: '5' },
+        { key: 'sync_spoolman_location', value: 'true' },
+      ],
+    });
+
+    const p3cSpool = makeSpool(
+      123,
+      { active_tray: JSON.stringify(P3C_UNIQUE), tag: JSON.stringify(SERIAL) },
+      { location: 'P3C - AMS 3P Tray 1' },
+    );
+    const { spools } = installSpoolman([p3cSpool]);
+
+    let releaseDiscovery!: () => void;
+    const discoveryBlocked = new Promise<void>((resolve) => { releaseDiscovery = resolve; });
+    let markDiscoveryEntered!: () => void;
+    const discoveryEntered = new Promise<void>((resolve) => { markDiscoveryEntered = resolve; });
+    let discoveryCalls = 0;
+
+    fromConnection.mockResolvedValue({
+      getTrayEntityRegistry: async () => new Map([
+        [P3C_TRAY, { uniqueId: P3C_UNIQUE, platform: 'bambu_lab', entryId: 'entry_p3c', printStatusEntityId: 'sensor.p3c_print_status', printStatusEntityIds: ['sensor.p3c_print_status'] }],
+        [X1C_TRAY, { uniqueId: X1C_UNIQUE, platform: 'bambu_lab', entryId: 'entry_x1c', printStatusEntityId: 'sensor.x1c_print_status', printStatusEntityIds: ['sensor.x1c_print_status'] }],
+      ]),
+      getEntityIdToUniqueIdMap: async () => new Map([
+        [P3C_TRAY, P3C_UNIQUE],
+        [X1C_TRAY, X1C_UNIQUE],
+      ]),
+      getState: async (entityId: string) => {
+        if (entityId === P3C_TRAY) return { state: 'Empty', attributes: { name: 'Empty' } };
+        if (entityId === X1C_TRAY) return { state: 'PLA', attributes: { name: 'PLA Basic', tray_uuid: SERIAL, empty: false } };
+        return { state: 'idle', attributes: {} };
+      },
+      discoverPrinters: async () => {
+        discoveryCalls++;
+        if (discoveryCalls === 1) {
+          markDiscoveryEntered();
+          await discoveryBlocked;
+        }
+        return [
+          {
+            brand: 'bambu_lab',
+            entity_id: 'sensor.p3c_print_status',
+            name: 'P3C',
+            state: 'idle',
+            prefix: 'p3c',
+            ams_units: [{ entity_id: 'sensor.p3c_ams_3p', name: 'AMS 3P', ams_number: 34, trays: [{ entity_id: P3C_TRAY, unique_id: P3C_UNIQUE, tray_number: 1 }] }],
+            external_spools: [],
+          },
+          {
+            brand: 'bambu_lab',
+            entity_id: 'sensor.x1c_print_status',
+            name: 'X1C',
+            state: 'idle',
+            prefix: 'x1c',
+            ams_units: [{ entity_id: 'sensor.x1c_ams_1', name: 'AMS 1', ams_number: 1, trays: [{ entity_id: X1C_TRAY, unique_id: X1C_UNIQUE, tray_number: 1 }] }],
+            external_spools: [],
+          },
+        ] as HAPrinter[];
+      },
+    });
+
+    // 1. Schedule Tray A debounce, fire timer so unassignSpoolFromTrayIfOnTray suspends inside lazy location-sync discovery
+    await webhookPost(makeJsonReq('http://localhost/api/webhook', 'POST', {
+      event: 'tray_change',
+      tray_entity_id: P3C_TRAY,
+      name: 'Empty',
+    }));
+    vi.advanceTimersByTime(5_000);
+    await discoveryEntered;
+    expect(discoveryCalls).toBe(1);
+
+    // Move spool #123 to Tray B via POST /api/spools while Tray A's debounced clear is mid-location-lookup
+    const moveRes = await spoolsPost(makeJsonReq('http://localhost/api/spools', 'POST', {
+      spoolId: 123,
+      trayId: X1C_UNIQUE,
+    }));
+    expect(moveRes.status).toBe(200);
+    expect(spools[0].extra.active_tray).toBe(JSON.stringify(X1C_UNIQUE));
+
+    // Release Tray A's suspended discovery — it must NOT wipe spool #123's new Tray B assignment
+    releaseDiscovery();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(spools[0].extra.active_tray).toBe(JSON.stringify(X1C_UNIQUE));
+
+    // 2. Schedule Tray B debounce, then RFID auto-assign spool #123 back to Tray A -> cancels Tray B timer
+    await webhookPost(makeJsonReq('http://localhost/api/webhook', 'POST', {
+      event: 'tray_change',
+      tray_entity_id: X1C_TRAY,
+      name: 'Empty',
+    }));
+    expect(getPendingEmptyClearCount()).toBe(1);
+    // Point live HA state for P3C_TRAY to occupied with SERIAL so RFID auto-assign succeeds
+    fromConnection.mockResolvedValue({
+      getTrayEntityRegistry: async () => new Map([
+        [P3C_TRAY, { uniqueId: P3C_UNIQUE, platform: 'bambu_lab', entryId: 'entry_p3c', printStatusEntityId: 'sensor.p3c_print_status', printStatusEntityIds: ['sensor.p3c_print_status'] }],
+        [X1C_TRAY, { uniqueId: X1C_UNIQUE, platform: 'bambu_lab', entryId: 'entry_x1c', printStatusEntityId: 'sensor.x1c_print_status', printStatusEntityIds: ['sensor.x1c_print_status'] }],
+      ]),
+      getEntityIdToUniqueIdMap: async () => new Map([[P3C_TRAY, P3C_UNIQUE], [X1C_TRAY, X1C_UNIQUE]]),
+      getState: async () => ({ state: 'PLA', attributes: { name: 'PLA Basic', tray_uuid: SERIAL, empty: false } }),
+      discoverPrinters: async () => [],
+    });
+    const rfidMove = await webhookPost(makeJsonReq('http://localhost/api/webhook', 'POST', {
+      event: 'tray_change',
+      tray_entity_id: P3C_TRAY,
+      name: 'PLA Basic',
+      tray_uuid: SERIAL,
+    }));
+    expect(rfidMove.status).toBe(200);
+    expect(getPendingEmptyClearCount()).toBe(0);
+    expect(spools[0].extra.active_tray).toBe(JSON.stringify(P3C_UNIQUE));
+
+    // 3. Schedule Tray A debounce, then manual DELETE /api/spools -> cancels Tray A timer
+    await webhookPost(makeJsonReq('http://localhost/api/webhook', 'POST', {
+      event: 'tray_change',
+      tray_entity_id: P3C_TRAY,
+      name: 'Empty',
+    }));
+    expect(getPendingEmptyClearCount()).toBe(1);
+    const delRes = await spoolsDelete(makeJsonReq('http://localhost/api/spools', 'DELETE', {
+      spoolId: 123,
+    }));
+    expect(delRes.status).toBe(200);
+    expect(getPendingEmptyClearCount()).toBe(0);
+  });
+
+  it('fails safe on active-print check when HA entity registry is unavailable during debounce, and skips logging when cancelled mid-reject', async () => {
+    vi.useFakeTimers();
+    await prisma.settings.create({
+      data: { key: EMPTY_TRAY_DEBOUNCE_KEY, value: '5' },
+    });
+
+    const p3cSpool = makeSpool(123, { active_tray: JSON.stringify(P3C_TRAY) });
+    const { spools } = installSpoolman([p3cSpool]);
+
+    // Case 1: WS registry fails both at schedule time and inside debounced callback (never_auto_clear_printers is empty)
+    fromConnection.mockResolvedValue({
+      getTrayEntityRegistry: vi.fn().mockRejectedValue(new Error('WS down')),
+      getEntityIdToUniqueIdMap: vi.fn().mockRejectedValue(new Error('WS down')),
+      getState: vi.fn().mockResolvedValue({ state: 'Empty', attributes: { name: 'Empty' } }),
+      discoverPrinters: vi.fn().mockResolvedValue([]),
+    });
+
+    await webhookPost(makeJsonReq('http://localhost/api/webhook', 'POST', {
+      event: 'tray_change',
+      tray_entity_id: P3C_TRAY,
+      name: 'Empty',
+    }));
+    await vi.advanceTimersByTimeAsync(5_500);
+    expect(spools.find((s) => s.id === 123)?.extra?.['active_tray']).toBe(JSON.stringify(P3C_TRAY));
+    const logs = await prisma.activityLog.findMany();
+    expect(logs.some((l) => l.details?.includes('print_status_unavailable'))).toBe(true);
+
+    // Case 2: Cancelled in-flight task whose getState() rejects must not log spurious ha_unreachable
+    await prisma.activityLog.deleteMany();
+    let rejectState!: (err: Error) => void;
+    let markStateEntered!: () => void;
+    const stateEntered = new Promise<void>((resolve) => { markStateEntered = resolve; });
+    fromConnection.mockResolvedValue({
+      getTrayEntityRegistry: async () => new Map([
+        [P3C_TRAY, { uniqueId: P3C_UNIQUE, platform: 'bambu_lab', entryId: 'entry_p3c', printStatusEntityId: 'sensor.p3c_print_status', printStatusEntityIds: ['sensor.p3c_print_status'] }],
+      ]),
+      getEntityIdToUniqueIdMap: async () => new Map([[P3C_TRAY, P3C_UNIQUE]]),
+      getState: () => {
+        markStateEntered();
+        return new Promise<never>((_, reject) => { rejectState = reject; });
+      },
+      discoverPrinters: async () => [],
+    });
+
+    await webhookPost(makeJsonReq('http://localhost/api/webhook', 'POST', {
+      event: 'tray_change',
+      tray_entity_id: P3C_TRAY,
+      name: 'Empty',
+    }));
+    vi.advanceTimersByTime(5_000);
+    await stateEntered;
+
+    clearAllPendingEmptyClears();
+    rejectState(new Error('HA socket closed'));
+    await vi.advanceTimersByTimeAsync(50);
+    const afterCancelLogs = await prisma.activityLog.findMany();
+    expect(afterCancelLogs.some((l) => l.details?.includes('ha_unreachable'))).toBe(false);
+  });
 });

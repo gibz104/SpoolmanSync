@@ -29,6 +29,7 @@ export interface DryingDialogTarget {
   amsName: string;
   model?: string;
   maxHardwareTemp: number;
+  dryingLabel?: string;
   dryingBlockedReasons?: string[];
   loadedSpools: Array<{ name: string; material: string }>;
 }
@@ -64,6 +65,9 @@ function AmsDryingForm({
     target.maxHardwareTemp
   );
   const blockers = actionableDryingBlockers(target.dryingBlockedReasons);
+  const alreadyDrying =
+    Boolean(target.dryingLabel) ||
+    Boolean(target.dryingBlockedReasons?.some((r) => r.trim().toLowerCase() === 'drying_in_progress'));
   const [tempInput, setTempInput] = useState(String(recommendation.temp));
   const [durationInput, setDurationInput] = useState(String(recommendation.duration));
   const [rotateTray, setRotateTray] = useState(false);
@@ -134,9 +138,25 @@ function AmsDryingForm({
       </DialogHeader>
 
       <div className="space-y-4">
+        {alreadyDrying && (
+          <div
+            role="status"
+            className="flex items-start gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-800 dark:border-amber-700 dark:bg-amber-900/20 dark:text-amber-300"
+          >
+            <AlertTriangle aria-hidden="true" className="h-3.5 w-3.5 shrink-0 mt-0.5" />
+            <div>
+              <span className="font-medium">Drying is already in progress</span>
+              {target.dryingLabel ? ` (${target.dryingLabel})` : ''}.
+            </div>
+          </div>
+        )}
+
         {blockers.length > 0 && (
-          <div className="flex items-start gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-800 dark:border-amber-700 dark:bg-amber-900/20 dark:text-amber-300">
-            <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" />
+          <div
+            role="status"
+            className="flex items-start gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-800 dark:border-amber-700 dark:bg-amber-900/20 dark:text-amber-300"
+          >
+            <AlertTriangle aria-hidden="true" className="h-3.5 w-3.5 shrink-0 mt-0.5" />
             <div>
               <span className="font-medium">Drying currently blocked by printer: </span>
               {blockers.join('; ')}.
@@ -152,8 +172,13 @@ function AmsDryingForm({
         )}
 
         {recommendation.limitedByMaterial && (
-          <div className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-800 dark:border-amber-700 dark:bg-amber-900/20 dark:text-amber-300">
-            Default temperature lowered to {recommendation.temp}°C because {recommendation.limitedByMaterial} is loaded in this AMS.
+          <div
+            role="status"
+            className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-800 dark:border-amber-700 dark:bg-amber-900/20 dark:text-amber-300"
+          >
+            {parsedTemp === recommendation.temp
+              ? `Default temperature lowered to ${recommendation.temp}°C because ${recommendation.limitedByMaterial} is loaded in this AMS.`
+              : `Recommended temperature is ${recommendation.temp}°C because ${recommendation.limitedByMaterial} is loaded in this AMS.`}
           </div>
         )}
 
@@ -204,7 +229,10 @@ function AmsDryingForm({
         </div>
 
         {aboveSafeLimit && (
-          <div className="rounded-lg border border-red-300 bg-red-50 px-3 py-2 text-xs text-red-700 dark:border-red-800 dark:bg-red-900/20 dark:text-red-300">
+          <div
+            role="alert"
+            className="rounded-lg border border-red-300 bg-red-50 px-3 py-2 text-xs text-red-700 dark:border-red-800 dark:bg-red-900/20 dark:text-red-300"
+          >
             {parsedTemp}°C exceeds the {recommendation.safeMaxTemp}°C safe limit for loaded filament and may soften spools.
           </div>
         )}
@@ -226,7 +254,7 @@ function AmsDryingForm({
         <Button type="button" variant="ghost" onClick={onClose} disabled={submitting}>
           Cancel
         </Button>
-        <Button type="button" onClick={handleStart} disabled={submitting || !formValid}>
+        <Button type="button" onClick={handleStart} disabled={submitting || !formValid || alreadyDrying}>
           {submitting && <Loader2 className="h-4 w-4 animate-spin" />}
           Start Drying
         </Button>

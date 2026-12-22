@@ -112,24 +112,26 @@ export async function POST(request: NextRequest) {
       if (!serialError) serial = found!.tray.tray_uuid!;
     }
 
-    // Check if the spool is leaving a Virtual Printer marked as a dryer (before reassigning),
-    // and capture any other spool currently in a Virtual Dryer slot that this assignment will displace.
+    // Capture the spool's previous tray (to cancel any pending empty-tray clear on a
+    // move from Tray A -> Tray B and detect leaving a Virtual Dryer), and capture any
+    // other spool currently in a Virtual Dryer slot that this assignment will displace.
+    let prevTray = '';
     let leftDryerName: string | null = null;
     let displacedDryer: { dryerName: string; spoolIds: number[] } | null = null;
     try {
-      const virtualPrinters = await getVirtualPrinters();
+      const [virtualPrinters, existingSpool] = await Promise.all([
+        getVirtualPrinters(),
+        client.getSpool(spoolId),
+      ]);
+      prevTray = parseExtraValue(existingSpool.extra?.['active_tray']).trim();
       if (virtualPrinters.some((vp) => vp.isDryer)) {
         const nextDryer = findVirtualDryerForKey(trayId, virtualPrinters);
-        const [existingSpool, existingInTarget] = await Promise.all([
-          client.getSpool(spoolId),
-          nextDryer ? client.getSpoolsByTray(trayId) : Promise.resolve([]),
-        ]);
-        const prevTray = parseExtraValue(existingSpool.extra?.['active_tray']).trim();
         const prevDryer = findVirtualDryerForKey(prevTray, virtualPrinters);
         if (prevDryer && prevDryer.id !== nextDryer?.id) {
           leftDryerName = prevDryer.name;
         }
         if (nextDryer) {
+          const existingInTarget = await client.getSpoolsByTray(trayId);
           const displacedIds = existingInTarget
             .map((s) => s.id)
             .filter((id) => id !== spoolId);
@@ -142,12 +144,18 @@ export async function POST(request: NextRequest) {
       // Best-effort; never block assignment
     }
 
+    // Cancel any pending/in-flight debounced empty-tray clear on BOTH the target
+    // tray and the previous tray BEFORE mutating Spoolman so an in-flight debounce
+    // cannot race with assignSpoolToTray or wipe the spool's new tray (#118).
+    cancelPendingEmptyClear(trayId);
+    if (prevTray && prevTray !== trayId) {
+      cancelPendingEmptyClear(prevTray);
+    }
+
     const updatedSpool = await client.assignSpoolToTray(spoolId, trayId);
 
-    // Cancel any pending debounced empty-tray clear for this tray so a manual
-    // assignment (e.g. from Dashboard, QR, or NFC scan) is never cleared by an
-    // earlier transient empty-tray webhook (#118).
-    cancelPendingEmptyClear(trayId);
+    // Also cancel under the resolved unique_id in case trayId was a legacy entity_id
+    // not yet linked as an alias in the debounce store.
     const resolvedActiveTray = parseExtraValue(updatedSpool.extra?.['active_tray']).trim();
     if (resolvedActiveTray && resolvedActiveTray !== trayId) {
       cancelPendingEmptyClear(resolvedActiveTray);
@@ -326,18 +334,27 @@ export async function DELETE(request: NextRequest) {
     // in unassignSpoolFromTray only applies if we set the location.
     await applyLocationSync(client);
 
-    // Check if spool is being removed from a Virtual Dryer so we can auto-stamp last_dried.
+    // Capture the tray being left so we can cancel any pending empty-tray clear
+    // (avoiding stale timers waking up after manual unassign) and detect leaving
+    // a Virtual Dryer so we can auto-stamp last_dried.
+    let prevTray = '';
     let leftDryerName: string | null = null;
     try {
-      const virtualPrinters = await getVirtualPrinters();
-      if (virtualPrinters.some((vp) => vp.isDryer)) {
-        const existingSpool = await client.getSpool(spoolId);
-        const prevTray = parseExtraValue(existingSpool.extra?.['active_tray']).trim();
+      const [virtualPrinters, existingSpool] = await Promise.all([
+        getVirtualPrinters(),
+        client.getSpool(spoolId),
+      ]);
+      prevTray = parseExtraValue(existingSpool.extra?.['active_tray']).trim();
+      if (prevTray && virtualPrinters.some((vp) => vp.isDryer)) {
         const prevDryer = findVirtualDryerForKey(prevTray, virtualPrinters);
         if (prevDryer) leftDryerName = prevDryer.name;
       }
     } catch {
       // Best-effort
+    }
+
+    if (prevTray) {
+      cancelPendingEmptyClear(prevTray);
     }
 
     const updatedSpool = await client.unassignSpoolFromTray(spoolId);

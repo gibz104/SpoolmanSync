@@ -95,6 +95,36 @@ describe('empty-tray debounce and per-printer auto-clear helpers (#118)', () => 
     await Promise.resolve();
     await Promise.resolve();
     expect(secondAfterAwait).toBe(false);
+
+    // Case 3: rescheduling under an alias key while original canonical task is in-flight
+    // invalidates the canonical task AND makes the new alias-keyed timer cancellable
+    let releaseThird!: () => void;
+    const pausedThird = new Promise<void>((r) => { releaseThird = r; });
+    let thirdAfterAwait = true;
+    scheduleEmptyTrayClear(
+      'unique_tray_3',
+      1_000,
+      async (isCurrent) => {
+        await pausedThird;
+        thirdAfterAwait = isCurrent();
+      },
+      ['sensor.p3c_tray_3'],
+    );
+    vi.advanceTimersByTime(1_000);
+    await Promise.resolve();
+
+    let fourthRan = false;
+    scheduleEmptyTrayClear('sensor.p3c_tray_3', 5_000, async () => { fourthRan = true; });
+    releaseThird();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(thirdAfterAwait).toBe(false);
+    expect(getPendingEmptyClearCount()).toBe(1);
+    expect(cancelPendingEmptyClear('sensor.p3c_tray_3')).toBe(true);
+    expect(getPendingEmptyClearCount()).toBe(0);
+    vi.advanceTimersByTime(10_000);
+    await Promise.resolve();
+    expect(fourthRan).toBe(false);
   });
 
   it('schedules, resets on duplicate empty reports, cancels cleanly, and clears all on shutdown', async () => {

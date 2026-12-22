@@ -91,14 +91,17 @@ def read_ver(p):
         return v.strip() if isinstance(v, str) and v.strip() else None
     except Exception:
         return None
-def parse_ver(v):
+def parse_pep440(v):
     if not v:
         return None
     try:
         from packaging.version import Version
-        return ("pep440", Version(v))
+        return Version(v)
     except Exception:
-        pass
+        return None
+def parse_fallback(v):
+    if not v:
+        return None
     s = v.lstrip("vV").split("+", 1)[0].strip()
     m = re.match(r"^(\d+(?:\.\d+)*)(.*)$", s)
     if not m:
@@ -108,19 +111,21 @@ def parse_ver(v):
         core.pop()
     rest = m.group(2).strip()
     if not rest:
-        return ("fallback", (tuple(core), 4, ()))
+        return (tuple(core), 4, ())
     pm = re.match(r"^[-._]?(dev|alpha|a|beta|b|rc|pre|post|p)[-._]?(\d*)$", rest, re.IGNORECASE)
     if not pm:
         return None
     ranks = {"dev": 0, "a": 1, "alpha": 1, "b": 2, "beta": 2, "rc": 3, "pre": 3, "post": 5, "p": 5}
     rank = ranks[pm.group(1).lower()]
     num = (int(pm.group(2)),) if pm.group(2) else (0,)
-    return ("fallback", (tuple(core), rank, num))
-b, i = parse_ver(read_ver(sys.argv[1])), parse_ver(read_ver(sys.argv[2]))
-if b is None or i is None or b[0] != i[0]:
-    print("keep")
+    return (tuple(core), rank, num)
+bv, iv = read_ver(sys.argv[1]), read_ver(sys.argv[2])
+bp, ip = parse_pep440(bv), parse_pep440(iv)
+if bp is not None and ip is not None:
+    print("update" if bp > ip else "keep")
 else:
-    print("update" if b[1] > i[1] else "keep")
+    bf, if_ = parse_fallback(bv), parse_fallback(iv)
+    print("update" if (bf is not None and if_ is not None and bf > if_) else "keep")
 ' "$src/manifest.json" "$dst/manifest.json" 2>/dev/null || echo keep)
 
     if [ "$decision" = "update" ]; then

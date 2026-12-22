@@ -2,6 +2,10 @@ import { NextRequest, NextResponse } from 'next/server';
 import { HomeAssistantClient, filterNonPrinterBambuEntries } from '@/lib/api/homeassistant';
 import prisma from '@/lib/db';
 import { refreshUsagePrinters } from '@/lib/usage/tracker';
+import {
+  NEVER_AUTO_CLEAR_PRINTERS_KEY,
+  parseNeverAutoClearPrinters,
+} from '@/lib/empty-tray-debounce';
 import { isPathSegment, parseJsonObject } from '@/lib/url-safety';
 
 const SUPPORTED_DOMAINS = ['bambu_lab', 'ha_creality_ws'] as const;
@@ -84,6 +88,21 @@ export async function GET() {
         activeHidden = hidden.filter(h => rawEntryIds.has(h.entryId));
         await saveHiddenPrinters(activeHidden);
         console.log(`[Printers] Cleaned up ${staleHidden.length} stale hidden entry(ies)`);
+      }
+
+      // Also prune per-printer auto-clear opt-outs whose HA config entry no longer exists
+      // so removed printers cannot leave fail-closed auto-clear protection stuck active (#118).
+      const optOutRow = await prisma.settings.findUnique({ where: { key: NEVER_AUTO_CLEAR_PRINTERS_KEY } });
+      if (optOutRow) {
+        const savedOptOuts = parseNeverAutoClearPrinters(optOutRow.value);
+        const activeOptOuts = savedOptOuts.filter((id) => rawEntryIds.has(id));
+        if (activeOptOuts.length !== savedOptOuts.length) {
+          await prisma.settings.upsert({
+            where: { key: NEVER_AUTO_CLEAR_PRINTERS_KEY },
+            create: { key: NEVER_AUTO_CLEAR_PRINTERS_KEY, value: JSON.stringify(activeOptOuts) },
+            update: { value: JSON.stringify(activeOptOuts) },
+          });
+        }
       }
     }
 
@@ -264,6 +283,21 @@ export async function DELETE(request: NextRequest) {
     if (!hidden.some(h => h.entryId === entryId)) {
       hidden.push({ entryId, title: entryTitle });
       await saveHiddenPrinters(hidden);
+    }
+
+    // Remove the hidden printer from never_auto_clear_printers so it doesn't stay
+    // orphaned and invisible in Settings while keeping fail-closed blocking active (#118).
+    const optOutRow = await prisma.settings.findUnique({ where: { key: NEVER_AUTO_CLEAR_PRINTERS_KEY } });
+    if (optOutRow) {
+      const savedOptOuts = parseNeverAutoClearPrinters(optOutRow.value);
+      const filteredOptOuts = savedOptOuts.filter((id) => id !== entryId);
+      if (filteredOptOuts.length !== savedOptOuts.length) {
+        await prisma.settings.upsert({
+          where: { key: NEVER_AUTO_CLEAR_PRINTERS_KEY },
+          create: { key: NEVER_AUTO_CLEAR_PRINTERS_KEY, value: JSON.stringify(filteredOptOuts) },
+          update: { value: JSON.stringify(filteredOptOuts) },
+        });
+      }
     }
     refreshUsagePrinters();
 

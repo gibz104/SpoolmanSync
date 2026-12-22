@@ -514,12 +514,51 @@ export class SpoolmanClient {
    * Unassign a spool from its current tray
    */
   async unassignSpoolFromTray(spoolId: number): Promise<Spool> {
+    const { spool } = await this.performUnassignSpoolFromTray(spoolId);
+    return spool;
+  }
+
+  /**
+   * Conditionally unassign a spool only if it is still assigned to one of
+   * `expectedTrays` and `shouldContinue()` remains true (including after any
+   * lazy location-sync discovery work). Prevents a debounced empty-tray clear
+   * from wiping a concurrent move to another tray or a manual re-assignment.
+   */
+  async unassignSpoolFromTrayIfOnTray(
+    spoolId: number,
+    expectedTrays: string[],
+    shouldContinue?: () => boolean,
+  ): Promise<{ unassigned: boolean; spool: Spool }> {
+    return this.performUnassignSpoolFromTray(spoolId, expectedTrays, shouldContinue);
+  }
+
+  private async performUnassignSpoolFromTray(
+    spoolId: number,
+    expectedTrays?: string[],
+    shouldContinue?: () => boolean,
+  ): Promise<{ unassigned: boolean; spool: Spool }> {
+    const parseTray = (raw: string | undefined): string => {
+      if (!raw) return '';
+      try {
+        const parsed = JSON.parse(raw);
+        return typeof parsed === 'string' ? parsed : '';
+      } catch {
+        return '';
+      }
+    };
+
     // Read the current tray and location for the guarded location clear.
     const spool = await this.getSpool(spoolId);
+    if (shouldContinue && !shouldContinue()) {
+      return { unassigned: false, spool };
+    }
 
     // Capture the tray we're leaving (before clearing it) so we can decide
     // whether to also clear the native location field.
-    const oldTrayRaw = spool.extra?.['active_tray'];
+    const oldTray = parseTray(spool.extra?.['active_tray']);
+    if (expectedTrays && (!oldTray || !expectedTrays.includes(oldTray))) {
+      return { unassigned: false, spool };
+    }
 
     // Clear the assignment: null deletes the extra field row on Spoolman 0.26+,
     // while extraPatch falls back to JSON-encoded "" on older versions.
@@ -530,34 +569,45 @@ export class SpoolmanClient {
     // GUARDED location clear: only touch `location` if it still equals the label
     // we would have set for the tray being left. This means a location the user
     // set (or changed) by hand is never destroyed by an unassign.
-    if (this.locationResolver && spool.location) {
-      let oldTray = '';
-      if (oldTrayRaw) {
-        try {
-          const parsed = JSON.parse(oldTrayRaw);
-          if (typeof parsed === 'string') oldTray = parsed;
-        } catch { /* not JSON — leave blank, we won't clear */ }
+    let didLocationLookup = false;
+    if (this.locationResolver && spool.location && oldTray) {
+      didLocationLookup = true;
+      const wasOurs = this.locationMatcher
+        ? await this.locationMatcher(oldTray, spool.location)
+        : (await this.locationResolver(oldTray)) === spool.location;
+      if (wasOurs) {
+        // With a holding pen configured, park the spool there so it stays
+        // visible in Spoolman's location views instead of vanishing from them.
+        // Otherwise null, which truly unsets Spoolman's `str | None` field.
+        body.location = this.unassignedLocation
+          ? this.unassignedLocation.slice(0, SPOOLMAN_LOCATION_MAX)
+          : null;
       }
-      if (oldTray) {
-        const wasOurs = this.locationMatcher
-          ? await this.locationMatcher(oldTray, spool.location)
-          : (await this.locationResolver(oldTray)) === spool.location;
-        if (wasOurs) {
-          // With a holding pen configured, park the spool there so it stays
-          // visible in Spoolman's location views instead of vanishing from them.
-          // Otherwise null, which truly unsets Spoolman's `str | None` field.
-          body.location = this.unassignedLocation
-            ? this.unassignedLocation.slice(0, SPOOLMAN_LOCATION_MAX)
-            : null;
-        }
+    }
+
+    if (shouldContinue && !shouldContinue()) {
+      return { unassigned: false, spool };
+    }
+
+    // Location matching can lazily trigger HA printer discovery (0.5-2s). When
+    // guarded by expectedTrays, re-verify the spool hasn't moved before PATCHing.
+    if (expectedTrays && didLocationLookup) {
+      const latest = await this.getSpool(spoolId);
+      if (shouldContinue && !shouldContinue()) {
+        return { unassigned: false, spool: latest };
+      }
+      const latestTray = parseTray(latest.extra?.['active_tray']);
+      if (!latestTray || !expectedTrays.includes(latestTray)) {
+        return { unassigned: false, spool: latest };
       }
     }
 
     // Send the updated extra object with empty active_tray
-    return this.fetch<Spool>(`/spool/${positiveId(spoolId, 'spool ID')}`, {
+    const updated = await this.fetch<Spool>(`/spool/${positiveId(spoolId, 'spool ID')}`, {
       method: 'PATCH',
       body: JSON.stringify(body),
     });
+    return { unassigned: true, spool: updated };
   }
 
   /**

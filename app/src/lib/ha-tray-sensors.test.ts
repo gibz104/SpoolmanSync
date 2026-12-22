@@ -648,6 +648,65 @@ describe('HA tray spool sensors (#117)', () => {
       expect(result.published).toEqual(expectedSorted);
       expect(parsePublishedHATraySensors(settingsStore.get(PUBLISHED_HA_TRAY_SENSORS_KEY))).toEqual(expectedSorted);
     });
+
+    it('classifies Spoolman outages separately from Home Assistant errors and recognizes HA WS / refresh errors accurately', async () => {
+      settingsStore.set(PUBLISH_HA_TRAY_SENSORS_KEY, 'true');
+      const printer = makeBambuPrinter();
+
+      // Spoolman down while HA is healthy -> must blame Spoolman, NOT Home Assistant
+      mockDiscoverPrinters.mockResolvedValueOnce([printer]);
+      const spoolmanDown = Object.assign(new Error('connect ECONNREFUSED 10.0.0.9:7912'), { code: 'ECONNREFUSED' });
+      mockGetSpools.mockRejectedValueOnce(new TypeError('fetch failed', { cause: spoolmanDown }));
+      const spoolmanRes = await syncHATraySensors();
+      expect(spoolmanRes.errorCode).toBe('unreachable');
+      expect(spoolmanRes.error).toBe('Could not reach Spoolman.');
+
+      // HA WebSocket auth error during discovery -> auth
+      mockDiscoverPrinters.mockRejectedValueOnce(new Error('WebSocket authentication failed: invalid token'));
+      mockGetSpools.mockResolvedValueOnce([]);
+      const wsAuthRes = await syncHATraySensors();
+      expect(wsAuthRes.errorCode).toBe('auth');
+      expect(wsAuthRes.error).toMatch(/authentication failed/i);
+
+      // HA WebSocket error / timeout -> unreachable
+      mockDiscoverPrinters.mockRejectedValueOnce(new Error('WebSocket error: connect ECONNREFUSED'));
+      mockGetSpools.mockResolvedValueOnce([]);
+      const wsErrRes = await syncHATraySensors();
+      expect(wsErrRes.errorCode).toBe('unreachable');
+      expect(wsErrRes.error).toBe('Could not reach Home Assistant.');
+
+      // HA token refresh 503 -> unreachable (not auth); 400 -> auth
+      expect(haModule.isHAAuthError(new Error('Failed to refresh HA access token: 503 - Service Unavailable'))).toBe(false);
+      expect(haModule.isHAOutageError(new Error('Failed to refresh HA access token: 503 - Service Unavailable'))).toBe(true);
+      expect(haModule.isHAAuthError(new Error('Failed to refresh HA access token: 400 - invalid_grant'))).toBe(true);
+    });
+
+    it('clears cached payload digest when stale-sensor delete fails so unhiding the printer still re-publishes', async () => {
+      settingsStore.set(PUBLISH_HA_TRAY_SENSORS_KEY, 'true');
+      const printer = makeBambuPrinter();
+      mockDiscoverPrinters.mockResolvedValue([printer]);
+      mockGetSpools.mockResolvedValue([makeSpool()]);
+
+      // Pass 1: publish 3 sensors
+      const first = await syncHATraySensors();
+      expect(first.updated).toBe(3);
+      mockSetState.mockClear();
+
+      // Hide printer and simulate deleteState timing out after HA already removed the entities
+      settingsStore.set('hidden_printers', JSON.stringify([{ entryId: 'entry_x1c', title: 'X1C' }]));
+      const timeoutErr = Object.assign(new Error('timed out'), { name: 'TimeoutError' });
+      mockDeleteState.mockRejectedValue(timeoutErr);
+      const hideRes = await syncHATraySensors();
+      expect(hideRes.failed).toBe(3);
+
+      // Unhide printer and run a regular (non-forced) sync: all 3 MUST re-POST instead of hitting stale cache
+      settingsStore.delete('hidden_printers');
+      mockDeleteState.mockReset().mockResolvedValue(undefined);
+      const unhideRes = await syncHATraySensors();
+      expect(unhideRes.updated).toBe(3);
+      expect(unhideRes.skipped).toBe(0);
+      expect(mockSetState).toHaveBeenCalledTimes(3);
+    });
   });
 
   describe('/api/settings integration', () => {

@@ -502,6 +502,7 @@ function SettingsContent() {
       }
 
       toast.success('Printer removed');
+      setNeverAutoClearPrinters((prev) => prev.filter((id) => id !== entryId));
       fetchPrinters();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to remove printer');
@@ -1076,6 +1077,51 @@ function SettingsContent() {
     }
   };
 
+  const toggleAutoClearPrinter = async (
+    option: { entryId: string; title: string },
+    nextDisabled: boolean,
+  ) => {
+    const prev = neverAutoClearPrinters;
+    const next = nextDisabled
+      ? [...new Set([...prev, option.entryId])]
+      : prev.filter((id) => id !== option.entryId);
+    setNeverAutoClearPrinters(next);
+    setSavingAutoClearPrinters(true);
+    await runSettingsMutation(async () => {
+      try {
+        const res = await fetch('/api/settings', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ type: 'never_auto_clear_printers', entryIds: next }),
+        });
+        if (!res.ok) throw new Error();
+        toast.success(
+          nextDisabled
+            ? `Auto-clear disabled for ${option.title}`
+            : `Auto-clear enabled for ${option.title}`
+        );
+      } catch {
+        setNeverAutoClearPrinters(prev);
+        toast.error('Failed to save setting');
+      } finally {
+        setSavingAutoClearPrinters(false);
+      }
+    });
+  };
+
+  const visibleEntryIds = new Set(printers.map((p) => p.entry_id));
+  const hiddenTitleById = new Map(hiddenPrinters.map((h) => [h.entry_id, h.title]));
+  const autoClearOptions = [
+    ...printers.map((p) => ({ entryId: p.entry_id, title: p.title, unavailable: false })),
+    ...neverAutoClearPrinters
+      .filter((id) => !visibleEntryIds.has(id))
+      .map((id) => ({
+        entryId: id,
+        title: hiddenTitleById.get(id) || `Removed printer (${id})`,
+        unavailable: true,
+      })),
+  ];
+
   const syncHaTraySensorsNow = async () => {
     setSyncingHaTraySensors(true);
     await runSettingsMutation(async () => {
@@ -1094,10 +1140,19 @@ function SettingsContent() {
         }
         const updated = typeof data.updated === 'number' ? data.updated : 0;
         const skipped = typeof data.skipped === 'number' ? data.skipped : 0;
+        const removed = typeof data.removed === 'number' ? data.removed : 0;
         const failed = typeof data.failed === 'number' ? data.failed : 0;
         const count = Array.isArray(data.publishedHaTraySensors) ? data.publishedHaTraySensors.length : 0;
         if (failed > 0) {
-          toast.warning(`Synced ${updated} tray sensor${updated === 1 ? '' : 's'} (${failed} failed)`);
+          if (updated === 0 && removed > 0) {
+            toast.warning(`Removed ${removed} stale tray sensor${removed === 1 ? '' : 's'} (${failed} failed)`);
+          } else if (removed > 0) {
+            toast.warning(`Synced ${updated} and removed ${removed} tray sensor${removed === 1 ? '' : 's'} (${failed} failed)`);
+          } else {
+            toast.warning(`Synced ${updated} tray sensor${updated === 1 ? '' : 's'} (${failed} failed)`);
+          }
+        } else if (updated === 0 && removed > 0) {
+          toast.success(`Removed ${removed} stale tray sensor${removed === 1 ? '' : 's'} from Home Assistant`);
         } else if (updated === 0 && skipped > 0) {
           toast.success(`All ${count} tray sensor${count === 1 ? '' : 's'} already up to date`);
         } else {
@@ -2022,8 +2077,10 @@ function SettingsContent() {
                   </div>
 
                   {/* Per-printer auto-clear opt-out and debounce — only meaningful while
-                      global auto-clear is still active (#118). */}
-                  {!neverAutoClearTray && printers.length > 0 && (
+                      global auto-clear is still active (#118). Include any saved entry IDs
+                      that are no longer in the visible printer list (e.g. hidden or removed
+                      in HA) so they can still be unchecked instead of staying orphaned. */}
+                  {!neverAutoClearTray && autoClearOptions.length > 0 && (
                     <div className="ml-7 space-y-2">
                       <LabelWithHint
                         id="never-auto-clear-printers-label"
@@ -2036,49 +2093,26 @@ function SettingsContent() {
                         aria-labelledby="never-auto-clear-printers-label"
                         className="space-y-2 pt-0.5"
                       >
-                        {printers.map((printer) => {
-                          const disabled = neverAutoClearPrinters.includes(printer.entry_id);
+                        {autoClearOptions.map((option) => {
+                          const disabled = neverAutoClearPrinters.includes(option.entryId);
                           return (
-                            <div key={printer.entry_id} className="flex items-center space-x-2.5">
+                            <div key={option.entryId} className="flex items-center space-x-2.5">
                               <Checkbox
-                                id={`never-auto-clear-printer-${printer.entry_id}`}
+                                id={`never-auto-clear-printer-${option.entryId}`}
                                 checked={disabled}
                                 disabled={savingAutoClearPrinters}
-                                onCheckedChange={async (checked) => {
-                                  const nextDisabled = checked === true;
-                                  const prev = neverAutoClearPrinters;
-                                  const next = nextDisabled
-                                    ? [...new Set([...prev, printer.entry_id])]
-                                    : prev.filter((id) => id !== printer.entry_id);
-                                  setNeverAutoClearPrinters(next);
-                                  setSavingAutoClearPrinters(true);
-                                  await runSettingsMutation(async () => {
-                                    try {
-                                      const res = await fetch('/api/settings', {
-                                        method: 'POST',
-                                        headers: { 'Content-Type': 'application/json' },
-                                        body: JSON.stringify({ type: 'never_auto_clear_printers', entryIds: next }),
-                                      });
-                                      if (!res.ok) throw new Error();
-                                      toast.success(
-                                        nextDisabled
-                                          ? `Auto-clear disabled for ${printer.title}`
-                                          : `Auto-clear enabled for ${printer.title}`
-                                      );
-                                    } catch {
-                                      setNeverAutoClearPrinters(prev);
-                                      toast.error('Failed to save setting');
-                                    } finally {
-                                      setSavingAutoClearPrinters(false);
-                                    }
-                                  });
+                                onCheckedChange={(checked) => {
+                                  void toggleAutoClearPrinter(option, checked === true);
                                 }}
                               />
                               <Label
-                                htmlFor={`never-auto-clear-printer-${printer.entry_id}`}
+                                htmlFor={`never-auto-clear-printer-${option.entryId}`}
                                 className="text-sm font-normal cursor-pointer"
                               >
-                                {printer.title}
+                                {option.title}
+                                {option.unavailable && (
+                                  <span className="ml-1 text-xs text-muted-foreground">(unavailable)</span>
+                                )}
                               </Label>
                             </div>
                           );
@@ -2402,15 +2436,24 @@ function SettingsContent() {
                             }
                             const failed = typeof data.failed === 'number' ? data.failed : 0;
                             const updated = typeof data.updated === 'number' ? data.updated : 0;
+                            const removed = typeof data.removed === 'number' ? data.removed : 0;
                             const count = Array.isArray(data.publishedHaTraySensors)
                               ? data.publishedHaTraySensors.length
                               : 0;
                             if (data.syncError) {
-                              toast.warning(
-                                enabled
-                                  ? `Saved, but initial sync failed: ${data.syncError}`
-                                  : `Disabled, but could not remove sensors from HA: ${data.syncError}`
-                              );
+                              if (enabled) {
+                                toast.warning(
+                                  updated > 0
+                                    ? `Published ${updated} tray sensor${updated === 1 ? '' : 's'}, but sync stopped early: ${data.syncError}`
+                                    : `Saved, but initial sync failed: ${data.syncError}`
+                                );
+                              } else {
+                                toast.warning(
+                                  removed > 0
+                                    ? `Disabled and removed ${removed} sensor${removed === 1 ? '' : 's'}, but cleanup stopped early: ${data.syncError}`
+                                    : `Disabled, but could not remove sensors from HA: ${data.syncError}`
+                                );
+                              }
                             } else if (enabled) {
                               if (failed > 0) {
                                 toast.warning(

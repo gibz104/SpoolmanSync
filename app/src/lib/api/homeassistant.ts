@@ -921,7 +921,9 @@ export class HomeAssistantClient {
 
       const timeout = setTimeout(() => {
         ws.close();
-        reject(new Error('WebSocket command timed out after 30s'));
+        const err = new Error('WebSocket command timed out after 30s');
+        err.name = 'TimeoutError';
+        reject(err);
       }, 30000);
 
       ws.on('message', (data: WebSocket.Data) => {
@@ -960,7 +962,7 @@ export class HomeAssistantClient {
 
       ws.on('error', (err: Error) => {
         clearTimeout(timeout);
-        reject(new Error(`WebSocket error: ${err.message}`));
+        reject(new Error(`WebSocket error: ${err.message}`, { cause: err }));
       });
     });
   }
@@ -1314,16 +1316,16 @@ export class HomeAssistantClient {
           if (dryingBlockedEntity) {
             const st = stateMap.get(dryingBlockedEntity.entity_id);
             const stateReason = typeof st?.state === 'string' ? st.state.trim().toLowerCase() : '';
-            if (stateReason !== 'unavailable') {
+            if (stateReason && stateReason !== 'unavailable' && stateReason !== 'none') {
               const rawReasons = Array.isArray(st?.attributes?.reasons)
                 ? st.attributes.reasons
                     .filter((r): r is string => typeof r === 'string')
                     .map((r) => r.trim().toLowerCase())
-                    .filter((r) => r.length > 0 && r !== 'none' && r !== 'unavailable' && r !== 'unknown')
+                    .filter((r) => r.length > 0 && r !== 'none' && r !== 'unavailable')
                 : [];
               const reasons = rawReasons.length > 0
                 ? [...new Set(rawReasons)]
-                : stateReason && stateReason !== 'none' && stateReason !== 'unknown'
+                : stateReason !== 'unknown'
                   ? [stateReason]
                   : [];
               if (reasons.length > 0) {
@@ -1337,9 +1339,12 @@ export class HomeAssistantClient {
           const isAmsHt = amsNumber >= 128 || /ams[- ]?ht/i.test(amsModel ?? '');
           const isAms2 = /^ams\s*2(\s+pro)?$/i.test(amsModel ?? '');
           const isNonDryingModel = isAms3p || isAmsLiteMixed || /^ams(\s+lite)?$/i.test(amsModel ?? '');
+          const dryingBlockedState = (stateMap.get(dryingBlockedEntity?.entity_id ?? '')?.state ?? '').trim().toLowerCase();
           const dryingBlockedAvailable = Boolean(
             dryingBlockedEntity &&
-            (stateMap.get(dryingBlockedEntity.entity_id)?.state ?? '').trim().toLowerCase() !== 'unavailable'
+            dryingBlockedState.length > 0 &&
+            dryingBlockedState !== 'unavailable' &&
+            dryingBlockedState !== 'unknown'
           );
           const canDry = Boolean(
             childDevice.id &&
@@ -2585,8 +2590,9 @@ export function isHAAuthError(err: unknown): boolean {
   if (!(err instanceof Error)) return false;
   return (
     /^HA API error: (?:401|403)\b/.test(err.message) ||
-    /^Failed to refresh HA access token:/.test(err.message) ||
-    /^Access token expired\b/.test(err.message)
+    /^Failed to refresh HA access token: (?:400|401|403)\b/.test(err.message) ||
+    /^Access token expired\b/.test(err.message) ||
+    /^WebSocket authentication failed:/.test(err.message)
   );
 }
 
@@ -2597,8 +2603,10 @@ export function isHAOutageError(err: unknown): boolean {
     const name = (err as { name?: unknown }).name;
     if (name === 'TimeoutError' || name === 'AbortError') return true;
   }
-  if (err instanceof Error && /^HA API error: (?:502|503|504)\b/.test(err.message)) {
-    return true;
+  if (err instanceof Error) {
+    if (/^HA API error: (?:502|503|504)\b/.test(err.message)) return true;
+    if (/^Failed to refresh HA access token: (?:502|503|504)\b/.test(err.message)) return true;
+    if (/^WebSocket error:/.test(err.message)) return true;
   }
   return false;
 }

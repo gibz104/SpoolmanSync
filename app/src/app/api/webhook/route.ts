@@ -338,6 +338,7 @@ export async function POST(request: NextRequest) {
                 // Re-resolve printer identity/status entities if they were unavailable when scheduled
                 let resolvedEntryId = capturedEntryId;
                 let statusIds = capturedStatusIds;
+                let registryFailed = false;
                 if ((!resolvedEntryId && latestPrinters.length > 0) || statusIds.length === 0) {
                   try {
                     const liveReg = await liveHaClient.getTrayEntityRegistry();
@@ -349,7 +350,7 @@ export async function POST(request: NextRequest) {
                         : (liveInfo?.printStatusEntityId ? [liveInfo.printStatusEntityId] : []);
                     }
                   } catch {
-                    // Handled fail-safe below if per-printer exclusions are active
+                    registryFailed = true;
                   }
                 }
                 if (!isCurrent()) return;
@@ -387,6 +388,15 @@ export async function POST(request: NextRequest) {
                   return;
                 }
 
+                if (statusIds.length === 0 && registryFailed) {
+                  await createActivityLog({
+                    type: 'tray_change_ignored',
+                    message: `Could not confirm printer idle state for ${tray_entity_id} after debounce (entity registry unavailable). Assignment kept.`,
+                    details: { trayId: tray_entity_id, reason: 'print_status_unavailable', spoolId: expectedSpoolId },
+                  });
+                  return;
+                }
+
                 if (statusIds.length > 0) {
                   let readableStatusCount = 0;
                   for (const statusId of statusIds) {
@@ -419,6 +429,7 @@ export async function POST(request: NextRequest) {
                   }
                 }
               } catch (err) {
+                if (!isCurrent()) return;
                 console.warn('Could not re-query live HA state after debounce; preserving assignment:', err);
                 await createActivityLog({
                   type: 'tray_change_ignored',
@@ -443,10 +454,22 @@ export async function POST(request: NextRequest) {
                 return;
               }
 
-              // Final generation check immediately before mutating Spoolman
+              // Final generation & expected-tray check immediately before mutating Spoolman
+              // (guards against concurrent move to another tray or manual re-assign while
+              // lazy location sync queries Home Assistant).
               if (!isCurrent()) return;
-              console.log(`Tray ${tray_entity_id} remained empty for ${debounceSeconds}s, unassigning spool #${currentAssigned.id}`);
-              await freshClient.unassignSpoolFromTray(currentAssigned.id);
+              const expectedTrays = trayUniqueId !== tray_entity_id
+                ? [trayUniqueId, tray_entity_id]
+                : [trayUniqueId];
+              const outcome = await freshClient.unassignSpoolFromTrayIfOnTray(
+                currentAssigned.id,
+                expectedTrays,
+                isCurrent,
+              );
+              if (!outcome.unassigned) {
+                return;
+              }
+              console.log(`Tray ${tray_entity_id} remained empty for ${debounceSeconds}s, unassigned spool #${currentAssigned.id}`);
 
               const updateEvent: SpoolUpdateEvent = {
                 type: 'unassign',
@@ -616,11 +639,15 @@ export async function POST(request: NextRequest) {
             }
           }
 
-          // Check if the spool is leaving a Virtual Printer marked as a dryer
-          // before reassigning, so we can auto-stamp extra.last_dried afterward.
+          // Check if the spool is leaving another tray (cancel any pending empty-tray
+          // clear on that previous tray so it cannot race and wipe the new assignment)
+          // or leaving a Virtual Printer marked as a dryer (to auto-stamp last_dried).
+          const prevTray = parseExtraValue(matchedSpool.extra?.['active_tray']).trim();
+          if (prevTray && prevTray !== trayUniqueId && prevTray !== tray_entity_id) {
+            cancelPendingEmptyClear(prevTray);
+          }
           let leftDryerName: string | null = null;
           try {
-            const prevTray = parseExtraValue(matchedSpool.extra?.['active_tray']).trim();
             if (prevTray && prevTray !== trayUniqueId && prevTray !== tray_entity_id) {
               const virtualPrinters = await getVirtualPrinters();
               const prevDryer = findVirtualDryerForKey(prevTray, virtualPrinters);

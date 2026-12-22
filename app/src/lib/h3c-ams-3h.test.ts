@@ -26,7 +26,8 @@ const {
 } = await import('./api/homeassistant');
 const { watchFor, watchedEntities } = await import('./usage/printers');
 const { legacyTraySuffixes } = await import('./spool-location');
-const { GET: printerSetupGet } = await import('@/app/api/printers/setup/route');
+const { GET: printerSetupGet, DELETE: printerSetupDelete } = await import('@/app/api/printers/setup/route');
+import { NextRequest } from 'next/server';
 import type { HAPrinter } from './api/homeassistant';
 
 /**
@@ -496,16 +497,27 @@ describe('AMS 3P, zone sensors, drying capabilities, and non-printer entry filte
     expect(filtered.map((e) => e.entry_id)).toEqual(['e_no_status', 'e_stage_only', 'e_mixed_devs']);
   });
 
-  it('prunes hidden_printers against raw HA config entries before filterNonPrinterBambuEntries', async () => {
+  it('prunes hidden_printers and never_auto_clear_printers against raw HA config entries and on DELETE', async () => {
     vi.restoreAllMocks();
-    mockSettingsFindUnique.mockResolvedValue({
-      key: 'hidden_printers',
-      value: JSON.stringify([
-        { entryId: 'e_mw', title: 'MakerWorld' },
-        { entryId: 'e_deleted', title: 'Old Deleted Printer' },
-      ]),
+    mockSettingsUpsert.mockReset().mockResolvedValue({});
+    mockSettingsFindUnique.mockImplementation(async ({ where }: { where: { key: string } }) => {
+      if (where.key === 'hidden_printers') {
+        return {
+          key: 'hidden_printers',
+          value: JSON.stringify([
+            { entryId: 'e_mw', title: 'MakerWorld' },
+            { entryId: 'e_deleted', title: 'Old Deleted Printer' },
+          ]),
+        };
+      }
+      if (where.key === 'never_auto_clear_printers') {
+        return {
+          key: 'never_auto_clear_printers',
+          value: JSON.stringify(['e_x1c', 'e_deleted']),
+        };
+      }
+      return null;
     });
-    mockSettingsUpsert.mockResolvedValue({});
 
     const mockClient = {
       getConfigEntries: vi.fn(async (domain: string) => {
@@ -526,15 +538,32 @@ describe('AMS 3P, zone sensors, drying capabilities, and non-printer entry filte
           { platform: 'bambu_lab', device_id: 'd_x1c', translation_key: 'print_status', unique_id: 'x1c_print_status' },
         ],
       }),
+      discoverPrinters: vi.fn().mockResolvedValue([]),
     };
     vi.spyOn(HomeAssistantClient, 'fromConnection').mockResolvedValue(mockClient as unknown as InstanceType<typeof HomeAssistantClient>);
 
     const res = await printerSetupGet();
     expect(res.status).toBe(200);
-    // Only e_deleted (missing from raw HA entries) should be pruned; e_mw still exists in HA so it stays saved
-    expect(mockSettingsUpsert).toHaveBeenCalledTimes(1);
-    const saved = JSON.parse(mockSettingsUpsert.mock.calls[0][0].update.value);
-    expect(saved).toEqual([{ entryId: 'e_mw', title: 'MakerWorld' }]);
+    // Only e_deleted (missing from raw HA entries) should be pruned from both hidden_printers and never_auto_clear_printers
+    const hiddenCall = mockSettingsUpsert.mock.calls.find((c) => c[0].where.key === 'hidden_printers');
+    expect(hiddenCall).toBeDefined();
+    expect(JSON.parse(hiddenCall![0].update.value)).toEqual([{ entryId: 'e_mw', title: 'MakerWorld' }]);
+
+    const optOutCall = mockSettingsUpsert.mock.calls.find((c) => c[0].where.key === 'never_auto_clear_printers');
+    expect(optOutCall).toBeDefined();
+    expect(JSON.parse(optOutCall![0].update.value)).toEqual(['e_x1c']);
+
+    // Hiding e_x1c via DELETE also removes it from never_auto_clear_printers
+    mockSettingsUpsert.mockClear();
+    const delRes = await printerSetupDelete(new NextRequest('http://localhost/api/printers/setup', {
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ entryId: 'e_x1c' }),
+    }));
+    expect(delRes.status).toBe(200);
+    const delOptOutCall = mockSettingsUpsert.mock.calls.find((c) => c[0].where.key === 'never_auto_clear_printers');
+    expect(delOptOutCall).toBeDefined();
+    expect(JSON.parse(delOptOutCall![0].update.value)).toEqual(['e_deleted']);
   });
 
   it('excludes drying_temperature from cabinet temperature, converts drying time units, and falls back to zone sensors when cabinet is unavailable', async () => {
@@ -941,9 +970,39 @@ describe('HomeAssistantClient HTTP timeouts and Creality _2 deduplication', () =
     });
     const unavailable = await client.discoverPrinters();
     expect(unavailable[0].ams_units[0].environment?.drying_blocked_reasons).toBeUndefined();
+
+    // State "none" ignores stale attributes.reasons
+    Object.assign(client, {
+      getStates: async () => [
+        { entity_id: 'sensor.h3c_print_status', state: 'idle', attributes: {} },
+        { entity_id: 'sensor.h3c_ams_3h_tray_1', state: 'PLA', attributes: {} },
+        {
+          entity_id: 'sensor.h3c_ams_3h_drying_blocked',
+          state: 'none',
+          attributes: { reasons: ['insufficient_power'] },
+        },
+      ],
+    });
+    const staleNone = await client.discoverPrinters();
+    expect(staleNone[0].ams_units[0].environment?.drying_blocked_reasons).toBeUndefined();
+
+    // Explicit "unknown" firmware blocker reason inside attributes.reasons is preserved
+    Object.assign(client, {
+      getStates: async () => [
+        { entity_id: 'sensor.h3c_print_status', state: 'idle', attributes: {} },
+        { entity_id: 'sensor.h3c_ams_3h_tray_1', state: 'PLA', attributes: {} },
+        {
+          entity_id: 'sensor.h3c_ams_3h_drying_blocked',
+          state: 'unknown',
+          attributes: { reasons: ['unknown'] },
+        },
+      ],
+    });
+    const unknownBit = await client.discoverPrinters();
+    expect(unknownBit[0].ams_units[0].environment?.drying_blocked_reasons).toEqual(['unknown']);
   });
 
-  it('never marks classic AMS or A1 AMS Lite as drying-capable even if a drying_blocked entity exists, while allowing future models with available drying_blocked', async () => {
+  it('never marks classic AMS or A1 AMS Lite as drying-capable even if a drying_blocked entity exists, and requires a real drying_blocked state for unknown models', async () => {
     for (const amsCase of [
       { model: 'AMS', name: `X1C_${SERIAL}_AMS_1` },
       { model: 'AMS Lite', name: `A1_${SERIAL}_AMS_1` },
@@ -973,7 +1032,7 @@ describe('HomeAssistantClient HTTP timeouts and Creality _2 deduplication', () =
       expect(discovered[0].ams_units[0].can_dry).toBeUndefined();
     }
 
-    // A future drying-capable model (not in explicit non-drying list) with an available drying_blocked sensor is detected
+    // A future model with a real drying_blocked state ('none') is detected, while missing or 'unknown' stays undefined
     const futureReg = amsRegistry({
       ams: { model: 'AMS 4 Pro', name: `X2_${SERIAL}_AMS_1`, trays: [{ n: 1, mode: 'placeholder' }] },
     });
@@ -995,7 +1054,14 @@ describe('HomeAssistantClient HTTP timeouts and Creality _2 deduplication', () =
         { entity_id: 'sensor.ams4_drying_blocked', state: 'none', attributes: { reasons: [] } },
       ],
     });
-    const futureDiscovered = await futureClient.discoverPrinters();
-    expect(futureDiscovered[0].ams_units[0].can_dry).toBe(true);
+    expect((await futureClient.discoverPrinters())[0].ams_units[0].can_dry).toBe(true);
+
+    for (const missingOrUnknown of [
+      [{ entity_id: 'sensor.h3c_print_status', state: 'idle', attributes: {} }, { entity_id: 'sensor.h3c_ams_3h_tray_1', state: 'PLA', attributes: {} }],
+      [{ entity_id: 'sensor.h3c_print_status', state: 'idle', attributes: {} }, { entity_id: 'sensor.h3c_ams_3h_tray_1', state: 'PLA', attributes: {} }, { entity_id: 'sensor.ams4_drying_blocked', state: 'unknown', attributes: {} }],
+    ]) {
+      Object.assign(futureClient, { getStates: async () => missingOrUnknown });
+      expect((await futureClient.discoverPrinters())[0].ams_units[0].can_dry).toBeUndefined();
+    }
   });
 });

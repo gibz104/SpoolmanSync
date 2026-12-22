@@ -112,16 +112,29 @@ export function scheduleEmptyTrayClear(
   const store = debounceStore();
   const cleanAliases = [...new Set(aliasKeys.filter((k) => k && k !== trayKey))];
 
-  // Cancel any existing timer stored under either trayKey or any alias
+  // Cancel any existing pending or in-flight task stored under trayKey, any alias,
+  // or any previously associated canonical key (e.g. when rescheduling under an
+  // entity_id after HA WS drops while a unique_id-keyed task is still in flight).
+  const keysToInvalidate = new Set<string>();
   for (const key of [trayKey, ...cleanAliases]) {
-    const existingCanonical = store.aliasToCanonical.get(key) ?? key;
-    const existing = store.pending.get(existingCanonical);
-    if (existing) {
-      clearTimeout(existing.timer);
-      store.pending.delete(existingCanonical);
-      bumpGeneration(store, existingCanonical);
+    keysToInvalidate.add(key);
+    const existingCanonical = store.aliasToCanonical.get(key);
+    if (existingCanonical) {
+      keysToInvalidate.add(existingCanonical);
     }
   }
+  for (const key of keysToInvalidate) {
+    bumpGeneration(store, key);
+    const existing = store.pending.get(key);
+    if (existing) {
+      clearTimeout(existing.timer);
+      store.pending.delete(key);
+    }
+  }
+
+  // trayKey is now its own canonical key; remove any stale alias redirect for it
+  // so cancelPendingEmptyClear(trayKey) finds store.pending.get(trayKey).
+  store.aliasToCanonical.delete(trayKey);
 
   const generation = bumpGeneration(store, trayKey);
   const epoch = store.globalEpoch;
@@ -159,11 +172,16 @@ export function cancelPendingEmptyClear(trayKey: string): boolean {
     bumpGeneration(store, trayKey);
   }
 
-  const existing = store.pending.get(canonical);
-  if (!existing) return false;
-  clearTimeout(existing.timer);
-  store.pending.delete(canonical);
-  return true;
+  let cancelled = false;
+  for (const key of canonical === trayKey ? [trayKey] : [canonical, trayKey]) {
+    const existing = store.pending.get(key);
+    if (existing) {
+      clearTimeout(existing.timer);
+      store.pending.delete(key);
+      cancelled = true;
+    }
+  }
+  return cancelled;
 }
 
 /** Cancel all pending and in-flight debounced empty-tray clears (used on shutdown and in tests). */
