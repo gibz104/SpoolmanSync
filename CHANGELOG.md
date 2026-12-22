@@ -5,6 +5,23 @@ All notable changes to SpoolmanSync will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.4.0] - 2026-12-22
+
+### Added
+- Opt-in Home Assistant tray spool sensors (#117). Enable **Publish tray spool sensors to Home Assistant** in Settings to expose a `sensor.spoolmansync_*` entity for every visible AMS tray, CFS slot, and external spool via Home Assistant's REST API, publishing remaining weight in grams alongside filament name, material, vendor, color, remaining percentage, and spool ID attributes for HA dashboards and `ha-bambulab`'s AMS Card (**Custom Remaining Sensor**). Entities update automatically on spool assignments, weigh-ins, and print usage deductions, repopulate after Home Assistant restarts, include a **Sync now** button and copyable entity list in Settings, and are removed automatically when hidden or turned off.
+- Per-printer auto-clear opt-out and configurable empty-tray debounce (#118). Disable automatic empty-tray clearing for specific printers (such as a P3C with a passive AMS 3P) while keeping it enabled on your other printers, and optionally configure an **Empty-tray debounce** window (`0-300` seconds) so brief filament-loading or LAN-reconnect flickers do not clear manual third-party spool assignments. Automatic Bambu RFID matching continues running independently.
+- One-click **Re-read RFID** button inside Bambu AMS tray dialogs (`bambu_lab.read_rfid`) to trigger a fresh RFID scan on a loaded Bambu AMS slot, with Activity Log entries under **RFID Re-read**.
+- Bambu Lab A2L AMS Lite support (`_AMS_17`), displaying it cleanly as **AMS Lite**, settling finished prints to `AMS Lite Tray 1-4` slicer per-tray weights, migrating legacy `AMS 17` Spoolman locations, and emitting clean `ams_lite_tray_*` Home Assistant sensor IDs.
+- Printer-reported drying blocker alerts (`drying_blocked`) in the **Start Filament Drying** dialog and live Home Assistant `ServiceValidationError` messages on `ha-bambulab` 3.0.2+, plus automatic **Drying** status detection when the printer reports `drying_in_progress`.
+
+### Changed
+- Raised the Bambu AMS 3H filament drying ceiling from 65 C to 85 C to match Bambu Studio and `ha-bambulab` 3.0.2+.
+
+### Fixed
+- Multi-color prints on Bambu Lab H3C (AMS 3H) and P3C (AMS 3P) now settle to the slicer's exact per-tray weight split on `ha-bambulab` 3.0.0+ instead of estimating by active tray progress (#119, contributed by @olli4711).
+- Fixed pre-release version comparison in the embedded Home Assistant entrypoint so users who installed a Marketplace beta (such as `3.0.2-beta5`) upgrade cleanly once the matching stable integration (`3.0.2`) is bundled in the Docker image, while still never downgrading newer betas.
+- Hardened Home Assistant WebSocket error classification on premature closes and HTTP 401/403 upgrades, guarded Settings printer mutations and polling against stale overwrites, and ensured opening a tray assignment dialog focuses the spool search input rather than the **Re-read RFID** button.
+
 ## [2.3.4] - 2026-12-13
 
 ### Fixed
