@@ -24,6 +24,8 @@ Works with **Bambu Lab** (X1C, P1S, P2S, A1, H2D, H2C, X2D, H3C, P3C with AMS, A
 - **Quick scale weigh-in & AMS estimates**: Enter a spool's gross scale weight inside the tray dialog (`Weigh`) to sync its remaining weight in Spoolman without leaving the dashboard, or apply a one-click Bambu AMS weight estimate (`Use AMS est.`) on RFID spools when your printer reports `remaining_weight_g`.
 - **Bambu RFID auto-match**: Remembers each Bambu spool serial (`tray_uuid`) without stealing or overwriting existing serials, auto-assigns spools on future swaps, and supports disabling automatic learning in Settings.
 - **Bambu AMS and Creality CFS write-back (opt-in)**: Push third-party spool material, color, and nozzle temperatures back to non-RFID Bambu slots (`bambu_lab.set_filament`, with a live searchable profile picker from `bambu_lab.get_filament_data`) or Creality CFS slots (`ha_creality_ws.set_cfs_material`, requires `ha_creality_ws` 0.9.9+, experimental).
+- **Home Assistant tray spool sensors (opt-in)**: Publish one `sensor.spoolmansync_*` entity per printer tray to Home Assistant via its REST API with remaining weight in grams and filament details (material, vendor, color, remaining %, spool ID, location, last dried), ready for HA dashboards and `ha-bambulab`'s AMS Card (`Custom Remaining Sensor`).
+- **Per-printer auto-clear & empty-tray debounce**: Disable automatic empty-tray clearing globally or per printer (while keeping Bambu RFID auto-matching active), or add a server-side empty-tray debounce (up to 5 minutes) to ignore brief filament-loading flickers.
 - **Multi-unit and localized HA**: Supports multiple AMS/CFS units per printer and non-English Home Assistant installs (German, Dutch, Spanish, Italian, French, and more).
 
 ### Usage Tracking, Safety, and Moisture
@@ -169,7 +171,7 @@ Yes. It reads printer data from `ha-bambulab` or `ha_creality_ws`. If you do not
 Yes. Filament from any brand works via click-to-assign, QR codes, or NFC tags. Only Bambu Lab RFID spools auto-match by serial.
 
 **How accurate is filament usage tracking?**
-Finished Bambu Lab prints settle to the exact slicer per-tray weight (including purge and prime tower; on AMS 3H and AMS 3P, the slicer total is split by which tray fed). Cancelled prints use print progress. Creality prints use the printer's reported extruded length.
+Finished Bambu Lab prints settle to the exact slicer per-tray weight (including purge, prime tower, and AMS 3H/3P trays on `ha-bambulab` 3.0.0+; older versions split rack AMS totals by which tray fed). Cancelled prints use print progress. Creality prints use the printer's reported extruded length.
 
 **Do I need to edit YAML?**
 No for add-on and embedded modes. External mode requires pasting generated YAML once for tray-change automations. Usage tracking needs no YAML in any mode.
