@@ -19,14 +19,23 @@ function printerEntities(object: string, device: string, suffix = '') {
   }));
 }
 
-async function discover(entities: ReturnType<typeof printerEntities>) {
+async function discover(
+  entities: ReturnType<typeof printerEntities>,
+  stateOverrides: Record<string, { state: string; attributes?: Record<string, unknown> }> = {},
+) {
   const ha = new HomeAssistantClient('http://ha.local:8123', 'token');
   const devices = [...new Set(entities.map(e => e.device_id))].map(id => ({
     id, identifiers: [], via_device_id: null, manufacturer: 'Creality', model: 'K1C', name: 'K1C', name_by_user: null,
   }));
   Object.assign(ha, {
     getEntityAndDeviceRegistry: async () => ({ entities, devices }),
-    getStates: async () => entities.map(e => ({ entity_id: e.entity_id, state: 'idle', attributes: {}, last_changed: '', last_updated: '' })),
+    getStates: async () => entities.map(e => ({
+      entity_id: e.entity_id,
+      state: stateOverrides[e.entity_id]?.state ?? 'idle',
+      attributes: stateOverrides[e.entity_id]?.attributes ?? {},
+      last_changed: '',
+      last_updated: '',
+    })),
   });
   return ha.discoverPrinters();
 }
@@ -39,5 +48,27 @@ describe('Creality discovery', () => {
     expect(second.used_material_entity).toBe('sensor.k1c_used_material_length_2');
     expect(second.print_progress_entity).toBe('sensor.k1c_print_progress_2');
     expect(second.ams_units[0].trays.map(t => t.entity_id)).toEqual(['sensor.k1c_cfs_box_1_slot_1_filament_2']);
+  });
+
+  it('prefers a live empty CFS slot (_2 with state unknown and attributes.state 0) over a stale unavailable duplicate (#123)', async () => {
+    const base = printerEntities('k2', 'dev1');
+    const duplicateLiveEmptySlot = {
+      entity_id: 'sensor.k2_cfs_box_1_slot_1_filament_2',
+      platform: 'ha_creality_ws',
+      device_id: 'dev1',
+      translation_key: null,
+      translation_placeholders: null,
+      disabled_by: null,
+      unique_id: 'dev1-slot1-v2',
+    };
+    const printers = await discover([...base, duplicateLiveEmptySlot], {
+      'sensor.k2_cfs_box_1_slot_1_filament': { state: 'unavailable', attributes: {} },
+      'sensor.k2_cfs_box_1_slot_1_filament_2': {
+        state: 'unknown',
+        attributes: { state: 0, vendor: '', type: '', name: '', rfid: '', color_hex: '', spool_key: null, box_id: 1, slot_id: 0 },
+      },
+    });
+    expect(printers).toHaveLength(1);
+    expect(printers[0].ams_units[0].trays.map(t => t.entity_id)).toEqual(['sensor.k2_cfs_box_1_slot_1_filament_2']);
   });
 });

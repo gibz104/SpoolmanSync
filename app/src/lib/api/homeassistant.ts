@@ -9,7 +9,7 @@
 
 import prisma from '@/lib/db';
 import WebSocket from 'ws';
-import { normalizeCrealityColorHex } from '@/lib/creality';
+import { normalizeCrealityColorHex, isCrealityEmptySlot } from '@/lib/creality';
 import { isNetworkError } from '@/lib/network-error';
 import { pathSegment } from '@/lib/url-safety';
 import { isValidTrayUuid } from '@/lib/webhook-helpers';
@@ -2406,8 +2406,10 @@ function pickBestEntity(
   return candidates.reduce((best, current) => {
     const bestState = stateMap.get(best.entity_id);
     const currentState = stateMap.get(current.entity_id);
-    const bestAvailable = bestState && bestState.state !== 'unavailable' && bestState.state !== 'unknown';
-    const currentAvailable = currentState && currentState.state !== 'unavailable' && currentState.state !== 'unknown';
+    const isLiveState = (st: HAState | undefined) =>
+      Boolean(st && st.state !== 'unavailable' && (st.state !== 'unknown' || isCrealityEmptySlot(st)));
+    const bestAvailable = isLiveState(bestState);
+    const currentAvailable = isLiveState(currentState);
 
     if (currentAvailable && !bestAvailable) return current;
     if (bestAvailable && !currentAvailable) return best;

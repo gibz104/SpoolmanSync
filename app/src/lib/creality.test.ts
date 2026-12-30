@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { normalizeCrealityColorHex, trayCarriesSpoolSerial } from './creality';
+import { normalizeCrealityColorHex, trayCarriesSpoolSerial, isCrealityEmptySlot } from './creality';
 
 /**
  * Creality encodes colour as `#0rrggbb` — seven hex chars, RGB in the LAST six.
@@ -63,5 +63,71 @@ describe('trayCarriesSpoolSerial', () => {
     expect(trayCarriesSpoolSerial(null)).toBe(true);
     expect(trayCarriesSpoolSerial('')).toBe(true);
     expect(trayCarriesSpoolSerial('some_other_integration')).toBe(true);
+  });
+});
+
+/**
+ * ha_creality_ws reports a live empty CFS slot as HA state "unknown" (because
+ * format_filament_label returns None) alongside attributes.state = 0 and blank
+ * metadata. Offline/zeroed slots report {} attributes or "unavailable".
+ */
+describe('isCrealityEmptySlot (#123)', () => {
+  it('recognizes a live empty CFS slot with state unknown and attributes.state 0', () => {
+    expect(isCrealityEmptySlot({
+      state: 'unknown',
+      attributes: {
+        state: 0,
+        vendor: '',
+        type: '',
+        name: '',
+        rfid: '',
+        color_hex: '',
+        spool_key: null,
+        box_id: 1,
+        slot_id: 0,
+      },
+    })).toBe(true);
+
+    // Stringified "0" or explicit "Empty" name also accepted when slot state is 0.
+    expect(isCrealityEmptySlot({
+      state: 'unknown',
+      attributes: { state: '0', vendor: '', type: '', name: 'Empty' },
+    })).toBe(true);
+  });
+
+  it('rejects offline, zeroed, unavailable, and loaded slots', () => {
+    expect(isCrealityEmptySlot(null)).toBe(false);
+    expect(isCrealityEmptySlot(undefined)).toBe(false);
+    // Offline/zeroed printer: ha_creality_ws returns {} attributes
+    expect(isCrealityEmptySlot({ state: 'unknown', attributes: {} })).toBe(false);
+    // Unavailable entity must never be treated as empty
+    expect(isCrealityEmptySlot({
+      state: 'unavailable',
+      attributes: { state: 0, vendor: '', type: '', name: '' },
+    })).toBe(false);
+    // Loaded spool
+    expect(isCrealityEmptySlot({
+      state: 'Creality Hyper PLA',
+      attributes: { state: 1, vendor: 'Creality', type: 'PLA', name: 'Hyper PLA' },
+    })).toBe(false);
+    // Generic loaded spool with blank name
+    expect(isCrealityEmptySlot({
+      state: 'PLA',
+      attributes: { state: 1, vendor: '', type: 'PLA', name: '' },
+    })).toBe(false);
+    // Metadata still populated even if state is 0
+    expect(isCrealityEmptySlot({
+      state: 'unknown',
+      attributes: { state: 0, vendor: '', type: 'PLA', name: '' },
+    })).toBe(false);
+    expect(isCrealityEmptySlot({
+      state: 'unknown',
+      attributes: { state: 0, vendor: 'Creality', type: '', name: '' },
+    })).toBe(false);
+    // Boolean false is not slot state 0
+    expect(isCrealityEmptySlot({
+      state: 'unknown',
+      attributes: { state: false, vendor: '', type: '', name: '' },
+    })).toBe(false);
   });
 });

@@ -4,6 +4,7 @@
  */
 import { normalizeTag } from '@/lib/api/spoolman';
 import { baseMaterialToken } from '@/lib/material';
+import { isCrealityEmptySlot } from '@/lib/creality';
 
 /** Returns true if tray_uuid is a real spool identifier (not empty, unknown, or all zeros). */
 export function isValidTrayUuid(tray_uuid: string | undefined | null): boolean {
@@ -86,16 +87,73 @@ export function filamentWeight(lengthCm: number, filament?: { density?: number; 
  *    actually unassigning.
  *  - 'present': filament is loaded.
  */
-export function classifyTrayState(name: string | null | undefined): 'transient' | 'unidentified' | 'empty' | 'present' {
-  const nameLower = (name ?? '').toString().toLowerCase();
+export function classifyTrayState(
+  name: string | null | undefined,
+  material?: string | null,
+): 'transient' | 'unidentified' | 'empty' | 'present' {
+  const trimmedName = (name ?? '').toString().trim();
+  const nameLower = trimmedName.toLowerCase();
   if (name === undefined || name === null || nameLower === 'unavailable' || nameLower === 'unknown') {
     return 'transient';
   }
-  if (name === '?') return 'unidentified';
-  if (nameLower === 'empty' || name === '') {
+  if (trimmedName === '?') return 'unidentified';
+  if (nameLower === 'empty') {
+    return 'empty';
+  }
+  if (nameLower === '') {
+    // Creality generic/hand-configured slots can have blank `name` while `type`
+    // (sent as `material`) is populated; treat that as occupied rather than empty.
+    const matLower = (material ?? '').toString().trim().toLowerCase();
+    if (matLower && matLower !== 'empty' && matLower !== 'unknown' && matLower !== 'unavailable') {
+      return 'present';
+    }
     return 'empty';
   }
   return 'present';
+}
+
+/**
+ * Confirm whether a live Home Assistant tray state object is genuinely empty
+ * (defense-in-depth re-check before auto-unassigning a spool).
+ *
+ * Never returns true for `"unavailable"` or missing states. For Creality
+ * (`ha_creality_ws`), an empty CFS or external slot has HA state `"unknown"`
+ * alongside live slot attributes (`state: 0`, blank `name`/`type`/`vendor`),
+ * whereas an offline/zeroed printer returns `{}` attributes (issue #123).
+ * For Bambu Lab, `"unknown"` remains transient and is never treated as empty.
+ */
+export function isLiveTrayEmpty(
+  live: { state?: unknown; attributes?: Record<string, unknown> } | null | undefined,
+  platform?: string | null,
+): boolean {
+  if (!live) return false;
+  const attrs = live.attributes ?? {};
+  const liveState = (live.state ?? '').toString().trim().toLowerCase();
+  if (!liveState || liveState === 'unavailable') return false;
+
+  if (platform === 'ha_creality_ws') {
+    if (attrs.state !== undefined && attrs.state !== null) {
+      return isCrealityEmptySlot(live);
+    }
+    if (liveState === 'unknown') return false;
+    const rawName = (attrs.name ?? '').toString().trim();
+    const nameEmpty = rawName === '' || rawName.toLowerCase() === 'empty';
+    const typeEmpty = (attrs.type ?? '').toString().trim() === '';
+    const vendorEmpty = (attrs.vendor ?? '').toString().trim() === '';
+    return nameEmpty && typeEmpty && vendorEmpty;
+  }
+
+  if (liveState === 'unknown') {
+    // If entity registry lookup temporarily failed (platform unknown), still
+    // recognize a live empty Creality CFS slot by its Creality-specific keys.
+    if (!platform && ('box_id' in attrs || 'slot_id' in attrs || 'rfid' in attrs || 'spool_key' in attrs)) {
+      return isCrealityEmptySlot(live);
+    }
+    return false;
+  }
+
+  const liveName = (attrs.name ?? '').toString().trim().toLowerCase();
+  return liveName === 'empty' || liveName === '';
 }
 
 /**

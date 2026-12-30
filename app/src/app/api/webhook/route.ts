@@ -15,7 +15,7 @@ import {
   tokensMatch,
   WEBHOOK_TOKEN_HEADER,
 } from '@/lib/webhook-secret';
-import { isValidTrayUuid, classifyTrayState, isActivePrintState, isPhantomSerialReport } from '@/lib/webhook-helpers';
+import { isValidTrayUuid, classifyTrayState, isActivePrintState, isPhantomSerialReport, isLiveTrayEmpty } from '@/lib/webhook-helpers';
 import { processGlobal } from '@/lib/process-global';
 import { trayCarriesSpoolSerial } from '@/lib/creality';
 import { applyLocationSync } from '@/lib/spool-location';
@@ -199,7 +199,7 @@ export async function POST(request: NextRequest) {
       };
 
       // Classify the reported tray state (issue #65) — see classifyTrayState.
-      const trayState = classifyTrayState(name);
+      const trayState = classifyTrayState(name, material);
 
       if (trayState === 'transient' || trayState === 'unidentified') {
         cancelPendingForTray();
@@ -294,6 +294,7 @@ export async function POST(request: NextRequest) {
 
           const expectedSpoolId = assignedSpool.id;
           const capturedEntryId = trayInfo?.entryId;
+          const capturedPlatform = trayInfo?.platform;
           const capturedStatusIds = trayInfo?.printStatusEntityIds?.length
             ? trayInfo.printStatusEntityIds
             : (trayInfo?.printStatusEntityId ? [trayInfo.printStatusEntityId] : []);
@@ -337,13 +338,15 @@ export async function POST(request: NextRequest) {
 
                 // Re-resolve printer identity/status entities if they were unavailable when scheduled
                 let resolvedEntryId = capturedEntryId;
+                let resolvedPlatform = capturedPlatform;
                 let statusIds = capturedStatusIds;
                 let registryFailed = false;
-                if ((!resolvedEntryId && latestPrinters.length > 0) || statusIds.length === 0) {
+                if ((!resolvedEntryId && latestPrinters.length > 0) || !resolvedPlatform || statusIds.length === 0) {
                   try {
                     const liveReg = await liveHaClient.getTrayEntityRegistry();
                     const liveInfo = liveReg.get(tray_entity_id);
                     if (!resolvedEntryId && liveInfo?.entryId) resolvedEntryId = liveInfo.entryId;
+                    if (!resolvedPlatform && liveInfo?.platform) resolvedPlatform = liveInfo.platform;
                     if (statusIds.length === 0) {
                       statusIds = liveInfo?.printStatusEntityIds?.length
                         ? liveInfo.printStatusEntityIds
@@ -375,10 +378,8 @@ export async function POST(request: NextRequest) {
                 const live = await liveHaClient.getState(tray_entity_id);
                 if (!isCurrent()) return;
                 const liveName = (live?.attributes?.name ?? '').toString();
-                const liveNameLower = liveName.toLowerCase();
                 const liveState = (live?.state ?? '').toString().toLowerCase();
-                const stillEmpty = (liveNameLower === 'empty' || liveName === '')
-                  && liveState !== 'unavailable' && liveState !== 'unknown';
+                const stillEmpty = isLiveTrayEmpty(live, resolvedPlatform);
                 if (!stillEmpty) {
                   await createActivityLog({
                     type: 'tray_change_ignored',
@@ -510,10 +511,8 @@ export async function POST(request: NextRequest) {
           if (haClient) {
             const live = await haClient.getState(tray_entity_id);
             const liveName = (live?.attributes?.name ?? '').toString();
-            const liveNameLower = liveName.toLowerCase();
             const liveState = (live?.state ?? '').toString().toLowerCase();
-            const stillEmpty = (liveNameLower === 'empty' || liveName === '')
-              && liveState !== 'unavailable' && liveState !== 'unknown';
+            const stillEmpty = isLiveTrayEmpty(live, trayInfo?.platform);
             if (!stillEmpty) {
               await createActivityLog({
                 type: 'tray_change_ignored',

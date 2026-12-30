@@ -292,6 +292,42 @@ describe('generateHAConfig — tray_uuid is Bambu-only', () => {
   });
 });
 
+describe('generateHAConfig — Creality empty CFS slot detection (#123)', () => {
+  it('allows Creality live empty slots (state unknown + attributes.state == 0 + blank metadata) while blocking offline unknown', () => {
+    const { automationsYaml } = generateHAConfig([crealityPrinter()], 'http://hook');
+    const [automation] = parseYaml(automationsYaml) as Array<Automation & { conditions: Array<{ value_template: string }> }>;
+    const availabilityCond = automation.conditions[0].value_template;
+    const debounceCond = automation.conditions[1].value_template;
+
+    expect(availabilityCond).toContain("trigger.to_state.state == 'unknown'");
+    expect(availabilityCond).toContain("(trigger.to_state.attributes.get('state') | string) == '0'");
+    expect(availabilityCond).toContain("trigger.to_state.attributes.get('name')");
+    expect(availabilityCond).toContain("trigger.to_state.attributes.get('type')");
+    expect(availabilityCond).toContain("trigger.to_state.attributes.get('vendor')");
+
+    // Also catches transitions on generic slots whose name stays blank while type/state change.
+    expect(debounceCond).toContain("attributes.get('type', '')");
+    expect(debounceCond).toContain("attributes.get('state')");
+
+    // None attributes must render as empty string rather than literal "None".
+    expect(automation.variables?.name).toContain("default('', true)");
+    expect(automation.variables?.material).toContain("default('', true)");
+    expect(automation.variables?.color).toContain("default('', true)");
+    expect(automation.variables?.material_code).toContain("default('', true)");
+  });
+
+  it('keeps Bambu availability guard strict against unknown states', () => {
+    const { automationsYaml } = generateHAConfig([bambuPrinter()], 'http://hook');
+    const [automation] = parseYaml(automationsYaml) as Array<Automation & { conditions: Array<{ value_template: string }> }>;
+    const availabilityCond = automation.conditions[0].value_template;
+
+    expect(availabilityCond).toContain("trigger.to_state.state not in ['unavailable', 'unknown']");
+    expect(availabilityCond).not.toContain("trigger.to_state.state == 'unknown'");
+    expect(automation.variables?.tray_uuid).toContain("default('', true)");
+    expect(automation.variables?.name).toContain("default('', true)");
+  });
+});
+
 describe('mergeAutomations', () => {
   const ours = generateHAConfig([bambuPrinter()], 'http://hook').automationsYaml;
   const user = (id: string) => `- id: '${id}'\n  alias: ${id}\n  triggers: []\n  actions: []`;

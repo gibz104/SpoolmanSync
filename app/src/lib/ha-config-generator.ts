@@ -160,7 +160,29 @@ function trayChangeAutomation(prefix: string, brand: 'bambu_lab' | 'creality', t
 ${trayEntityIds.map(id => `        - ${id}`).join('\n')}
       trigger: state
   conditions:
-    # Only trigger if the entity is actually available
+${creality
+    ? `    # Only trigger if the entity is available, or is a live empty CFS slot
+    # (ha_creality_ws reports state "unknown" with attributes.state == 0 when empty,
+    # whereas offline/zeroed entities have empty attributes).
+    - condition: template
+      value_template: >-
+        {{ trigger.to_state is not none and (
+             trigger.to_state.state not in ['unavailable', 'unknown'] or
+             (trigger.to_state.state == 'unknown' and
+              (trigger.to_state.attributes.get('state') | string) == '0' and
+              (trigger.to_state.attributes.get('name') or '') | string | trim == '' and
+              (trigger.to_state.attributes.get('type') or '') | string | trim == '' and
+              (trigger.to_state.attributes.get('vendor') or '') | string | trim == '')
+           ) }}
+    # Debounce: only trigger if ${idAttribute}, name, type, or slot state actually changed
+    - condition: template
+      value_template: >-
+        {{ trigger.from_state is none or trigger.to_state is none or
+           trigger.to_state.attributes.get('${idAttribute}', '') != trigger.from_state.attributes.get('${idAttribute}', '') or
+           trigger.to_state.attributes.get('name', '') != trigger.from_state.attributes.get('name', '') or
+           trigger.to_state.attributes.get('type', '') != trigger.from_state.attributes.get('type', '') or
+           trigger.to_state.attributes.get('state') != trigger.from_state.attributes.get('state') }}`
+    : `    # Only trigger if the entity is actually available
     - condition: template
       value_template: "{{ trigger.to_state is not none and trigger.to_state.state not in ['unavailable', 'unknown'] }}"
     # Debounce: only trigger if ${idAttribute} or name actually changed between old and new state
@@ -168,16 +190,16 @@ ${trayEntityIds.map(id => `        - ${id}`).join('\n')}
       value_template: >-
         {{ trigger.from_state is none or trigger.to_state is none or
            trigger.to_state.attributes.get('${idAttribute}', '') != trigger.from_state.attributes.get('${idAttribute}', '') or
-           trigger.to_state.attributes.get('name', '') != trigger.from_state.attributes.get('name', '') }}
+           trigger.to_state.attributes.get('name', '') != trigger.from_state.attributes.get('name', '') }}`}
   variables:
     tray_entity_id: "{{ trigger.entity_id }}"
 ${creality
     ? `    # Material-type code, logged for diagnostics only, never a spool serial.
-    material_code: "{{ state_attr(trigger.entity_id, 'rfid') | default('') }}"`
-    : `    tray_uuid: "{{ state_attr(trigger.entity_id, 'tray_uuid') | default('') }}"`}
-    name: "{{ state_attr(trigger.entity_id, 'name') | default('') }}"
-    material: "{{ state_attr(trigger.entity_id, 'type') | default('') }}"
-    color: "{{ state_attr(trigger.entity_id, '${creality ? 'color_hex' : 'color'}') | default('') }}"
+    material_code: "{{ state_attr(trigger.entity_id, 'rfid') | default('', true) }}"`
+    : `    tray_uuid: "{{ state_attr(trigger.entity_id, 'tray_uuid') | default('', true) }}"`}
+    name: "{{ state_attr(trigger.entity_id, 'name') | default('', true) }}"
+    material: "{{ state_attr(trigger.entity_id, 'type') | default('', true) }}"
+    color: "{{ state_attr(trigger.entity_id, '${creality ? 'color_hex' : 'color'}') | default('', true) }}"
   actions:
     - action: system_log.write
       data:

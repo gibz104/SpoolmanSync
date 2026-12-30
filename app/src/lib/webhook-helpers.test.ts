@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { classifyTrayState, filamentWeight, isValidTrayUuid, isActivePrintState, isPhantomSerialReport, MATERIAL_DENSITY } from './webhook-helpers';
+import { classifyTrayState, filamentWeight, isValidTrayUuid, isActivePrintState, isPhantomSerialReport, isLiveTrayEmpty, MATERIAL_DENSITY } from './webhook-helpers';
 
 describe('classifyTrayState (issue #65 — never clear on transient states)', () => {
   it('treats unavailable/unknown/missing as transient (must NOT clear assignment)', () => {
@@ -20,6 +20,12 @@ describe('classifyTrayState (issue #65 — never clear on transient states)', ()
     expect(classifyTrayState('Empty')).toBe('empty');
     expect(classifyTrayState('empty')).toBe('empty');
     expect(classifyTrayState('')).toBe('empty'); // Creality empty slot
+    expect(classifyTrayState('', '')).toBe('empty');
+  });
+
+  it('treats a blank name with a real material as present (Creality generic slot)', () => {
+    expect(classifyTrayState('', 'PLA')).toBe('present');
+    expect(classifyTrayState('Empty', 'PLA')).toBe('empty');
   });
 
   it('treats a real filament name as present', () => {
@@ -140,5 +146,41 @@ describe('isPhantomSerialReport', () => {
     expect(isPhantomSerialReport(UUID, null)).toBe(false);
     expect(isPhantomSerialReport(UUID, {})).toBe(false);
     expect(isPhantomSerialReport(UUID, { attributes: { tray_uuid: '' } })).toBe(false);
+  });
+});
+
+describe('isLiveTrayEmpty (#123)', () => {
+  const crealityEmpty = {
+    state: 'unknown',
+    attributes: { state: 0, vendor: '', type: '', name: '', rfid: '', color_hex: '', spool_key: null, box_id: 1, slot_id: 0 },
+  };
+
+  it('accepts live empty Creality CFS slot (state unknown + attributes.state 0) and rejects offline/loaded', () => {
+    expect(isLiveTrayEmpty(crealityEmpty, 'ha_creality_ws')).toBe(true);
+    // Offline/zeroed printer returns empty attributes
+    expect(isLiveTrayEmpty({ state: 'unknown', attributes: {} }, 'ha_creality_ws')).toBe(false);
+    // Unavailable is never empty
+    expect(isLiveTrayEmpty({ state: 'unavailable', attributes: { state: 0, name: '', type: '', vendor: '' } }, 'ha_creality_ws')).toBe(false);
+    // Loaded spool
+    expect(isLiveTrayEmpty({ state: 'Creality Hyper PLA', attributes: { state: 1, name: 'Hyper PLA', type: 'PLA', vendor: 'Creality' } }, 'ha_creality_ws')).toBe(false);
+    // Generic loaded spool with blank name
+    expect(isLiveTrayEmpty({ state: 'PLA', attributes: { state: 1, name: '', type: 'PLA', vendor: '' } }, 'ha_creality_ws')).toBe(false);
+    // Legacy/custom Creality state without attributes.state: literal Empty still works, unknown stays rejected
+    expect(isLiveTrayEmpty({ state: 'Empty', attributes: { name: '', type: '', vendor: '' } }, 'ha_creality_ws')).toBe(true);
+    expect(isLiveTrayEmpty({ state: 'unknown', attributes: { name: '', type: '', vendor: '' } }, 'ha_creality_ws')).toBe(false);
+  });
+
+  it('keeps Bambu Lab strict: Empty is empty, unknown and unavailable are never empty', () => {
+    expect(isLiveTrayEmpty({ state: 'Empty', attributes: { name: 'Empty' } }, 'bambu_lab')).toBe(true);
+    expect(isLiveTrayEmpty({ state: 'unknown', attributes: { name: '' } }, 'bambu_lab')).toBe(false);
+    expect(isLiveTrayEmpty({ state: 'unknown', attributes: { state: 0, name: '', type: '', vendor: '' } }, 'bambu_lab')).toBe(false);
+    expect(isLiveTrayEmpty({ state: 'unavailable', attributes: { name: 'Empty' } }, 'bambu_lab')).toBe(false);
+    expect(isLiveTrayEmpty({ state: 'PLA', attributes: { name: 'Bambu PLA Basic' } }, 'bambu_lab')).toBe(false);
+  });
+
+  it('falls back to Creality-specific attribute keys when entity registry platform is temporarily unknown', () => {
+    expect(isLiveTrayEmpty(crealityEmpty, undefined)).toBe(true);
+    expect(isLiveTrayEmpty({ state: 'unknown', attributes: { name: '' } }, undefined)).toBe(false);
+    expect(isLiveTrayEmpty({ state: 'unknown', attributes: {} }, undefined)).toBe(false);
   });
 });

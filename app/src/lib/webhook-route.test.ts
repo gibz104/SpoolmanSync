@@ -1408,3 +1408,206 @@ describe('Per-printer auto-clear opt-out and empty-tray debounce (#118)', () => 
     expect(spools[0].extra.active_tray).toBe(JSON.stringify(X1C_UNIQUE));
   });
 });
+
+describe('Creality K2 CFS auto-clear when empty slot reports HA state unknown (#123)', () => {
+  const K2_TRAY = 'sensor.k2_cfs_box_1_slot_1_filament';
+  const K2_UNIQUE = 'k2_serial_cfs_box_1_slot_1_filament';
+  const K2_STATUS = 'sensor.k2_print_status';
+
+  const LIVE_EMPTY_CFS_STATE = {
+    entity_id: K2_TRAY,
+    state: 'unknown',
+    attributes: {
+      state: 0,
+      vendor: '',
+      type: '',
+      name: '',
+      rfid: '',
+      color_hex: '',
+      spool_key: null,
+      box_id: 1,
+      slot_id: 0,
+    },
+  };
+
+  afterEach(() => {
+    clearAllPendingEmptyClears();
+    vi.useRealTimers();
+  });
+
+  function installCrealityHa(
+    liveStates: Record<string, { state: string; attributes: Record<string, unknown> }>,
+  ) {
+    fromConnection.mockResolvedValue({
+      getTrayEntityRegistry: async () => new Map([
+        [K2_TRAY, {
+          uniqueId: K2_UNIQUE,
+          platform: 'ha_creality_ws',
+          entryId: 'entry_k2',
+          printStatusEntityId: K2_STATUS,
+          printStatusEntityIds: [K2_STATUS],
+        }],
+      ]),
+      getEntityIdToUniqueIdMap: async () => new Map([[K2_TRAY, K2_UNIQUE]]),
+      getState: async (entityId: string) => liveStates[entityId] ?? { state: 'idle', attributes: {} },
+      discoverPrinters: async () => [],
+    });
+  }
+
+  it('auto-clears immediately (debounce=0) when live Creality CFS slot has state unknown and attributes.state 0', async () => {
+    const k2Spool = makeSpool(301, { active_tray: JSON.stringify(K2_UNIQUE) });
+    const { spools } = installSpoolman([k2Spool]);
+    installCrealityHa({
+      [K2_TRAY]: LIVE_EMPTY_CFS_STATE,
+      [K2_STATUS]: { state: 'idle', attributes: {} },
+    });
+
+    const events: SpoolUpdateEvent[] = [];
+    const unsub = spoolEvents.on(SPOOL_UPDATED, (e) => events.push(e as SpoolUpdateEvent));
+    try {
+      const res = await webhookPost(makeWebhookReq({
+        event: 'tray_change',
+        tray_entity_id: K2_TRAY,
+        tray_uuid: '',
+        name: '',
+        material: '',
+        color: '',
+        current_print_state: 'idle',
+      }));
+      expect(res.status).toBe(200);
+      expect(await res.json()).toMatchObject({ status: 'success', action: 'unassigned', spoolId: 301 });
+      expect(spools[0].extra.active_tray).toBeUndefined();
+      expect(events.some((e) => e.type === 'unassign' && e.spoolId === 301)).toBe(true);
+    } finally {
+      unsub();
+    }
+  });
+
+  it('preserves assignment when Creality printer is offline (state unknown with empty attributes) or unavailable', async () => {
+    const k2Spool = makeSpool(302, { active_tray: JSON.stringify(K2_UNIQUE) });
+    const { spools } = installSpoolman([k2Spool]);
+
+    // Case 1: offline/zeroed printer returns {} attributes
+    installCrealityHa({
+      [K2_TRAY]: { state: 'unknown', attributes: {} },
+      [K2_STATUS]: { state: 'idle', attributes: {} },
+    });
+    const offlineRes = await webhookPost(makeWebhookReq({
+      event: 'tray_change',
+      tray_entity_id: K2_TRAY,
+      tray_uuid: '',
+      name: '',
+      material: '',
+      color: '',
+      current_print_state: 'idle',
+    }));
+    expect(offlineRes.status).toBe(200);
+    expect(await offlineRes.json()).toMatchObject({ status: 'ignored', reason: 'tray_no_longer_empty' });
+    expect(spools[0].extra.active_tray).toBe(JSON.stringify(K2_UNIQUE));
+
+    // Case 2: entity unavailable even with stale attributes.state === 0
+    installCrealityHa({
+      [K2_TRAY]: { state: 'unavailable', attributes: { state: 0, name: '', type: '', vendor: '' } },
+      [K2_STATUS]: { state: 'idle', attributes: {} },
+    });
+    const unavailRes = await webhookPost(makeWebhookReq({
+      event: 'tray_change',
+      tray_entity_id: K2_TRAY,
+      tray_uuid: '',
+      name: '',
+      material: '',
+      color: '',
+      current_print_state: 'idle',
+    }));
+    expect(unavailRes.status).toBe(200);
+    expect(await unavailRes.json()).toMatchObject({ status: 'ignored', reason: 'tray_no_longer_empty' });
+    expect(spools[0].extra.active_tray).toBe(JSON.stringify(K2_UNIQUE));
+  });
+
+  it('auto-clears after debounce when Creality CFS slot stays live-empty, and preserves assignment if printer goes offline during debounce', async () => {
+    vi.useFakeTimers();
+    await prisma.settings.create({
+      data: { key: EMPTY_TRAY_DEBOUNCE_KEY, value: '5' },
+    });
+
+    const k2Spool = makeSpool(303, { active_tray: JSON.stringify(K2_UNIQUE) });
+    const { spools } = installSpoolman([k2Spool]);
+    const liveStates: Record<string, { state: string; attributes: Record<string, unknown> }> = {
+      [K2_TRAY]: LIVE_EMPTY_CFS_STATE,
+      [K2_STATUS]: { state: 'idle', attributes: {} },
+    };
+    installCrealityHa(liveStates);
+
+    // Case 1: printer goes offline during debounce -> attributes become {} -> assignment kept
+    const first = await webhookPost(makeWebhookReq({
+      event: 'tray_change',
+      tray_entity_id: K2_TRAY,
+      tray_uuid: '',
+      name: '',
+      material: '',
+      color: '',
+      current_print_state: 'idle',
+    }));
+    expect(first.status).toBe(200);
+    expect(await first.json()).toMatchObject({ status: 'pending', action: 'debounce_scheduled', spoolId: 303 });
+    liveStates[K2_TRAY] = { state: 'unknown', attributes: {} };
+    await vi.advanceTimersByTimeAsync(5_500);
+    expect(spools[0].extra.active_tray).toBe(JSON.stringify(K2_UNIQUE));
+
+    // Case 2: slot stays live-empty (state unknown + attributes.state 0) -> unassigned after debounce
+    liveStates[K2_TRAY] = LIVE_EMPTY_CFS_STATE;
+    const second = await webhookPost(makeWebhookReq({
+      event: 'tray_change',
+      tray_entity_id: K2_TRAY,
+      tray_uuid: '',
+      name: '',
+      material: '',
+      color: '',
+      current_print_state: 'idle',
+    }));
+    expect(second.status).toBe(200);
+    await vi.advanceTimersByTimeAsync(5_500);
+    expect(spools[0].extra.active_tray).toBeUndefined();
+  });
+
+  it('cancels a pending Creality debounce immediately when a generic filament (blank name, non-empty material) is loaded', async () => {
+    vi.useFakeTimers();
+    await prisma.settings.create({
+      data: { key: EMPTY_TRAY_DEBOUNCE_KEY, value: '10' },
+    });
+
+    const k2Spool = makeSpool(304, { active_tray: JSON.stringify(K2_UNIQUE) });
+    const { spools } = installSpoolman([k2Spool]);
+    installCrealityHa({
+      [K2_TRAY]: LIVE_EMPTY_CFS_STATE,
+      [K2_STATUS]: { state: 'idle', attributes: {} },
+    });
+
+    await webhookPost(makeWebhookReq({
+      event: 'tray_change',
+      tray_entity_id: K2_TRAY,
+      tray_uuid: '',
+      name: '',
+      material: '',
+      color: '',
+      current_print_state: 'idle',
+    }));
+    expect(getPendingEmptyClearCount()).toBe(1);
+
+    // Generic filament inserted: blank name, type="PLA"
+    const occupied = await webhookPost(makeWebhookReq({
+      event: 'tray_change',
+      tray_entity_id: K2_TRAY,
+      tray_uuid: '',
+      name: '',
+      material: 'PLA',
+      color: '#0ffffff',
+      current_print_state: 'idle',
+    }));
+    expect(occupied.status).toBe(200);
+    expect(getPendingEmptyClearCount()).toBe(0);
+
+    await vi.advanceTimersByTimeAsync(11_000);
+    expect(spools[0].extra.active_tray).toBe(JSON.stringify(K2_UNIQUE));
+  });
+});

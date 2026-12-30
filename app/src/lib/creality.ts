@@ -71,3 +71,35 @@ export function normalizeCrealityColorHex(raw: unknown): string | undefined {
 
   return undefined;
 }
+
+/**
+ * Returns true when a Home Assistant state object represents a live, physically
+ * empty Creality CFS (or CFS external) slot from `ha_creality_ws`.
+ *
+ * `ha_creality_ws` returns Python `None` as `native_value` when a slot has no
+ * filament (`format_filament_label` returns `None`), which Home Assistant
+ * surfaces as entity state `"unknown"`, while still populating
+ * `extra_state_attributes` with `state: 0` and blank `name`/`type`/`vendor`.
+ * When the printer is offline or zeroed (`_should_zero()`), `ha_creality_ws`
+ * returns `{}` for `extra_state_attributes` (so `attributes.state` is absent)
+ * or marks the entity `"unavailable"`.
+ */
+export function isCrealityEmptySlot(
+  live: { state?: unknown; attributes?: Record<string, unknown> } | null | undefined,
+): boolean {
+  if (!live) return false;
+  const liveState = (live.state ?? '').toString().trim().toLowerCase();
+  if (!liveState || liveState === 'unavailable') return false;
+
+  const attrs = live.attributes;
+  if (!attrs || typeof attrs !== 'object') return false;
+
+  const slotState = attrs.state;
+  if (slotState !== 0 && slotState !== '0') return false;
+
+  const rawName = (attrs.name ?? '').toString().trim();
+  const nameEmpty = rawName === '' || rawName.toLowerCase() === 'empty';
+  const typeEmpty = (attrs.type ?? '').toString().trim() === '';
+  const vendorEmpty = (attrs.vendor ?? '').toString().trim() === '';
+  return nameEmpty && typeEmpty && vendorEmpty;
+}
