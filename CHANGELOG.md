@@ -5,6 +5,12 @@ All notable changes to SpoolmanSync will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.4.2] - 2026-12-30
+
+### Security
+- Updated runtime dependency `ws` from `8.23.0` to `8.23.4` to address four high-severity denial-of-service vulnerabilities (`GHSA-8862-65x6-997w` / `CVE-2026-162250`, `GHSA-25qv-j4h4-x525` / `CVE-2026-162251`, `GHSA-w7p6-25gg-jppr` / `CVE-2026-162252`, and `GHSA-rx28-c24h-x234` / `CVE-2026-162253`) (#125).
+- Updated development dependency `js-yaml` from `4.3.2` to `4.3.3` to address `GHSA-2xrw-5p2q-h55j` (`CVE-2026-162278`) (#126).
+
 ## [2.4.1] - 2026-12-30
 
 > Upgrade note: Creality CFS users should re-run **Auto-configure** in Settings (embedded/add-on) or update their generated automation YAML (external) so Home Assistant picks up the updated Creality tray-change automation.
