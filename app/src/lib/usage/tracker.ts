@@ -27,7 +27,7 @@ import { processGlobal } from '@/lib/process-global';
 import { isValidTrayUuid } from '@/lib/webhook-helpers';
 import { EntitySubscription, type EntityMap } from './entities';
 import { watchFor, watchedEntities, type PrinterWatch } from './printers';
-import { ABANDON_AFTER_MS, advance, missedPrint, plateMark, sameJob, type Ended, type Job, type Outcome, type PreviousPrint, type SessionState } from './session';
+import { ABANDON_AFTER_MS, advance, matchesJob, missedPrint, plateMark, type ConfirmedPlate, type Ended, type Job, type Outcome, type PreviousPrint, type SessionState } from './session';
 import { assignedSpools, markInterruptedWrites, settle, type SettleResult } from './ledger';
 import { removeLegacyEntities } from './legacy-cleanup';
 
@@ -106,7 +106,7 @@ interface Open {
  */
 const milestones = (s: SessionState) =>
   JSON.stringify([
-    s.runningSince, s.plate, s.job, s.resumedFrom, s.printingFrom,
+    s.runningSince, s.plate, s.job, s.jobNames, s.resumedFrom, s.printingFrom,
     s.restarted, s.lastJob, s.outage, s.dip, s.jump, s.skipped,
     s.lastTray, Object.keys(s.used).sort(),
   ]);
@@ -514,7 +514,7 @@ export class UsageTracker {
           && previous.outcome !== 'finished'
           && previous.outcome !== 'missed'
           && previous.progress >= RESUME_MIN_PCT
-          && sameJob(open.state.job, previous.job)
+          && matchesJob(open.state.job, open.state.jobNames, previous.job, previous.jobNames)
         );
         if (mayBeResume) return;
 
@@ -574,7 +574,8 @@ export class UsageTracker {
       },
     });
     if (ended.attention) await this.addAttention(id, [ended.attention]);
-    this.previous.set(watch.prefix, previousPrint(state, ended.outcome, this.deps.now()));
+    const prior = await this.previousFor(watch.prefix);
+    this.previous.set(watch.prefix, previousPrint(state, ended.outcome, this.deps.now(), prior?.confirmedPlate ?? null));
     if (this.deps.runoutClear) {
       const clear = this.deps.runoutClear;
       this.enqueueRunout(watch.prefix, 'Runout clear', () => clear(watch.prefix));
@@ -592,7 +593,7 @@ export class UsageTracker {
     const row = await prisma.printSession.create({
       data: { printer: watch.prefix, name: job.name ?? job.file, startedAt: now, endedAt: now, outcome: 'missed', settled: true, state: JSON.stringify(state) },
     });
-    this.previous.set(watch.prefix, previousPrint(state, 'missed', now.getTime()));
+    this.previous.set(watch.prefix, previousPrint(state, 'missed', now.getTime(), null));
     await this.addAttention(row.id, ['This print finished while SpoolmanSync was not following the printer, so nothing was deducted for it; deduct it in Spoolman.']);
   }
 
@@ -793,8 +794,34 @@ export class UsageTracker {
 
   private async previousFor(prefix: string): Promise<PreviousPrint | null> {
     if (!this.previous.has(prefix)) {
-      const row = await prisma.printSession.findFirst({ where: { printer: prefix, endedAt: { not: null } }, orderBy: { endedAt: 'desc' } });
-      this.previous.set(prefix, row ? previousPrint(JSON.parse(row.state), row.outcome as Outcome | null, row.endedAt!.getTime()) : null);
+      const rows = await prisma.printSession.findMany({
+        where: { printer: prefix, endedAt: { not: null } },
+        orderBy: { endedAt: 'desc' },
+        take: 20,
+      });
+      if (rows.length === 0) {
+        this.previous.set(prefix, null);
+      } else {
+        // Replay oldest -> newest from the latest missed print or fresh plate
+        // so confirmedPlate and its job-name aliases match live in-memory state.
+        let start = rows.length - 1;
+        for (let i = 0; i < rows.length; i++) {
+          if (rows[i].outcome === 'missed') { start = i; break; }
+          const st: SessionState = JSON.parse(rows[i].state);
+          if (st.plate?.fresh) { start = i; break; }
+        }
+        let prev: PreviousPrint | null = null;
+        for (let i = start; i >= 0; i--) {
+          const r = rows[i];
+          prev = previousPrint(
+            JSON.parse(r.state),
+            r.outcome as Outcome | null,
+            r.endedAt!.getTime(),
+            prev?.confirmedPlate ?? null,
+          );
+        }
+        this.previous.set(prefix, prev);
+      }
     }
     return this.previous.get(prefix) ?? null;
   }
@@ -928,12 +955,51 @@ export async function recordAmsDryingFinished(
   return stamped;
 }
 
-function previousPrint(state: SessionState, outcome: Outcome | null, endedAt: number): PreviousPrint {
+function mergeJobNames(
+  existing: string[] | undefined,
+  job: Job,
+  added: string[] | undefined,
+): string[] | undefined {
+  const out: string[] = [];
+  for (const n of [...(existing ?? []), ...(added ?? []), ...(job.name ? [job.name] : [])]) {
+    if (!out.includes(n) && out.length < 4) out.push(n);
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function previousPrint(
+  state: SessionState,
+  outcome: Outcome | null,
+  endedAt: number,
+  priorConfirmedPlate: ConfirmedPlate | null = null,
+): PreviousPrint {
+  let confirmedPlate: ConfirmedPlate | null = null;
+  if (outcome === 'missed') {
+    confirmedPlate = null;
+  } else if (state.plate) {
+    confirmedPlate = {
+      job: state.job,
+      jobNames: state.plate.fresh
+        ? mergeJobNames(undefined, state.job, state.jobNames)
+        : mergeJobNames(priorConfirmedPlate?.jobNames, state.job, state.jobNames),
+      grams: state.plate.grams,
+      plate: plateMark(state.plate.grams, state.plate.trays),
+    };
+  } else {
+    confirmedPlate = priorConfirmedPlate;
+  }
   return {
     // One that ended while still preparing printed nothing to resume.
-    job: state.job, outcome, endedAt, progress: state.printingFrom === null ? 0 : state.progress, counter: state.counter,
+    job: state.job,
+    jobNames: state.jobNames,
+    outcome,
+    endedAt,
+    progress: state.printingFrom === null ? 0 : state.progress,
+    counter: state.counter,
     printingFrom: state.printingFrom ?? 0,
-    plateGrams: state.plate?.grams ?? null, plate: state.plate ? plateMark(state.plate.grams, state.plate.trays) : null,
+    plateGrams: state.plate?.grams ?? null,
+    plate: state.plate ? plateMark(state.plate.grams, state.plate.trays) : null,
+    confirmedPlate,
   };
 }
 

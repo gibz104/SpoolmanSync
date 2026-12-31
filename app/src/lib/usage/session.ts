@@ -42,12 +42,33 @@ export interface Plate {
   fresh: boolean;
 }
 
+/**
+ * The most recent plate confirmed by a print on this printer. Carried across
+ * intervening unweighed (`plate: null`) prints while Home Assistant's
+ * `print_weight` sensor may still display it, and cleared on a missed print.
+ */
+export interface ConfirmedPlate {
+  job: Job;
+  jobNames?: string[];
+  grams: number;
+  plate: string | null;
+}
+
 export interface SessionState {
   /** HA time the print started (ms). */
   startedAt: number;
   /** The tracker saw the print start, as opposed to finding it already under way. */
   sawStart?: boolean;
   job: Job;
+  /**
+   * Bambu: distinct non-empty job names written during this print
+   * (`lastChanged >= startedAt`). ha-bambulab 3.0+ switches MakerWorld prints'
+   * `subtask_name` between the printer's raw profile name (`instanceTitle`) and
+   * the cloud model title (`designTitle`), so keeping every name seen during
+   * the print lets a touchscreen reprint match even when its name differs from
+   * the final displayed title (#122).
+   */
+  jobNames?: string[];
   /** HA last_changed of the status as last observed. */
   statusAt: number;
   /** Bambu: HA time the print was first seen running; filament only counts from then. */
@@ -96,6 +117,8 @@ export interface SessionState {
 /** What the printer's previous print left behind. */
 export interface PreviousPrint {
   job: Job;
+  /** Bambu: distinct job names written during the previous print (#122). */
+  jobNames?: string[];
   outcome: Outcome | null;
   /** App time it ended (ms). */
   endedAt: number | null;
@@ -106,6 +129,8 @@ export interface PreviousPrint {
   plateGrams: number | null;
   /** Bambu: `plateMark` of its plate. */
   plate: string | null;
+  /** Last print that confirmed a plate weight, preserved across unweighed prints (#122). */
+  confirmedPlate?: ConfirmedPlate | null;
   counter: number | null;
 }
 
@@ -162,7 +187,36 @@ const NO_STATUS = new Set(['unavailable', 'unknown', 'offline', 'off', '']);
 
 const total = (used: Record<string, number>) => Object.values(used).reduce((a, b) => a + b, 0);
 
+const MAX_JOB_NAMES = 4;
+
 export const sameJob = (a: Job, b: Job) => (a.name !== null || a.file !== null) && a.name === b.name && a.file === b.file;
+
+function jobNameSet(job: Job, jobNames?: string[]): Set<string> {
+  const names = new Set<string>(jobNames ?? []);
+  if (job.name !== null) names.add(job.name);
+  return names;
+}
+
+/**
+ * Whether two prints describe the same job, allowing any `subtask_name` alias
+ * written during either print (e.g. MakerWorld `designTitle` vs `instanceTitle`
+ * on ha-bambulab 3.0+, #122) as long as `gcode_file` does not conflict.
+ */
+export function matchesJob(
+  aJob: Job,
+  aNames: string[] | undefined,
+  bJob: Job,
+  bNames: string[] | undefined,
+): boolean {
+  if (sameJob(aJob, bJob)) return true;
+  if (aJob.file !== bJob.file) return false;
+  const namesA = jobNameSet(aJob, aNames);
+  const namesB = jobNameSet(bJob, bNames);
+  for (const n of namesA) {
+    if (namesB.has(n)) return true;
+  }
+  return false;
+}
 
 /** Two different jobs, as opposed to one whose name has not arrived yet. */
 const otherJob = (a: Job, b: Job) =>
@@ -228,7 +282,7 @@ function slicerTrays(watch: PrinterWatch, attributes: Record<string, unknown>): 
  * tracker saw start, since one found under way can show any progress.
  */
 function resumePoint(s: SessionState, prev: PreviousPrint | null, pct: number): number {
-  if (!prev || prev.outcome === 'finished' || prev.outcome === 'missed' || !sameJob(s.job, prev.job)) return 0;
+  if (!prev || prev.outcome === 'finished' || prev.outcome === 'missed' || !matchesJob(s.job, s.jobNames, prev.job, prev.jobNames)) return 0;
   if (pct < RESUME_MIN_PCT || prev.progress < RESUME_MIN_PCT || pct < prev.progress - RESUME_SLACK_PCT) return 0;
   if (!s.sawStart && pct > prev.progress + RESUME_SLACK_PCT) return 0;
   return Math.min(pct, prev.progress);
@@ -269,16 +323,20 @@ function bambuPlate(watch: PrinterWatch, weight: EntityState | undefined, s: Ses
   const grams = weight ? Number(weight.state) : NaN;
   if (!weight || !(grams > 0)) return null;
   const trays = slicerTrays(watch, weight.attributes);
+  const ref: ConfirmedPlate | null = prev?.confirmedPlate
+    ?? (prev?.plateGrams != null
+      ? { job: prev.job, jobNames: prev.jobNames, grams: prev.plateGrams, plate: prev.plate }
+      : null);
   // An attribute-only write counts only when it names AMS trays and is not a
   // plate already seen: ha-bambulab re-renders the attributes, value unchanged,
   // whenever the external spool's active flag flips, the last print's split
   // included until this print's 3mf is parsed.
   const mark = plateMark(grams, trays);
   const written = weight.lastChanged >= s.startedAt
-    || (weight.lastUpdated >= s.startedAt && mark !== s.shownAtStart && mark !== prev?.plate
+    || (weight.lastUpdated >= s.startedAt && mark !== s.shownAtStart && mark !== ref?.plate
       && Object.keys(weight.attributes).some(k => k.startsWith('AMS ')));
   if (written) return { grams, trays, fresh: true };
-  if (prev && sameJob(s.job, prev.job) && prev.plateGrams === grams) return { grams, trays, fresh: false };
+  if (ref && matchesJob(s.job, s.jobNames, ref.job, ref.jobNames) && ref.grams === grams) return { grams, trays, fresh: false };
   return null;
 }
 
@@ -348,7 +406,7 @@ function advanceBambu(watch: PrinterWatch, map: EntityMap, cur: SessionState | n
   if (s && statusEntity && BAMBU_ACTIVE.has(status) && s.runningSince !== null && statusEntity.lastChanged !== s.statusAt
     && (BAMBU_STARTING.has(status)
       || (progressEntity !== undefined && progressEntity.lastUpdated >= s.runningSince && progress < s.progress - RESTARTED_DROP_PCT)
-      || (otherJob(s.job, job) && statusEntity.lastChanged > namesAt))) {
+      || (otherJob(s.job, job) && !matchesJob(s.job, s.jobNames, job, undefined) && statusEntity.lastChanged > namesAt))) {
     // A new print still starting has not moved the progress: what it shows is
     // how far the one it replaced got.
     if (BAMBU_STARTING.has(status) && s.plate && progressEntity && progressEntity.lastUpdated >= s.runningSince && Number.isFinite(progress)) {
@@ -380,6 +438,13 @@ function advanceBambu(watch: PrinterWatch, map: EntityMap, cur: SessionState | n
   if (statusEntity) s.statusAt = statusEntity.lastChanged;
   if (!NO_STATUS.has(status)) s.seenAt = now;
   s.job = { name: job.name ?? s.job.name, file: job.file ?? s.job.file };
+  const jobNameEntity = watch.jobName ? map.get(watch.jobName) : undefined;
+  if (job.name !== null && jobNameEntity && jobNameEntity.lastChanged >= s.startedAt) {
+    const names = s.jobNames ?? [];
+    if (!names.includes(job.name) && names.length < MAX_JOB_NAMES) {
+      s.jobNames = [...names, job.name];
+    }
+  }
   if (status === 'running' && s.runningSince === null) s.runningSince = statusEntity!.lastChanged;
 
   // A borrowed plate is dropped once the job no longer matches the one it came

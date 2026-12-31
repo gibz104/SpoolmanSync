@@ -172,6 +172,101 @@ describe('Bambu', () => {
     expect(await attention()).toContain('never reported this print\'s weight');
   });
 
+  it('bills touchscreen reprints when ha-bambulab switches MakerWorld subtask_name between profile and model title (#122)', async () => {
+    // gcode_file is disabled by default in ha-bambulab
+    printers = [{ ...bambuPrinter(), gcode_file_entity: undefined }];
+    await boot();
+
+    // Print 1 (cloud): starts with raw profile name, then ha-bambulab resolves cloud designTitle
+    await bambuPrint(ha, flush, {
+      name: 'Stacking_box_(Version_2)',
+      plate: 117.57,
+      tray: 1,
+      cloud: true,
+      during: async pct => {
+        if (pct === 2) {
+          ha.set(X1.name, 'Stacking box V2');
+          ha.tick(1_000);
+          await flush();
+        }
+      },
+    });
+    expect(spoolman.used(1)).toBeCloseTo(117.57, 2);
+
+    // Print 2 (touchscreen reprint): reports raw profile name; print_weight stays unchanged at 117.57g
+    await bambuPrint(ha, flush, {
+      name: 'Stacking_box_(Version_2)',
+      plate: 117.57,
+      tray: 1,
+      writesPlate: false,
+    });
+    expect(spoolman.used(1)).toBeCloseTo(235.14, 2);
+
+    // Print 3 (subsequent reprint): switches back to model title; merged aliases still match
+    await bambuPrint(ha, flush, {
+      name: 'Stacking box V2',
+      plate: 117.57,
+      tray: 1,
+      writesPlate: false,
+    });
+    expect(spoolman.used(1)).toBeCloseTo(352.71, 2);
+    expect(await attention()).toBe('');
+  });
+
+  it('preserves the last confirmed plate across an unweighed print and app restart, but clears it across a missed print (#122)', async () => {
+    printers = [{ ...bambuPrinter(), gcode_file_entity: undefined }];
+    await boot();
+
+    // Print 1 confirms 117.57g for raw profile name
+    await bambuPrint(ha, flush, { name: 'Stacking_box_(Version_2)', plate: 117.57, tray: 1, cloud: true });
+    expect(spoolman.used(1)).toBeCloseTo(117.57, 2);
+
+    // Print 2 runs under an unseen alias with no fresh weight -> unweighed (0g)
+    await bambuPrint(ha, flush, { name: 'Stacking box V2', plate: 117.57, tray: 1, writesPlate: false });
+    expect(spoolman.used(1)).toBeCloseTo(117.57, 2);
+
+    // Restart SpoolmanSync so previousFor() reconstructs confirmedPlate from SQLite
+    await boot();
+
+    // Print 3 starts with leftover "Stacking box V2", then reports "Stacking_box_(Version_2)" mid-print
+    await bambuPrint(ha, flush, {
+      name: 'Stacking box V2',
+      plate: 117.57,
+      tray: 1,
+      writesPlate: false,
+      during: async pct => {
+        if (pct === 5) {
+          ha.set(X1.name, 'Stacking_box_(Version_2)');
+          ha.tick(1_000);
+          await flush();
+        }
+      },
+    });
+    expect(spoolman.used(1)).toBeCloseTo(235.14, 2);
+
+    // A missed print while SpoolmanSync was down must clear confirmedPlate so we never guess after it
+    tracker!.stop();
+    ha.tick(60_000);
+    ha.set(X1.name, 'unrelated');
+    ha.set(X1.status, 'finish');
+    await boot();
+    await tracker!.heartbeat();
+
+    await bambuPrint(ha, flush, { name: 'Stacking_box_(Version_2)', plate: 117.57, tray: 1, writesPlate: false });
+    expect(spoolman.used(1)).toBeCloseTo(235.14, 2);
+  });
+
+  it('does not treat a leftover pre-start job name as an alias of a new unweighed print (#122)', async () => {
+    printers = [{ ...bambuPrinter(), gcode_file_entity: undefined }];
+    await boot();
+
+    await bambuPrint(ha, flush, { name: 'big', plate: 100, tray: 1 });
+    // Print 2 starts while subtask_name still shows "big", then updates to "other" once running
+    await bambuPrint(ha, flush, { name: 'other', plate: 100, tray: 1, writesPlate: false, namesAt: 'running' });
+    expect(spoolman.used(1)).toBe(100);
+    expect(await attention()).toContain('never reported this print\'s weight');
+  });
+
   it('does not bill a two-colour print the weight left over from the print before (#90)', async () => {
     // ha-bambulab could not find the second print's 3mf, so print_weight kept the
     // first print's 2.62g throughout. The old YAML charged a 69g print those
