@@ -422,7 +422,12 @@ describe('Bambu', () => {
     });
     expect(spoolman.used(1)).toBeCloseTo(235.14, 2);
 
-    // Cold-start restart reconstructs merged aliases from SQLite
+    // Cold-start restart reconstructs merged aliases from SQLite (even if earlier rows age out)
+    const allBeforeBoot = await sessions();
+    expect(JSON.parse(allBeforeBoot[1].state).confirmedPlate?.jobNames).toEqual([
+      'Stacking_box_(Version_2)',
+      'Stacking box V2',
+    ]);
     await boot();
 
     // Print 3 reprints without writing plate weight under the other alias

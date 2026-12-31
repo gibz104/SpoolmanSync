@@ -1154,6 +1154,39 @@ describe('HomeAssistantClient HTTP timeouts and Creality _2 deduplication', () =
       expect(warnSpy).not.toHaveBeenCalledWith(expect.stringContaining('none with translation_key="print_status"'));
       expect(logSpy).toHaveBeenCalledWith(expect.stringContaining('Skipped 1 Bambu Lab laser engraver device(s)'));
 
+      // R1 alongside an FDM printer missing print_status still emits the diagnostic warning
+      warnSpy.mockClear();
+      logSpy.mockClear();
+      const r1PlusBrokenFdm: Registry = {
+        devices: [
+          r1OnlyRegistry.devices[0],
+          {
+            id: 'devBrokenP1S',
+            identifiers: [['bambu_lab', 'P1S_BROKEN']],
+            via_device_id: null,
+            manufacturer: 'Bambu Lab',
+            model: 'P1S',
+            name: 'P1S_P1S_BROKEN',
+            name_by_user: null,
+            config_entry_id: 'e_p1s',
+          },
+        ],
+        entities: [
+          ...r1OnlyRegistry.entities,
+          {
+            entity_id: 'sensor.p1s_print_progress',
+            unique_id: 'P1S_P1S_BROKEN_print_progress',
+            device_id: 'devBrokenP1S',
+            platform: 'bambu_lab',
+            translation_key: 'print_progress',
+            translation_placeholders: null,
+            disabled_by: null,
+          },
+        ],
+      };
+      expect(await discover(r1PlusBrokenFdm)).toEqual([]);
+      expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('none with translation_key="print_status"'));
+
       // Future laser-only model (R2) with disabled laser_task_type is still excluded,
       // while an H2D Laser Edition (tool_module + processing_material) and a hypothetical
       // hybrid FDM+laser printer (stage + laser_task_type) are still discovered.

@@ -563,24 +563,27 @@ export class UsageTracker {
   }
 
   private async end(watch: PrinterWatch, id: string, ended: Ended, serialCheckedKeys?: Set<string>): Promise<void> {
-    const state: SessionState = { ...ended.state, used: ended.used };
+    const prior = await this.previousFor(watch.prefix);
+    const endedAt = this.deps.now();
+    const baseState: SessionState = { ...ended.state, used: ended.used };
+    const nextPrev = previousPrint(baseState, ended.outcome, endedAt, prior?.confirmedPlate ?? null);
+    const state: SessionState = { ...baseState, confirmedPlate: nextPrev.confirmedPlate };
     await prisma.printSession.update({
       where: { id },
       data: {
-        endedAt: new Date(this.deps.now()),
+        endedAt: new Date(endedAt),
         outcome: ended.outcome,
         name: state.job.name ?? state.job.file,
         state: JSON.stringify(state),
       },
     });
     if (ended.attention) await this.addAttention(id, [ended.attention]);
-    const prior = await this.previousFor(watch.prefix);
-    this.previous.set(watch.prefix, previousPrint(state, ended.outcome, this.deps.now(), prior?.confirmedPlate ?? null));
+    this.previous.set(watch.prefix, nextPrev);
     if (this.deps.runoutClear) {
       const clear = this.deps.runoutClear;
       this.enqueueRunout(watch.prefix, 'Runout clear', () => clear(watch.prefix));
     }
-    await this.finish(watch, id, ended.used, this.deps.now(), serialCheckedKeys);
+    await this.finish(watch, id, ended.used, endedAt, serialCheckedKeys);
   }
 
   /** A print that ran while SpoolmanSync was not watching: what it used is unknown, so it is only recorded. */
@@ -588,7 +591,8 @@ export class UsageTracker {
     const now = new Date(this.deps.now());
     const state: SessionState = {
       startedAt: now.getTime(), job, statusAt: now.getTime(), runningSince: null, progress: 100, plate: null,
-      counter: null, counterAt: null, restarted: false, used: {}, lastTray: null, idleSince: null, seenAt: now.getTime(),
+      confirmedPlate: null, counter: null, counterAt: null, restarted: false, used: {}, lastTray: null,
+      idleSince: null, seenAt: now.getTime(),
     };
     const row = await prisma.printSession.create({
       data: { printer: watch.prefix, name: job.name ?? job.file, startedAt: now, endedAt: now, outcome: 'missed', settled: true, state: JSON.stringify(state) },
@@ -802,21 +806,28 @@ export class UsageTracker {
       if (rows.length === 0) {
         this.previous.set(prefix, null);
       } else {
-        // Replay oldest -> newest from the latest missed print (up to the
-        // fetched window) so confirmedPlate and merged job-name aliases match
-        // live in-memory state even across fresh-plate reprints.
+        // Replay oldest -> newest from the newest row that carries a persisted
+        // confirmedPlate snapshot or missed outcome (falling back to replaying
+        // the fetched window for legacy pre-v2.4.3 rows) so cold-start recovery
+        // matches live in-memory state across any number of reprints.
+        const parsedStates = rows.map(r => JSON.parse(r.state) as SessionState);
         let start = rows.length - 1;
         for (let i = 0; i < rows.length; i++) {
-          if (rows[i].outcome === 'missed') { start = i; break; }
+          if (rows[i].outcome === 'missed' || parsedStates[i].confirmedPlate !== undefined) {
+            start = i;
+            break;
+          }
         }
         let prev: PreviousPrint | null = null;
         for (let i = start; i >= 0; i--) {
           const r = rows[i];
+          const st = parsedStates[i];
+          const seed = i === start && st.confirmedPlate !== undefined ? st.confirmedPlate : (prev?.confirmedPlate ?? null);
           prev = previousPrint(
-            JSON.parse(r.state),
+            st,
             r.outcome as Outcome | null,
             r.endedAt!.getTime(),
-            prev?.confirmedPlate ?? null,
+            seed,
           );
         }
         this.previous.set(prefix, prev);

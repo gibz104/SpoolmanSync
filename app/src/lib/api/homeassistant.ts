@@ -1535,9 +1535,15 @@ export class HomeAssistantClient {
           })
       )];
       const allSkippedLasers = [...new Set([...skippedLaserDevices, ...disabledLaserDevices])];
-      const onlyLaserBambuEntities =
-        allSkippedLasers.length > 0 ||
-        (laserDeviceIds.size > 0 && allBambuEntities.every(e => Boolean(e.device_id && laserDeviceIds.has(e.device_id))));
+      const deviceById = new Map(devices.map(d => [d.id, d]));
+      const onlyNonPrinterBambuEntities =
+        laserDeviceIds.size > 0 &&
+        allBambuEntities.every(e => {
+          if (!e.device_id) return false;
+          if (laserDeviceIds.has(e.device_id)) return true;
+          const dev = deviceById.get(e.device_id);
+          return Boolean(dev && isNonPrinterBambuModel(dev.model));
+        });
       if (disabledPrintStatus.length > 0) {
         console.warn(
           `[HA Discovery] Found ${disabledPrintStatus.length} disabled bambu_lab print_status entity(ies) (${disabledPrintStatus.map(e => e.entity_id).join(', ')}). Enable the print_status sensor in Home Assistant so SpoolmanSync can discover the printer.`
@@ -1546,7 +1552,7 @@ export class HomeAssistantClient {
         console.warn(
           `[HA Discovery] Found bambu_lab print_status entity(ies) with no device_id (${skippedPrintStatusNoDevice.join(', ')}); cannot link printer devices.`
         );
-      } else if (onlyLaserBambuEntities) {
+      } else if (onlyNonPrinterBambuEntities) {
         const suffix = allSkippedLasers.length > 0 ? ` (${allSkippedLasers.join(', ')})` : '';
         console.log(
           `[HA Discovery] Skipped ${allSkippedLasers.length || 1} Bambu Lab laser engraver device(s)${suffix}; no 3D printers found.`

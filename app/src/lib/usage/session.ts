@@ -88,6 +88,8 @@ export interface SessionState {
   /** Bambu: objects skipped during this print. */
   skipped?: number;
   plate: Plate | null;
+  /** Bambu: last confirmed plate weight and aliases carried across ended sessions for cold-start recovery (#122). */
+  confirmedPlate?: ConfirmedPlate | null;
   /** Bambu: `plateMark` of the plate weight shown when the print began, the last print's until this one's 3mf is parsed. */
   shownAtStart?: string | null;
   /** Creality: the counter reading (cm) usage has been counted up to, and its HA time. */
