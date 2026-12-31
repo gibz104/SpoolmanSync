@@ -5,6 +5,16 @@ All notable changes to SpoolmanSync will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.4.1] - 2026-12-30
+
+> Upgrade note: Creality CFS users should re-run **Auto-configure** in Settings (embedded/add-on) or update their generated automation YAML (external) so Home Assistant picks up the updated Creality tray-change automation.
+
+### Fixed
+- Fixed Creality CFS and CFS external slot auto-clear when spools are physically removed (#123). `ha_creality_ws` reports physically empty slots with Home Assistant entity state `unknown` alongside `attributes.state == 0` and blank filament metadata (while offline or zeroed printers report empty attributes or `unavailable`). Updated the generated Creality tray-change automation, the webhook's immediate and debounced live confirmations, and Creality slot discovery deduplication to recognize live empty CFS slots while continuing to protect offline, unavailable, and occupied generic slots.
+
+### Security
+- Updated `minimatch` to `11.0.31` (along with `@isaacs/nonrecursive-glob-match` `1.1.14` and `brace-expansion` `5.1.6`) in `/app` development dependencies to address `GHSA-p9q2-3w37-w9wr` (`CVE-2026-162207`) and `GHSA-j45f-28x4-x885` (#124).
+
 ## [2.4.0] - 2026-12-22
 
 ### Added
