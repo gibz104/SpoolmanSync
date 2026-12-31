@@ -188,34 +188,27 @@ const NO_STATUS = new Set(['unavailable', 'unknown', 'offline', 'off', '']);
 const total = (used: Record<string, number>) => Object.values(used).reduce((a, b) => a + b, 0);
 
 const MAX_JOB_NAMES = 4;
+/** Tolerance for `subtask_name` updating slightly before `print_status` in the same MQTT start tick. */
+const NAME_START_SKEW_MS = 5_000;
 
 export const sameJob = (a: Job, b: Job) => (a.name !== null || a.file !== null) && a.name === b.name && a.file === b.file;
 
-function jobNameSet(job: Job, jobNames?: string[]): Set<string> {
-  const names = new Set<string>(jobNames ?? []);
-  if (job.name !== null) names.add(job.name);
-  return names;
-}
-
 /**
- * Whether two prints describe the same job, allowing any `subtask_name` alias
- * written during either print (e.g. MakerWorld `designTitle` vs `instanceTitle`
- * on ha-bambulab 3.0+, #122) as long as `gcode_file` does not conflict.
+ * Whether `current` describes the same job as a reference print (`refJob` plus
+ * any `subtask_name` aliases recorded during it, such as MakerWorld
+ * `designTitle` vs `instanceTitle` on ha-bambulab 3.0+, #122), as long as
+ * `gcode_file` does not conflict. Matching only `current.name` (not earlier
+ * names from the active session) ensures a different model that briefly shared
+ * a generic profile name drops any borrowed plate once its real title arrives.
  */
 export function matchesJob(
-  aJob: Job,
-  aNames: string[] | undefined,
-  bJob: Job,
-  bNames: string[] | undefined,
+  current: Job,
+  refJob: Job,
+  refNames?: string[],
 ): boolean {
-  if (sameJob(aJob, bJob)) return true;
-  if (aJob.file !== bJob.file) return false;
-  const namesA = jobNameSet(aJob, aNames);
-  const namesB = jobNameSet(bJob, bNames);
-  for (const n of namesA) {
-    if (namesB.has(n)) return true;
-  }
-  return false;
+  if (sameJob(current, refJob)) return true;
+  if (current.file !== refJob.file || current.name === null) return false;
+  return refNames !== undefined && refNames.includes(current.name);
 }
 
 /** Two different jobs, as opposed to one whose name has not arrived yet. */
@@ -282,7 +275,7 @@ function slicerTrays(watch: PrinterWatch, attributes: Record<string, unknown>): 
  * tracker saw start, since one found under way can show any progress.
  */
 function resumePoint(s: SessionState, prev: PreviousPrint | null, pct: number): number {
-  if (!prev || prev.outcome === 'finished' || prev.outcome === 'missed' || !matchesJob(s.job, s.jobNames, prev.job, prev.jobNames)) return 0;
+  if (!prev || prev.outcome === 'finished' || prev.outcome === 'missed' || !matchesJob(s.job, prev.job, prev.jobNames)) return 0;
   if (pct < RESUME_MIN_PCT || prev.progress < RESUME_MIN_PCT || pct < prev.progress - RESUME_SLACK_PCT) return 0;
   if (!s.sawStart && pct > prev.progress + RESUME_SLACK_PCT) return 0;
   return Math.min(pct, prev.progress);
@@ -336,7 +329,7 @@ function bambuPlate(watch: PrinterWatch, weight: EntityState | undefined, s: Ses
     || (weight.lastUpdated >= s.startedAt && mark !== s.shownAtStart && mark !== ref?.plate
       && Object.keys(weight.attributes).some(k => k.startsWith('AMS ')));
   if (written) return { grams, trays, fresh: true };
-  if (ref && matchesJob(s.job, s.jobNames, ref.job, ref.jobNames) && ref.grams === grams) return { grams, trays, fresh: false };
+  if (ref && matchesJob(s.job, ref.job, ref.jobNames) && ref.grams === grams) return { grams, trays, fresh: false };
   return null;
 }
 
@@ -406,7 +399,7 @@ function advanceBambu(watch: PrinterWatch, map: EntityMap, cur: SessionState | n
   if (s && statusEntity && BAMBU_ACTIVE.has(status) && s.runningSince !== null && statusEntity.lastChanged !== s.statusAt
     && (BAMBU_STARTING.has(status)
       || (progressEntity !== undefined && progressEntity.lastUpdated >= s.runningSince && progress < s.progress - RESTARTED_DROP_PCT)
-      || (otherJob(s.job, job) && !matchesJob(s.job, s.jobNames, job, undefined) && statusEntity.lastChanged > namesAt))) {
+      || (otherJob(s.job, job) && !matchesJob(job, s.job, s.jobNames) && statusEntity.lastChanged > namesAt))) {
     // A new print still starting has not moved the progress: what it shows is
     // how far the one it replaced got.
     if (BAMBU_STARTING.has(status) && s.plate && progressEntity && progressEntity.lastUpdated >= s.runningSince && Number.isFinite(progress)) {
@@ -439,7 +432,12 @@ function advanceBambu(watch: PrinterWatch, map: EntityMap, cur: SessionState | n
   if (!NO_STATUS.has(status)) s.seenAt = now;
   s.job = { name: job.name ?? s.job.name, file: job.file ?? s.job.file };
   const jobNameEntity = watch.jobName ? map.get(watch.jobName) : undefined;
-  if (job.name !== null && jobNameEntity && jobNameEntity.lastChanged >= s.startedAt) {
+  const writtenForThisPrint = job.name !== null && jobNameEntity !== undefined && (
+    jobNameEntity.lastChanged >= s.startedAt
+    || (s.startedAt - jobNameEntity.lastChanged <= NAME_START_SKEW_MS
+      && (!prev || (prev.endedAt !== null && jobNameEntity.lastChanged > prev.endedAt && !matchesJob({ name: job.name, file: s.job.file }, prev.job, prev.jobNames))))
+  );
+  if (writtenForThisPrint && job.name !== null) {
     const names = s.jobNames ?? [];
     if (!names.includes(job.name) && names.length < MAX_JOB_NAMES) {
       s.jobNames = [...names, job.name];
@@ -622,7 +620,7 @@ export function missedPrint(watch: PrinterWatch, map: EntityMap, prev: PreviousP
     ? { name: null, file: typeof fileAttr === 'string' && fileAttr.trim() ? fileAttr.trim() : null }
     : { name: textState(map, watch.jobName), file: textState(map, watch.gcodeFile) };
   const completed = watch.brand === 'creality' ? status.state === 'completed' : status.state === 'finish';
-  return prev && completed && otherJob(prev.job, job) ? job : null;
+  return prev && completed && otherJob(prev.job, job) && !matchesJob(job, prev.job, prev.jobNames) ? job : null;
 }
 
 /** Fold the printer's current entity states into its print in progress. */

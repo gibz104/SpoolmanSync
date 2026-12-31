@@ -267,6 +267,206 @@ describe('Bambu', () => {
     expect(await attention()).toContain('never reported this print\'s weight');
   });
 
+  it('resumes power-loss reprints across a MakerWorld alias switch without double-billing (#122)', async () => {
+    printers = [{ ...bambuPrinter(), gcode_file_entity: undefined }];
+    await boot();
+
+    // Print 1 confirms 117.57g with both profile and model title aliases
+    await bambuPrint(ha, flush, {
+      name: 'Stacking_box_(Version_2)',
+      plate: 117.57,
+      tray: 1,
+      cloud: true,
+      during: async pct => {
+        if (pct === 2) {
+          ha.set(X1.name, 'Stacking box V2');
+          ha.tick(1_000);
+          await flush();
+        }
+      },
+    });
+    expect(spoolman.used(1)).toBeCloseTo(117.57, 2);
+
+    // Print 2 (touchscreen reprint) runs under raw profile name and fails at 60%
+    await bambuPrint(ha, flush, {
+      name: 'Stacking_box_(Version_2)',
+      plate: 117.57,
+      tray: 1,
+      writesPlate: false,
+      endAt: 60,
+      outcome: 'failed',
+    });
+    expect(spoolman.used(1)).toBeCloseTo(117.57 * 1.6, 2);
+
+    // Print 3 resumes at 61% while ha-bambulab reports the cloud model title
+    ha.set(X1.name, 'Stacking box V2');
+    ha.set(X1.status, 'prepare');
+    ha.tick(5_000); await flush();
+    ha.set(X1.status, 'running');
+    ha.attr(X1.tray(1), { active: true });
+    for (const pct of [61, 80, 100]) {
+      ha.set(X1.progress, String(pct));
+      ha.tick(60_000); await flush();
+    }
+    ha.set(X1.status, 'finish');
+    ha.tick(5_000); await flush();
+
+    // Total across Print 1 + interrupted Print 2 + resumed Print 3 is 2 plates (not 2.6)
+    expect(spoolman.used(1)).toBeCloseTo(235.14, 2);
+    expect(await attention()).toContain('resumed the job from 60%');
+  });
+
+  it('does not record a false missed print when reconnect re-reports an earlier alias while finished (#122)', async () => {
+    printers = [{ ...bambuPrinter(), gcode_file_entity: undefined }];
+    await boot();
+
+    await bambuPrint(ha, flush, {
+      name: 'Stacking_box_(Version_2)',
+      plate: 117.57,
+      tray: 1,
+      cloud: true,
+      during: async pct => {
+        if (pct === 2) {
+          ha.set(X1.name, 'Stacking box V2');
+          ha.tick(1_000);
+          await flush();
+        }
+      },
+    });
+    expect(spoolman.used(1)).toBeCloseTo(117.57, 2);
+
+    // HA reconnects while still in `finish`, temporarily reporting raw profile name
+    tracker!.stop();
+    ha.tick(30_000);
+    ha.set(X1.name, 'Stacking_box_(Version_2)');
+    await boot();
+    await tracker!.heartbeat();
+
+    expect((await sessions()).map(s => s.outcome)).toEqual(['finished']);
+    expect(await attention()).toBe('');
+
+    // Subsequent reprint still has confirmedPlate intact
+    await bambuPrint(ha, flush, {
+      name: 'Stacking box V2',
+      plate: 117.57,
+      tray: 1,
+      writesPlate: false,
+    });
+    expect(spoolman.used(1)).toBeCloseTo(235.14, 2);
+  });
+
+  it('drops a borrowed plate when a different model sharing a generic profile title reports its own title (#122)', async () => {
+    printers = [{ ...bambuPrinter(), gcode_file_entity: undefined }];
+    await boot();
+
+    // Print 1 starts with a generic MakerWorld profile name, then switches to "Dragon"
+    await bambuPrint(ha, flush, {
+      name: '0.2mm layer, 2 walls, 15% infill',
+      plate: 50,
+      tray: 1,
+      cloud: true,
+      during: async pct => {
+        if (pct === 2) {
+          ha.set(X1.name, 'Dragon');
+          ha.tick(1_000);
+          await flush();
+        }
+      },
+    });
+    expect(spoolman.used(1)).toBeCloseTo(50, 2);
+
+    // Print 2 is a different model ("Vase") whose FTP download is off (plate stays 50g).
+    // It briefly shows the same generic profile title, then resolves to "Vase".
+    await bambuPrint(ha, flush, {
+      name: '0.2mm layer, 2 walls, 15% infill',
+      plate: 50,
+      tray: 1,
+      writesPlate: false,
+      during: async pct => {
+        if (pct === 10) {
+          ha.set(X1.name, 'Vase');
+          ha.tick(1_000);
+          await flush();
+        }
+      },
+    });
+    expect(spoolman.used(1)).toBeCloseTo(50, 2);
+    expect(await attention()).toContain('never reported this print\'s weight');
+  });
+
+  it('keeps merged aliases across a fresh-plate reprint and cold-start restart (#122)', async () => {
+    printers = [{ ...bambuPrinter(), gcode_file_entity: undefined }];
+    await boot();
+
+    // Print 1 confirms 117.57g with both aliases
+    await bambuPrint(ha, flush, {
+      name: 'Stacking_box_(Version_2)',
+      plate: 117.57,
+      tray: 1,
+      cloud: true,
+      during: async pct => {
+        if (pct === 2) {
+          ha.set(X1.name, 'Stacking box V2');
+          ha.tick(1_000);
+          await flush();
+        }
+      },
+    });
+
+    // Print 2 reprints with a fresh plate write (clearsPlate) under one alias only
+    await bambuPrint(ha, flush, {
+      name: 'Stacking_box_(Version_2)',
+      plate: 117.57,
+      tray: 1,
+      clearsPlate: true,
+    });
+    expect(spoolman.used(1)).toBeCloseTo(235.14, 2);
+
+    // Cold-start restart reconstructs merged aliases from SQLite
+    await boot();
+
+    // Print 3 reprints without writing plate weight under the other alias
+    await bambuPrint(ha, flush, {
+      name: 'Stacking box V2',
+      plate: 117.57,
+      tray: 1,
+      writesPlate: false,
+    });
+    expect(spoolman.used(1)).toBeCloseTo(352.71, 2);
+  });
+
+  it('records initial subtask_name alias when HA writes it slightly before print_status (#122)', async () => {
+    printers = [{ ...bambuPrinter(), gcode_file_entity: undefined }];
+    await boot();
+
+    // subtask_name changes 50ms before print_status transitions to prepare
+    ha.set(X1.name, 'Stacking_box_(Version_2)');
+    ha.tick(50);
+    ha.set(X1.status, 'prepare');
+    ha.set(X1.progress, '0');
+    ha.set(X1.weight, '117.57');
+    ha.tick(5_000); await flush();
+    ha.set(X1.status, 'running');
+    ha.attr(X1.tray(1), { active: true });
+    ha.set(X1.progress, '2');
+    ha.tick(10_000); await flush();
+    ha.set(X1.name, 'Stacking box V2');
+    ha.set(X1.progress, '100');
+    ha.tick(60_000); await flush();
+    ha.set(X1.status, 'finish');
+    ha.tick(5_000); await flush();
+    expect(spoolman.used(1)).toBeCloseTo(117.57, 2);
+
+    // Touchscreen reprint under the initial profile name still matches
+    await bambuPrint(ha, flush, {
+      name: 'Stacking_box_(Version_2)',
+      plate: 117.57,
+      tray: 1,
+      writesPlate: false,
+    });
+    expect(spoolman.used(1)).toBeCloseTo(235.14, 2);
+  });
+
   it('does not bill a two-colour print the weight left over from the print before (#90)', async () => {
     // ha-bambulab could not find the second print's 3mf, so print_weight kept the
     // first print's 2.62g throughout. The old YAML charged a 69g print those

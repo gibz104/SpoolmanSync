@@ -1139,6 +1139,21 @@ describe('HomeAssistantClient HTTP timeouts and Creality _2 deduplication', () =
       };
       expect(await discover(r1ModelOnly)).toEqual([]);
 
+      // R1-only HA instance with print_status disabled does not emit a misleading
+      // "none with print_status" warning.
+      warnSpy.mockClear();
+      logSpy.mockClear();
+      const r1DisabledStatus: Registry = {
+        devices: [r1OnlyRegistry.devices[0]],
+        entities: [
+          { ...r1OnlyRegistry.entities[0], disabled_by: 'user' },
+          r1OnlyRegistry.entities[2],
+        ],
+      };
+      expect(await discover(r1DisabledStatus)).toEqual([]);
+      expect(warnSpy).not.toHaveBeenCalledWith(expect.stringContaining('none with translation_key="print_status"'));
+      expect(logSpy).toHaveBeenCalledWith(expect.stringContaining('Skipped 1 Bambu Lab laser engraver device(s)'));
+
       // Future laser-only model (R2) with disabled laser_task_type is still excluded,
       // while an H2D Laser Edition (tool_module + processing_material) and a hypothetical
       // hybrid FDM+laser printer (stage + laser_task_type) are still discovered.

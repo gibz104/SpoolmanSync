@@ -514,7 +514,7 @@ export class UsageTracker {
           && previous.outcome !== 'finished'
           && previous.outcome !== 'missed'
           && previous.progress >= RESUME_MIN_PCT
-          && matchesJob(open.state.job, open.state.jobNames, previous.job, previous.jobNames)
+          && matchesJob(open.state.job, previous.job, previous.jobNames)
         );
         if (mayBeResume) return;
 
@@ -802,13 +802,12 @@ export class UsageTracker {
       if (rows.length === 0) {
         this.previous.set(prefix, null);
       } else {
-        // Replay oldest -> newest from the latest missed print or fresh plate
-        // so confirmedPlate and its job-name aliases match live in-memory state.
+        // Replay oldest -> newest from the latest missed print (up to the
+        // fetched window) so confirmedPlate and merged job-name aliases match
+        // live in-memory state even across fresh-plate reprints.
         let start = rows.length - 1;
         for (let i = 0; i < rows.length; i++) {
           if (rows[i].outcome === 'missed') { start = i; break; }
-          const st: SessionState = JSON.parse(rows[i].state);
-          if (st.plate?.fresh) { start = i; break; }
         }
         let prev: PreviousPrint | null = null;
         for (let i = start; i >= 0; i--) {
@@ -977,11 +976,14 @@ function previousPrint(
   if (outcome === 'missed') {
     confirmedPlate = null;
   } else if (state.plate) {
+    const sameAsPrior = Boolean(
+      priorConfirmedPlate
+      && priorConfirmedPlate.grams === state.plate.grams
+      && matchesJob(state.job, priorConfirmedPlate.job, priorConfirmedPlate.jobNames)
+    );
     confirmedPlate = {
       job: state.job,
-      jobNames: state.plate.fresh
-        ? mergeJobNames(undefined, state.job, state.jobNames)
-        : mergeJobNames(priorConfirmedPlate?.jobNames, state.job, state.jobNames),
+      jobNames: mergeJobNames(sameAsPrior ? priorConfirmedPlate?.jobNames : undefined, state.job, state.jobNames),
       grams: state.plate.grams,
       plate: plateMark(state.plate.grams, state.plate.trays),
     };
@@ -991,7 +993,7 @@ function previousPrint(
   return {
     // One that ended while still preparing printed nothing to resume.
     job: state.job,
-    jobNames: state.jobNames,
+    jobNames: state.plate && confirmedPlate ? confirmedPlate.jobNames : state.jobNames,
     outcome,
     endedAt,
     progress: state.printingFrom === null ? 0 : state.progress,

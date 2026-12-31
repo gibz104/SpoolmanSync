@@ -1520,6 +1520,24 @@ export class HomeAssistantClient {
           getEffectiveTranslationKey(e) === 'print_status' &&
           (!e.device_id || !laserDeviceIds.has(e.device_id))
       );
+      const disabledLaserDevices = [...new Set(
+        allBambuEntities
+          .filter(
+            e =>
+              Boolean(e.disabled_by) &&
+              getEffectiveTranslationKey(e) === 'print_status' &&
+              e.device_id !== null &&
+              laserDeviceIds.has(e.device_id)
+          )
+          .map(e => {
+            const dev = devices.find(d => d.id === e.device_id);
+            return dev?.name_by_user || dev?.name || e.entity_id;
+          })
+      )];
+      const allSkippedLasers = [...new Set([...skippedLaserDevices, ...disabledLaserDevices])];
+      const onlyLaserBambuEntities =
+        allSkippedLasers.length > 0 ||
+        (laserDeviceIds.size > 0 && allBambuEntities.every(e => Boolean(e.device_id && laserDeviceIds.has(e.device_id))));
       if (disabledPrintStatus.length > 0) {
         console.warn(
           `[HA Discovery] Found ${disabledPrintStatus.length} disabled bambu_lab print_status entity(ies) (${disabledPrintStatus.map(e => e.entity_id).join(', ')}). Enable the print_status sensor in Home Assistant so SpoolmanSync can discover the printer.`
@@ -1528,9 +1546,10 @@ export class HomeAssistantClient {
         console.warn(
           `[HA Discovery] Found bambu_lab print_status entity(ies) with no device_id (${skippedPrintStatusNoDevice.join(', ')}); cannot link printer devices.`
         );
-      } else if (skippedLaserDevices.length > 0) {
+      } else if (onlyLaserBambuEntities) {
+        const suffix = allSkippedLasers.length > 0 ? ` (${allSkippedLasers.join(', ')})` : '';
         console.log(
-          `[HA Discovery] Skipped ${skippedLaserDevices.length} Bambu Lab laser engraver device(s) (${skippedLaserDevices.join(', ')}); no 3D printers found.`
+          `[HA Discovery] Skipped ${allSkippedLasers.length || 1} Bambu Lab laser engraver device(s)${suffix}; no 3D printers found.`
         );
       } else {
         const sampleSensors = [...new Set(
