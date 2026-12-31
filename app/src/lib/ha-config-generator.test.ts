@@ -307,7 +307,7 @@ describe('generateHAConfig — Creality empty CFS slot detection (#123)', () => 
 
     // Also catches transitions on generic slots whose name stays blank while type/state change.
     expect(debounceCond).toContain("attributes.get('type', '')");
-    expect(debounceCond).toContain("attributes.get('state')");
+    expect(debounceCond).toContain("(trigger.to_state.attributes.get('state') | string == '0') != (trigger.from_state.attributes.get('state') | string == '0')");
 
     // None attributes must render as empty string rather than literal "None".
     expect(automation.variables?.name).toContain("default('', true)");
@@ -316,15 +316,17 @@ describe('generateHAConfig — Creality empty CFS slot detection (#123)', () => 
     expect(automation.variables?.material_code).toContain("default('', true)");
   });
 
-  it('keeps Bambu availability guard strict against unknown states', () => {
+  it('keeps Bambu availability guard strict against unknown states and preserves default() behavior', () => {
     const { automationsYaml } = generateHAConfig([bambuPrinter()], 'http://hook');
     const [automation] = parseYaml(automationsYaml) as Array<Automation & { conditions: Array<{ value_template: string }> }>;
     const availabilityCond = automation.conditions[0].value_template;
 
     expect(availabilityCond).toContain("trigger.to_state.state not in ['unavailable', 'unknown']");
     expect(availabilityCond).not.toContain("trigger.to_state.state == 'unknown'");
-    expect(automation.variables?.tray_uuid).toContain("default('', true)");
-    expect(automation.variables?.name).toContain("default('', true)");
+    // Bambu keeps plain default('') so a missing name attribute stays None/transient rather than becoming empty.
+    expect(automation.variables?.tray_uuid).toContain("default('')");
+    expect(automation.variables?.name).toContain("default('')");
+    expect(automation.variables?.name).not.toContain("default('', true)");
   });
 });
 

@@ -103,10 +103,11 @@ export function classifyTrayState(
   if (nameLower === '') {
     // Creality generic/hand-configured slots can have blank `name` while `type`
     // (sent as `material`) is populated; treat that as occupied rather than empty.
-    const matLower = (material ?? '').toString().trim().toLowerCase();
-    if (matLower && matLower !== 'empty' && matLower !== 'unknown' && matLower !== 'unavailable') {
-      return 'present';
-    }
+    const trimmedMat = (material ?? '').toString().trim();
+    const matLower = trimmedMat.toLowerCase();
+    if (matLower === 'unknown' || matLower === 'unavailable') return 'transient';
+    if (trimmedMat === '?') return 'unidentified';
+    if (matLower && matLower !== 'empty') return 'present';
     return 'empty';
   }
   return 'present';
@@ -131,11 +132,18 @@ export function isLiveTrayEmpty(
   const liveState = (live.state ?? '').toString().trim().toLowerCase();
   if (!liveState || liveState === 'unavailable') return false;
 
-  if (platform === 'ha_creality_ws') {
+  // Recognize Creality either by entity-registry platform or, if registry
+  // lookup temporarily failed, by Creality-specific CFS slot attributes.
+  const isCreality = platform === 'ha_creality_ws'
+    || (!platform && ('box_id' in attrs || 'slot_id' in attrs || 'rfid' in attrs || 'spool_key' in attrs));
+
+  if (isCreality) {
     if (attrs.state !== undefined && attrs.state !== null) {
       return isCrealityEmptySlot(live);
     }
-    if (liveState === 'unknown') return false;
+    // Older/custom Creality entity without attributes.state: require explicit
+    // "Empty" state with blank metadata, never "unknown" or a filament label.
+    if (liveState !== 'empty') return false;
     const rawName = (attrs.name ?? '').toString().trim();
     const nameEmpty = rawName === '' || rawName.toLowerCase() === 'empty';
     const typeEmpty = (attrs.type ?? '').toString().trim() === '';
@@ -143,17 +151,20 @@ export function isLiveTrayEmpty(
     return nameEmpty && typeEmpty && vendorEmpty;
   }
 
-  if (liveState === 'unknown') {
-    // If entity registry lookup temporarily failed (platform unknown), still
-    // recognize a live empty Creality CFS slot by its Creality-specific keys.
-    if (!platform && ('box_id' in attrs || 'slot_id' in attrs || 'rfid' in attrs || 'spool_key' in attrs)) {
-      return isCrealityEmptySlot(live);
-    }
-    return false;
-  }
+  if (liveState === 'unknown') return false;
+  if (attrs.empty === false) return false;
+  if (!('name' in attrs) || attrs.name === null || attrs.name === undefined) return false;
 
-  const liveName = (attrs.name ?? '').toString().trim().toLowerCase();
-  return liveName === 'empty' || liveName === '';
+  const liveName = String(attrs.name).trim().toLowerCase();
+  if (liveName === 'empty') return true;
+  if (liveName === '') {
+    const matLower = (attrs.type ?? '').toString().trim().toLowerCase();
+    if (matLower && matLower !== 'empty' && matLower !== 'unknown' && matLower !== 'unavailable') {
+      return false;
+    }
+    return true;
+  }
+  return false;
 }
 
 /**

@@ -89,7 +89,7 @@ export function isCrealityEmptySlot(
 ): boolean {
   if (!live) return false;
   const liveState = (live.state ?? '').toString().trim().toLowerCase();
-  if (!liveState || liveState === 'unavailable') return false;
+  if (liveState !== 'unknown' && liveState !== 'empty') return false;
 
   const attrs = live.attributes;
   if (!attrs || typeof attrs !== 'object') return false;

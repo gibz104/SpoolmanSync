@@ -71,4 +71,29 @@ describe('Creality discovery', () => {
     expect(printers).toHaveLength(1);
     expect(printers[0].ams_units[0].trays.map(t => t.entity_id)).toEqual(['sensor.k2_cfs_box_1_slot_1_filament_2']);
   });
+
+  it('does not treat a Bambu entity with state unknown and attributes.state 0 as available in pickBestEntity', async () => {
+    const ha = new HomeAssistantClient('http://ha.local:8123', 'token');
+    const devices = [
+      { id: 'dev_x1c', identifiers: [['bambu_lab', '01P00A000000001']], via_device_id: null, manufacturer: 'Bambu Lab', model: 'X1C', name: 'X1C', name_by_user: null },
+      { id: 'dev_ams', identifiers: [['bambu_lab', 'AMS0001']], via_device_id: 'dev_x1c', manufacturer: 'Bambu Lab', model: 'AMS', name: 'AMS 1', name_by_user: null },
+    ];
+    const entities = [
+      { entity_id: 'sensor.x1c_print_status', platform: 'bambu_lab', device_id: 'dev_x1c', translation_key: 'print_status', translation_placeholders: null, disabled_by: null, unique_id: 'x1c_status' },
+      { entity_id: 'sensor.x1c_ams_1_tray_1', platform: 'bambu_lab', device_id: 'dev_ams', translation_key: 'tray_1', translation_placeholders: null, disabled_by: null, unique_id: 'x1c_tray_1' },
+      { entity_id: 'sensor.x1c_ams_1_tray_1_2', platform: 'bambu_lab', device_id: 'dev_ams', translation_key: 'tray_1', translation_placeholders: null, disabled_by: null, unique_id: 'x1c_tray_1_v2' },
+    ];
+    Object.assign(ha, {
+      getEntityAndDeviceRegistry: async () => ({ entities, devices }),
+      getStates: async () => [
+        { entity_id: 'sensor.x1c_print_status', state: 'idle', attributes: {}, last_changed: '', last_updated: '' },
+        { entity_id: 'sensor.x1c_ams_1_tray_1', state: 'unavailable', attributes: {}, last_changed: '', last_updated: '' },
+        { entity_id: 'sensor.x1c_ams_1_tray_1_2', state: 'unknown', attributes: { state: 0, vendor: '', type: '', name: '' }, last_changed: '', last_updated: '' },
+      ],
+    });
+    const printers = await ha.discoverPrinters();
+    expect(printers).toHaveLength(1);
+    // Original entity (no _2 suffix) wins when both Bambu candidates are unavailable/unknown.
+    expect(printers[0].ams_units[0].trays.map(t => t.entity_id)).toEqual(['sensor.x1c_ams_1_tray_1']);
+  });
 });

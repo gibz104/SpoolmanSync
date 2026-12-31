@@ -2406,10 +2406,14 @@ function pickBestEntity(
   return candidates.reduce((best, current) => {
     const bestState = stateMap.get(best.entity_id);
     const currentState = stateMap.get(current.entity_id);
-    const isLiveState = (st: HAState | undefined) =>
-      Boolean(st && st.state !== 'unavailable' && (st.state !== 'unknown' || isCrealityEmptySlot(st)));
-    const bestAvailable = isLiveState(bestState);
-    const currentAvailable = isLiveState(currentState);
+    const isLiveState = (entry: EntityRegistryEntry, st: HAState | undefined) =>
+      Boolean(
+        st
+        && st.state !== 'unavailable'
+        && (st.state !== 'unknown' || (entry.platform === 'ha_creality_ws' && isCrealityEmptySlot(st)))
+      );
+    const bestAvailable = isLiveState(best, bestState);
+    const currentAvailable = isLiveState(current, currentState);
 
     if (currentAvailable && !bestAvailable) return current;
     if (bestAvailable && !currentAvailable) return best;

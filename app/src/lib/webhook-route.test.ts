@@ -1610,4 +1610,125 @@ describe('Creality K2 CFS auto-clear when empty slot reports HA state unknown (#
     await vi.advanceTimersByTimeAsync(11_000);
     expect(spools[0].extra.active_tray).toBe(JSON.stringify(K2_UNIQUE));
   });
+
+  it('handles Creality CFS empty and loaded generic slots safely even when entity registry lookup fails (platform undefined)', async () => {
+    const emptySpool = makeSpool(305, { active_tray: JSON.stringify(K2_TRAY) });
+    const { spools } = installSpoolman([emptySpool]);
+
+    // Case 1: registry down + slot is loaded generic filament (blank name, type PLA, state 1) -> must NOT clear
+    fromConnection.mockResolvedValue({
+      getTrayEntityRegistry: vi.fn().mockRejectedValue(new Error('WS down')),
+      getEntityIdToUniqueIdMap: vi.fn().mockRejectedValue(new Error('WS down')),
+      getState: vi.fn().mockResolvedValue({
+        entity_id: K2_TRAY,
+        state: 'PLA',
+        attributes: { state: 1, name: '', type: 'PLA', vendor: '', box_id: 1, slot_id: 0 },
+      }),
+      discoverPrinters: vi.fn().mockResolvedValue([]),
+    });
+
+    const loadedRes = await webhookPost(makeWebhookReq({
+      event: 'tray_change',
+      tray_entity_id: K2_TRAY,
+      tray_uuid: '',
+      name: '',
+      material: '',
+      color: '',
+      current_print_state: 'idle',
+    }));
+    expect(loadedRes.status).toBe(200);
+    expect(await loadedRes.json()).toMatchObject({ status: 'ignored', reason: 'tray_no_longer_empty' });
+    expect(spools[0].extra.active_tray).toBe(JSON.stringify(K2_TRAY));
+
+    // Case 2: registry down + slot is genuinely live-empty -> attribute-key fallback clears it
+    fromConnection.mockResolvedValue({
+      getTrayEntityRegistry: vi.fn().mockRejectedValue(new Error('WS down')),
+      getEntityIdToUniqueIdMap: vi.fn().mockRejectedValue(new Error('WS down')),
+      getState: vi.fn().mockResolvedValue(LIVE_EMPTY_CFS_STATE),
+      discoverPrinters: vi.fn().mockResolvedValue([]),
+    });
+
+    const emptyRes = await webhookPost(makeWebhookReq({
+      event: 'tray_change',
+      tray_entity_id: K2_TRAY,
+      tray_uuid: '',
+      name: '',
+      material: '',
+      color: '',
+      current_print_state: 'idle',
+    }));
+    expect(emptyRes.status).toBe(200);
+    expect(await emptyRes.json()).toMatchObject({ status: 'success', action: 'unassigned', spoolId: 305 });
+    expect(spools[0].extra.active_tray).toBeUndefined();
+  });
+
+  it('auto-clears Creality cfs_external_filament and respects per-printer opt-out and active-print guard', async () => {
+    const K2_EXT = 'sensor.k2_cfs_external_filament';
+    const K2_EXT_UNIQUE = 'k2_serial_cfs_external_filament';
+    const extSpool = makeSpool(306, { active_tray: JSON.stringify(K2_EXT_UNIQUE) });
+    const { spools } = installSpoolman([extSpool]);
+
+    fromConnection.mockResolvedValue({
+      getTrayEntityRegistry: async () => new Map([
+        [K2_EXT, {
+          uniqueId: K2_EXT_UNIQUE,
+          platform: 'ha_creality_ws',
+          entryId: 'entry_k2',
+          printStatusEntityId: K2_STATUS,
+          printStatusEntityIds: [K2_STATUS],
+        }],
+      ]),
+      getEntityIdToUniqueIdMap: async () => new Map([[K2_EXT, K2_EXT_UNIQUE]]),
+      getState: async (entityId: string) => entityId === K2_EXT
+        ? { ...LIVE_EMPTY_CFS_STATE, entity_id: K2_EXT }
+        : { state: 'idle', attributes: {} },
+      discoverPrinters: async () => [],
+    });
+
+    // Active print preserves assignment
+    const activeRes = await webhookPost(makeWebhookReq({
+      event: 'tray_change',
+      tray_entity_id: K2_EXT,
+      tray_uuid: '',
+      name: '',
+      material: '',
+      color: '',
+      current_print_state: 'printing',
+    }));
+    expect(activeRes.status).toBe(200);
+    expect(await activeRes.json()).toMatchObject({ status: 'ignored', reason: 'active_print_empty_tray' });
+    expect(spools[0].extra.active_tray).toBe(JSON.stringify(K2_EXT_UNIQUE));
+
+    // Per-printer opt-out preserves assignment
+    await prisma.settings.create({
+      data: { key: NEVER_AUTO_CLEAR_PRINTERS_KEY, value: JSON.stringify(['entry_k2']) },
+    });
+    const optOutRes = await webhookPost(makeWebhookReq({
+      event: 'tray_change',
+      tray_entity_id: K2_EXT,
+      tray_uuid: '',
+      name: '',
+      material: '',
+      color: '',
+      current_print_state: 'idle',
+    }));
+    expect(optOutRes.status).toBe(200);
+    expect(await optOutRes.json()).toMatchObject({ status: 'ignored', reason: 'auto_clear_disabled', scope: 'printer' });
+    expect(spools[0].extra.active_tray).toBe(JSON.stringify(K2_EXT_UNIQUE));
+
+    // Once opt-out is removed and printer is idle, external slot clears
+    await prisma.settings.deleteMany({ where: { key: NEVER_AUTO_CLEAR_PRINTERS_KEY } });
+    const clearRes = await webhookPost(makeWebhookReq({
+      event: 'tray_change',
+      tray_entity_id: K2_EXT,
+      tray_uuid: '',
+      name: '',
+      material: '',
+      color: '',
+      current_print_state: 'idle',
+    }));
+    expect(clearRes.status).toBe(200);
+    expect(await clearRes.json()).toMatchObject({ status: 'success', action: 'unassigned', spoolId: 306 });
+    expect(spools[0].extra.active_tray).toBeUndefined();
+  });
 });

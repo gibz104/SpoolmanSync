@@ -129,5 +129,10 @@ describe('isCrealityEmptySlot (#123)', () => {
       state: 'unknown',
       attributes: { state: false, vendor: '', type: '', name: '' },
     })).toBe(false);
+    // Loaded filament label in state must not be treated as empty even if attributes.state is 0
+    expect(isCrealityEmptySlot({
+      state: 'PLA',
+      attributes: { state: 0, vendor: '', type: '', name: '' },
+    })).toBe(false);
   });
 });

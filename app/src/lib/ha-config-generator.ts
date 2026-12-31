@@ -181,7 +181,7 @@ ${creality
            trigger.to_state.attributes.get('${idAttribute}', '') != trigger.from_state.attributes.get('${idAttribute}', '') or
            trigger.to_state.attributes.get('name', '') != trigger.from_state.attributes.get('name', '') or
            trigger.to_state.attributes.get('type', '') != trigger.from_state.attributes.get('type', '') or
-           trigger.to_state.attributes.get('state') != trigger.from_state.attributes.get('state') }}`
+           (trigger.to_state.attributes.get('state') | string == '0') != (trigger.from_state.attributes.get('state') | string == '0') }}`
     : `    # Only trigger if the entity is actually available
     - condition: template
       value_template: "{{ trigger.to_state is not none and trigger.to_state.state not in ['unavailable', 'unknown'] }}"
@@ -195,11 +195,14 @@ ${creality
     tray_entity_id: "{{ trigger.entity_id }}"
 ${creality
     ? `    # Material-type code, logged for diagnostics only, never a spool serial.
-    material_code: "{{ state_attr(trigger.entity_id, 'rfid') | default('', true) }}"`
-    : `    tray_uuid: "{{ state_attr(trigger.entity_id, 'tray_uuid') | default('', true) }}"`}
+    material_code: "{{ state_attr(trigger.entity_id, 'rfid') | default('', true) }}"
     name: "{{ state_attr(trigger.entity_id, 'name') | default('', true) }}"
     material: "{{ state_attr(trigger.entity_id, 'type') | default('', true) }}"
-    color: "{{ state_attr(trigger.entity_id, '${creality ? 'color_hex' : 'color'}') | default('', true) }}"
+    color: "{{ state_attr(trigger.entity_id, 'color_hex') | default('', true) }}"`
+    : `    tray_uuid: "{{ state_attr(trigger.entity_id, 'tray_uuid') | default('') }}"
+    name: "{{ state_attr(trigger.entity_id, 'name') | default('') }}"
+    material: "{{ state_attr(trigger.entity_id, 'type') | default('') }}"
+    color: "{{ state_attr(trigger.entity_id, 'color') | default('') }}"`}
   actions:
     - action: system_log.write
       data:
