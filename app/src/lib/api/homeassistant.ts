@@ -1116,8 +1116,10 @@ export class HomeAssistantClient {
     );
 
     // Deduplicate by device_id — ha-bambulab may create versioned entities
+    const laserDeviceIds = collectBambuLaserDeviceIds(entities, devices);
     const seenDevices = new Set<string>();
     const skippedPrintStatusNoDevice: string[] = [];
+    const skippedLaserDevices: string[] = [];
     const printers: HAPrinter[] = [];
 
     for (const printerEntity of printerEntities) {
@@ -1127,6 +1129,14 @@ export class HomeAssistantClient {
       }
       if (seenDevices.has(printerEntity.device_id)) continue;
       seenDevices.add(printerEntity.device_id);
+
+      // Skip standalone Bambu Lab laser engravers/cutters (e.g. R1, ha-bambulab #2552):
+      // they share print_status/print_progress MQTT entities but have no FDM filament hardware.
+      if (laserDeviceIds.has(printerEntity.device_id)) {
+        const laserDevice = devices.find(d => d.id === printerEntity.device_id);
+        skippedLaserDevices.push(laserDevice?.name_by_user || laserDevice?.name || printerEntity.entity_id);
+        continue;
+      }
 
       // If multiple print_status entities exist for this device, pick the best one
       const printStatusCandidates = printerEntities.filter(e => e.device_id === printerEntity.device_id);
@@ -1505,7 +1515,10 @@ export class HomeAssistantClient {
     const allBambuEntities = entities.filter(e => e.platform === 'bambu_lab');
     if (printers.length === 0 && allBambuEntities.length > 0) {
       const disabledPrintStatus = allBambuEntities.filter(
-        e => Boolean(e.disabled_by) && getEffectiveTranslationKey(e) === 'print_status'
+        e =>
+          Boolean(e.disabled_by) &&
+          getEffectiveTranslationKey(e) === 'print_status' &&
+          (!e.device_id || !laserDeviceIds.has(e.device_id))
       );
       if (disabledPrintStatus.length > 0) {
         console.warn(
@@ -1514,6 +1527,10 @@ export class HomeAssistantClient {
       } else if (skippedPrintStatusNoDevice.length > 0) {
         console.warn(
           `[HA Discovery] Found bambu_lab print_status entity(ies) with no device_id (${skippedPrintStatusNoDevice.join(', ')}); cannot link printer devices.`
+        );
+      } else if (skippedLaserDevices.length > 0) {
+        console.log(
+          `[HA Discovery] Skipped ${skippedLaserDevices.length} Bambu Lab laser engraver device(s) (${skippedLaserDevices.join(', ')}); no 3D printers found.`
         );
       } else {
         const sampleSensors = [...new Set(
@@ -2473,6 +2490,30 @@ function isAms3pDevice(device: DeviceRegistryEntry): boolean {
 
 const NON_PRINTER_BAMBU_MODELS = new Set(['makerworld', 'filament inventory']);
 
+// Standalone Bambu Lab laser engravers/cutters (ha-bambulab LASER_ENGRAVERS, #2552).
+// They expose print_status/print_progress/subtask_name but have no FDM filament hardware.
+const BAMBU_LASER_MODELS = new Set(['r1']);
+
+// Entity keys registered exclusively on standalone laser engravers (_laser_only in
+// ha-bambulab definitions.py). Hybrid FDM + laser printers (H2D/H2C/H2S) use
+// tool_module / processing_material / check_in_remaining instead and never expose these.
+const BAMBU_LASER_ONLY_KEYS = new Set([
+  'laser_task_type',
+  'laser_stage_progress',
+  'laser_stage_remaining_time',
+  'laser_exhaust_fan',
+  'laser_power_rating',
+]);
+
+// Entity keys unique to FDM 3D printers (never present on standalone laser engravers).
+const FDM_ONLY_BAMBU_KEYS = new Set([
+  'stage',
+  'current_stage',
+  'print_weight',
+  'tray',
+  'external_spool',
+]);
+
 const PRINTER_LIKE_BAMBU_KEYS = new Set([
   'print_status',
   'stage',
@@ -2503,6 +2544,107 @@ function isNonPrinterBambuTitle(title: string | undefined): boolean {
   );
 }
 
+function isBambuLaserModel(model: string | null | undefined): boolean {
+  const normalized = (model || '').trim().toLowerCase();
+  return normalized.length > 0 && BAMBU_LASER_MODELS.has(normalized);
+}
+
+function isBambuLaserOnlyEntity(
+  ent: Pick<EntityRegistryEntry, 'platform' | 'device_id' | 'translation_key'> & { unique_id?: string | null }
+): boolean {
+  if (ent.platform !== 'bambu_lab' || !ent.device_id) return false;
+  const key = (ent.translation_key || '').trim().toLowerCase();
+  if (BAMBU_LASER_ONLY_KEYS.has(key)) return true;
+  const uid = ent.unique_id?.trim().toLowerCase();
+  if (!uid) return false;
+  for (const laserKey of BAMBU_LASER_ONLY_KEYS) {
+    if (uid.endsWith(`_${laserKey}`)) return true;
+  }
+  return false;
+}
+
+function isFdmOnlyBambuEntity(
+  ent: Pick<EntityRegistryEntry, 'platform' | 'device_id' | 'translation_key'> & { unique_id?: string | null }
+): boolean {
+  if (ent.platform !== 'bambu_lab' || !ent.device_id) return false;
+  const key = (ent.translation_key || '').trim().toLowerCase();
+  if (
+    FDM_ONLY_BAMBU_KEYS.has(key) ||
+    /^tray_[1-9]$/.test(key) ||
+    key.startsWith('ams_')
+  ) {
+    return true;
+  }
+  const uid = ent.unique_id?.trim().toLowerCase();
+  if (!uid) return false;
+  return (
+    uid.endsWith('_stage') ||
+    uid.endsWith('_current_stage') ||
+    uid.endsWith('_print_weight') ||
+    uid.endsWith('_external_spool') ||
+    /_tray(?:_\d+)?$/.test(uid) ||
+    /(?:^|_)ams_/.test(uid)
+  );
+}
+
+/**
+ * Identify standalone Bambu Lab laser engraver devices (and any child accessories
+ * linked via `via_device_id`, such as an E1 Air Purifier) so discovery and
+ * config-entry filtering never treat them as 3D printers.
+ */
+function collectBambuLaserDeviceIds(
+  entities: Array<Pick<EntityRegistryEntry, 'platform' | 'device_id' | 'translation_key'> & { unique_id?: string | null }>,
+  devices: Array<Pick<DeviceRegistryEntry, 'id' | 'model'> & { via_device_id?: string | null }>
+): Set<string> {
+  const deviceById = new Map(devices.map((d) => [d.id, d]));
+
+  const rootDeviceIdOf = (deviceId: string): string => {
+    let current = deviceId;
+    const visited = new Set<string>();
+    while (!visited.has(current)) {
+      visited.add(current);
+      const parent = deviceById.get(current)?.via_device_id;
+      if (!parent || !deviceById.has(parent)) return current;
+      current = parent;
+    }
+    return current;
+  };
+
+  const fdmRootIds = new Set<string>();
+  const laserEntityRootIds = new Set<string>();
+  for (const ent of entities) {
+    if (!ent.device_id || ent.platform !== 'bambu_lab') continue;
+    const rootId = rootDeviceIdOf(ent.device_id);
+    if (isFdmOnlyBambuEntity(ent)) {
+      fdmRootIds.add(rootId);
+    } else if (isBambuLaserOnlyEntity(ent)) {
+      laserEntityRootIds.add(rootId);
+    }
+  }
+
+  const laserRootIds = new Set<string>();
+  for (const dev of devices) {
+    if (isBambuLaserModel(dev.model)) {
+      laserRootIds.add(rootDeviceIdOf(dev.id));
+    }
+  }
+  for (const rootId of laserEntityRootIds) {
+    if (!fdmRootIds.has(rootId)) {
+      laserRootIds.add(rootId);
+    }
+  }
+
+  if (laserRootIds.size === 0) return laserRootIds;
+
+  const laserDeviceIds = new Set<string>(laserRootIds);
+  for (const dev of devices) {
+    if (laserRootIds.has(rootDeviceIdOf(dev.id))) {
+      laserDeviceIds.add(dev.id);
+    }
+  }
+  return laserDeviceIds;
+}
+
 function isPrinterLikeBambuEntity(
   ent: Pick<EntityRegistryEntry, 'platform' | 'device_id' | 'translation_key'> & { unique_id?: string | null }
 ): boolean {
@@ -2531,16 +2673,21 @@ function isPrinterLikeBambuEntity(
 
 /**
  * Filter out non-printer `bambu_lab` config entries introduced in ha-bambulab
- * v2.4.1 (standalone MakerWorld profile) and v3.0.0 (Filament Inventory).
+ * v2.4.1 (standalone MakerWorld profile), v3.0.0 (Filament Inventory), and
+ * v3.0.3 (R1 laser engraver).
  *
- * Keeps any entry that owns a printer-like entity, has any non-helper device
- * (so a real printer missing `print_status` is never hidden), has no devices
- * yet with a non-helper title, or belongs to another integration domain.
+ * Keeps any entry that owns a non-laser printer-like entity, has any non-helper
+ * 3D printer device (so a real printer missing `print_status` is never hidden),
+ * has no devices yet with a non-helper title, or belongs to another integration domain.
  */
 export function filterNonPrinterBambuEntries<T extends { entry_id: string; domain: string; title?: string }>(
   entries: T[],
   entities: Array<Pick<EntityRegistryEntry, 'platform' | 'device_id' | 'translation_key'> & { unique_id?: string | null }>,
-  devices: Array<Pick<DeviceRegistryEntry, 'id' | 'model' | 'config_entry_id' | 'primary_config_entry' | 'config_entries'>>
+  devices: Array<
+    Pick<DeviceRegistryEntry, 'id' | 'model' | 'config_entry_id' | 'primary_config_entry' | 'config_entries'> & {
+      via_device_id?: string | null;
+    }
+  >
 ): T[] {
   // Build map: config_entry_id -> devices belonging to that entry
   const devicesByEntry = new Map<string, Array<Pick<DeviceRegistryEntry, 'id' | 'model'>>>();
@@ -2558,10 +2705,13 @@ export function filterNonPrinterBambuEntries<T extends { entry_id: string; domai
     }
   }
 
-  // Devices that own a printer-like Bambu entity
+  const laserDeviceIds = collectBambuLaserDeviceIds(entities, devices);
+
+  // Devices that own a printer-like Bambu entity (excluding laser engravers, which
+  // also expose print_status and print_progress)
   const printerDeviceIds = new Set<string>();
   for (const ent of entities) {
-    if (isPrinterLikeBambuEntity(ent) && ent.device_id) {
+    if (isPrinterLikeBambuEntity(ent) && ent.device_id && !laserDeviceIds.has(ent.device_id)) {
       printerDeviceIds.add(ent.device_id);
     }
   }
@@ -2570,7 +2720,10 @@ export function filterNonPrinterBambuEntries<T extends { entry_id: string; domai
     if (entry.domain !== 'bambu_lab') return true;
     const entryDevices = devicesByEntry.get(entry.entry_id) ?? [];
     if (entryDevices.some((d) => printerDeviceIds.has(d.id))) return true;
-    if (entryDevices.length > 0 && entryDevices.every((d) => isNonPrinterBambuModel(d.model))) {
+    if (
+      entryDevices.length > 0 &&
+      entryDevices.every((d) => isNonPrinterBambuModel(d.model) || laserDeviceIds.has(d.id))
+    ) {
       return false;
     }
     if (isNonPrinterBambuTitle(entry.title)) {

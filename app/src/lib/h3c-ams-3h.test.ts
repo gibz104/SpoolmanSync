@@ -1066,4 +1066,233 @@ describe('HomeAssistantClient HTTP timeouts and Creality _2 deduplication', () =
       expect((await futureClient.discoverPrinters())[0].ams_units[0].can_dry).toBeUndefined();
     }
   });
+
+  it('excludes standalone Bambu Lab R1 and future laser engravers from discovery without touching hybrid FDM+laser printers', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      const r1OnlyRegistry: Registry = {
+        devices: [
+          {
+            id: 'devR1',
+            identifiers: [['bambu_lab', 'R1_SERIAL_1']],
+            via_device_id: null,
+            manufacturer: 'Bambu Lab',
+            model: 'R1',
+            name: 'R1_R1_SERIAL_1',
+            name_by_user: 'Workshop Laser',
+            config_entry_id: 'e_r1',
+          },
+          {
+            id: 'devPurifier',
+            identifiers: [['bambu_lab', 'E1_SERIAL_1']],
+            via_device_id: 'devR1',
+            manufacturer: 'Bambu Lab',
+            model: 'E1 Air Purifier',
+            name: 'R1_R1_SERIAL_1_AirPurifier',
+            name_by_user: null,
+            config_entry_id: 'e_r1',
+          },
+        ],
+        entities: [
+          {
+            entity_id: 'sensor.r1_print_status',
+            unique_id: 'R1_R1_SERIAL_1_print_status',
+            device_id: 'devR1',
+            platform: 'bambu_lab',
+            translation_key: 'print_status',
+            translation_placeholders: null,
+            disabled_by: null,
+          },
+          {
+            entity_id: 'sensor.r1_print_progress',
+            unique_id: 'R1_R1_SERIAL_1_print_progress',
+            device_id: 'devR1',
+            platform: 'bambu_lab',
+            translation_key: 'print_progress',
+            translation_placeholders: null,
+            disabled_by: null,
+          },
+          {
+            entity_id: 'sensor.r1_laser_task_type',
+            unique_id: 'R1_R1_SERIAL_1_laser_task_type',
+            device_id: 'devR1',
+            platform: 'bambu_lab',
+            translation_key: 'laser_task_type',
+            translation_placeholders: null,
+            disabled_by: null,
+          },
+        ],
+      };
+
+      // R1-only HA instance returns 0 printers (no fake virtual external spool) and
+      // does not emit a misleading "none with print_status" warning.
+      const r1Only = await discover(r1OnlyRegistry);
+      expect(r1Only).toEqual([]);
+      expect(warnSpy).not.toHaveBeenCalledWith(expect.stringContaining('none with translation_key="print_status"'));
+      expect(logSpy).toHaveBeenCalledWith(expect.stringContaining('Skipped 1 Bambu Lab laser engraver device(s)'));
+
+      // R1 with all laser_* sensors removed/disabled is still excluded by model "R1".
+      const r1ModelOnly: Registry = {
+        devices: [r1OnlyRegistry.devices[0]],
+        entities: [r1OnlyRegistry.entities[0]],
+      };
+      expect(await discover(r1ModelOnly)).toEqual([]);
+
+      // Future laser-only model (R2) with disabled laser_task_type is still excluded,
+      // while an H2D Laser Edition (tool_module + processing_material) and a hypothetical
+      // hybrid FDM+laser printer (stage + laser_task_type) are still discovered.
+      const mixedRegistry: Registry = {
+        devices: [
+          r1OnlyRegistry.devices[0],
+          {
+            id: 'devR2',
+            identifiers: [['bambu_lab', 'R2_SERIAL']],
+            via_device_id: null,
+            manufacturer: 'Bambu Lab',
+            model: 'R2',
+            name: 'R2_R2_SERIAL',
+            name_by_user: null,
+            config_entry_id: 'e_r2',
+          },
+          {
+            id: 'devH2D',
+            identifiers: [['bambu_lab', 'H2D_SERIAL']],
+            via_device_id: null,
+            manufacturer: 'Bambu Lab',
+            model: 'H2D',
+            name: 'H2D_H2D_SERIAL',
+            name_by_user: 'H2D Laser Edition',
+            config_entry_id: 'e_h2d',
+          },
+          {
+            id: 'devHybrid',
+            identifiers: [['bambu_lab', 'H4_SERIAL']],
+            via_device_id: null,
+            manufacturer: 'Bambu Lab',
+            model: 'H4D',
+            name: 'H4D_H4_SERIAL',
+            name_by_user: 'Hybrid Printer',
+            config_entry_id: 'e_h4d',
+          },
+        ],
+        entities: [
+          ...r1OnlyRegistry.entities,
+          {
+            entity_id: 'sensor.r2_print_status',
+            unique_id: 'R2_R2_SERIAL_print_status',
+            device_id: 'devR2',
+            platform: 'bambu_lab',
+            translation_key: 'print_status',
+            translation_placeholders: null,
+            disabled_by: null,
+          },
+          {
+            entity_id: 'sensor.r2_laser_task_type',
+            unique_id: 'R2_R2_SERIAL_laser_task_type',
+            device_id: 'devR2',
+            platform: 'bambu_lab',
+            translation_key: 'laser_task_type',
+            translation_placeholders: null,
+            disabled_by: 'user',
+          },
+          {
+            entity_id: 'sensor.h2d_print_status',
+            unique_id: 'H2D_H2D_SERIAL_print_status',
+            device_id: 'devH2D',
+            platform: 'bambu_lab',
+            translation_key: 'print_status',
+            translation_placeholders: null,
+            disabled_by: null,
+          },
+          {
+            entity_id: 'sensor.h2d_tool_module',
+            unique_id: 'H2D_H2D_SERIAL_tool_module',
+            device_id: 'devH2D',
+            platform: 'bambu_lab',
+            translation_key: 'tool_module',
+            translation_placeholders: null,
+            disabled_by: null,
+          },
+          {
+            entity_id: 'sensor.h2d_processing_material',
+            unique_id: 'H2D_H2D_SERIAL_processing_material',
+            device_id: 'devH2D',
+            platform: 'bambu_lab',
+            translation_key: 'processing_material',
+            translation_placeholders: null,
+            disabled_by: null,
+          },
+          {
+            entity_id: 'sensor.h4d_print_status',
+            unique_id: 'H4D_H4_SERIAL_print_status',
+            device_id: 'devHybrid',
+            platform: 'bambu_lab',
+            translation_key: 'print_status',
+            translation_placeholders: null,
+            disabled_by: null,
+          },
+          {
+            entity_id: 'sensor.h4d_stage',
+            unique_id: 'H4D_H4_SERIAL_current_stage',
+            device_id: 'devHybrid',
+            platform: 'bambu_lab',
+            translation_key: 'stage',
+            translation_placeholders: null,
+            disabled_by: null,
+          },
+          {
+            entity_id: 'sensor.h4d_laser_task_type',
+            unique_id: 'H4D_H4_SERIAL_laser_task_type',
+            device_id: 'devHybrid',
+            platform: 'bambu_lab',
+            translation_key: 'laser_task_type',
+            translation_placeholders: null,
+            disabled_by: null,
+          },
+        ],
+      };
+
+      const discovered = await discover(mixedRegistry);
+      expect(discovered.map((p) => p.name)).toEqual(['H2D Laser Edition', 'Hybrid Printer']);
+    } finally {
+      warnSpy.mockRestore();
+      logSpy.mockRestore();
+    }
+  });
+
+  it('filters Bambu Lab R1 and child laser accessory config entries while keeping H2D Laser Edition and printers titled R1', () => {
+    const entries = [
+      { entry_id: 'e_r1', domain: 'bambu_lab', title: 'Workshop Laser' },
+      { entry_id: 'e_r2', domain: 'bambu_lab', title: 'Future Laser' },
+      { entry_id: 'e_h2d', domain: 'bambu_lab', title: 'H2D Laser' },
+      { entry_id: 'e_named_r1', domain: 'bambu_lab', title: 'R1' },
+      { entry_id: 'e_empty_r1_title', domain: 'bambu_lab', title: 'R1' },
+    ];
+    const devices = [
+      { id: 'd_r1', model: 'R1', via_device_id: null, config_entry_id: 'e_r1' },
+      { id: 'd_r1_air', model: 'E1 Air Purifier', via_device_id: 'd_r1', config_entry_id: 'e_r1' },
+      { id: 'd_r2', model: 'R2', via_device_id: null, config_entry_id: 'e_r2' },
+      { id: 'd_h2d', model: 'H2D', via_device_id: null, config_entry_id: 'e_h2d' },
+      { id: 'd_h2d_air', model: 'E1 Air Purifier', via_device_id: 'd_h2d', config_entry_id: 'e_h2d' },
+      { id: 'd_x1c', model: 'X1C', via_device_id: null, config_entry_id: 'e_named_r1' },
+    ];
+    const entities = [
+      // R1 has print_status and print_progress, which must NOT rescue it from filtering
+      { platform: 'bambu_lab', device_id: 'd_r1', translation_key: 'print_status', unique_id: 'R1_1_print_status' },
+      { platform: 'bambu_lab', device_id: 'd_r1', translation_key: 'print_progress', unique_id: 'R1_1_print_progress' },
+      { platform: 'bambu_lab', device_id: 'd_r1', translation_key: 'laser_task_type', unique_id: 'R1_1_laser_task_type' },
+      // R2 identified via laser_power_rating unique_id fallback with no FDM entities
+      { platform: 'bambu_lab', device_id: 'd_r2', translation_key: 'print_status', unique_id: 'R2_1_print_status' },
+      { platform: 'bambu_lab', device_id: 'd_r2', translation_key: null, unique_id: 'R2_1_laser_power_rating' },
+      // H2D Laser Edition
+      { platform: 'bambu_lab', device_id: 'd_h2d', translation_key: 'print_status', unique_id: 'H2D_1_print_status' },
+      { platform: 'bambu_lab', device_id: 'd_h2d', translation_key: 'tool_module', unique_id: 'H2D_1_tool_module' },
+      // Real X1C user happened to name "R1"
+      { platform: 'bambu_lab', device_id: 'd_x1c', translation_key: 'print_status', unique_id: 'X1C_1_print_status' },
+    ];
+
+    const filtered = filterNonPrinterBambuEntries(entries, entities, devices);
+    expect(filtered.map((e) => e.entry_id)).toEqual(['e_h2d', 'e_named_r1', 'e_empty_r1_title']);
+  });
 });

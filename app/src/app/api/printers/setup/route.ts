@@ -106,7 +106,7 @@ export async function GET() {
       neverAutoClearPrinters = activeOptOuts;
     }
 
-    // Exclude non-printer bambu_lab config entries (standalone MakerWorld / Filament Inventory)
+    // Exclude non-printer bambu_lab config entries (standalone MakerWorld / Filament Inventory / laser engravers)
     if (allEntries.some(e => e.domain === 'bambu_lab')) {
       try {
         const { entities, devices } = await client.getEntityAndDeviceRegistry();
