@@ -104,8 +104,10 @@ export function rewriteIngressUrl<T extends string | URL>(
   return url;
 }
 
+const HA_INGRESS_PREFIX_RE = /^\/api\/hassio_ingress\/[\w-]+$/;
+
 /**
- * The ingress base path from the X-Ingress-Path header Home Assistant sends
+ * The ingress base path from an ingress prefix header Home Assistant sends
  * with each request through ingress (e.g., "/api/hassio_ingress/abc123"), for
  * redirects the server sends. Returns '' outside ingress, and for a value
  * that doesn't look like an ingress path, so a redirect stays a path on the
@@ -114,6 +116,38 @@ export function rewriteIngressUrl<T extends string | URL>(
 export function ingressPathFromHeader(header: string | null): string {
   if (!header || !/^(\/[\w-]+)+\/?$/.test(header)) return '';
   return header.replace(/\/$/, '');
+}
+
+/**
+ * Read the Home Assistant ingress base path from request headers.
+ *
+ * Home Assistant 2026.12+ sends `X-Forwarded-Prefix` alongside the deprecated
+ * `X-Ingress-Path` (scheduled for removal in HA 2027.12). Prefer
+ * `X-Forwarded-Prefix` and fall back to `X-Ingress-Path`, returning at most
+ * one valid prefix so the base path is never doubled.
+ *
+ * In non-addon Docker modes (`external` / `embedded`), HA ingress does not
+ * exist so both headers are ignored. When `HA_MODE` is unset (local dev or
+ * bare containers), `X-Forwarded-Prefix` is only accepted when it matches HA's
+ * `/api/hassio_ingress/<token>` shape so a generic reverse-proxy prefix like
+ * `/spoolmansync` cannot mistakenly activate HA ingress mode.
+ */
+export function ingressPathFromHeaders(
+  headers: Pick<Headers, 'get'>,
+  options?: { haMode?: string }
+): string {
+  const haMode = options?.haMode ?? process.env.HA_MODE;
+  if (haMode === 'external' || haMode === 'embedded') {
+    return '';
+  }
+  const addonMode = haMode === 'addon';
+
+  const forwarded = ingressPathFromHeader(headers.get('x-forwarded-prefix'));
+  if (forwarded && (addonMode || HA_INGRESS_PREFIX_RE.test(forwarded))) {
+    return forwarded;
+  }
+
+  return ingressPathFromHeader(headers.get('x-ingress-path'));
 }
 
 /**

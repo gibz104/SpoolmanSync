@@ -28,18 +28,29 @@ describe('/spool/show/<id>', () => {
     expect(parseScanLink('http://homeassistant.local:3000/spool/show/007')).toEqual({ kind: 'spool', id: 7 });
   });
 
-  it("keeps Home Assistant's ingress base path", async () => {
+  it("keeps Home Assistant's ingress base path from X-Forwarded-Prefix or X-Ingress-Path without doubling", async () => {
     const res = await show('12', { 'x-ingress-path': '/api/hassio_ingress/aB3-x_Y9' });
     expect(res.status).toBe(307);
     expect(res.headers.get('location')).toBe('/api/hassio_ingress/aB3-x_Y9/scan/spool/12');
     const trailing = await show('12', { 'x-ingress-path': '/api/hassio_ingress/aB3-x_Y9/' });
     expect(trailing.headers.get('location')).toBe('/api/hassio_ingress/aB3-x_Y9/scan/spool/12');
+
+    const forwarded = await show('12', { 'x-forwarded-prefix': '/api/hassio_ingress/aB3-x_Y9' });
+    expect(forwarded.status).toBe(307);
+    expect(forwarded.headers.get('location')).toBe('/api/hassio_ingress/aB3-x_Y9/scan/spool/12');
+    const both = await show('12', {
+      'x-forwarded-prefix': '/api/hassio_ingress/aB3-x_Y9/',
+      'x-ingress-path': '/api/hassio_ingress/aB3-x_Y9',
+    });
+    expect(both.headers.get('location')).toBe('/api/hassio_ingress/aB3-x_Y9/scan/spool/12');
   });
 
-  it('never redirects to another site, whatever the ingress header says', async () => {
+  it('never redirects to another site or generic non-HA prefix outside add-on mode', async () => {
     for (const header of ['https://evil.example', '//evil.example', '/\\evil.example', '/api/../x', '/a b', '']) {
       expect((await show('12', { 'x-ingress-path': header })).headers.get('location')).toBe('/scan/spool/12');
+      expect((await show('12', { 'x-forwarded-prefix': header })).headers.get('location')).toBe('/scan/spool/12');
     }
+    expect((await show('12', { 'x-forwarded-prefix': '/spoolmansync' })).headers.get('location')).toBe('/scan/spool/12');
   });
 
   it('answers 404 for anything that is not a positive spool id', async () => {

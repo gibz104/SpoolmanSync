@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { ingressPathFromHeader } from '@/lib/ingress-path';
+import { ingressPathFromHeaders } from '@/lib/ingress-path';
 import { scanTargetPath, spoolIdFromSegment } from '@/lib/scan-codes';
 
 /**
@@ -20,7 +20,7 @@ export async function GET(
   if (id === null) {
     return new NextResponse('Not a spool link', { status: 404 });
   }
-  const ingressPath = ingressPathFromHeader(request.headers.get('x-ingress-path'));
+  const ingressPath = ingressPathFromHeaders(request.headers);
   return new NextResponse(null, {
     status: 307,
     headers: { Location: ingressPath + scanTargetPath({ kind: 'spool', id }) },

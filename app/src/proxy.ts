@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server';
 import type { NextRequest } from 'next/server';
 import { isCrossSiteApiRequest } from '@/lib/request-guard';
-import { ingressPathFromHeader } from '@/lib/ingress-path';
+import { ingressPathFromHeaders } from '@/lib/ingress-path';
 
 /**
  * Proxy (formerly middleware). Refuses API requests that a browser makes for
@@ -10,8 +10,9 @@ import { ingressPathFromHeader } from '@/lib/ingress-path';
  *
  * When running as an HA add-on, requests come through the ingress proxy.
  * HA's ingress strips the base path before forwarding to the add-on, so
- * the app receives requests at "/" internally. The X-Ingress-Path header
- * tells us the external path prefix (e.g., "/api/hassio_ingress/abc123").
+ * the app receives requests at "/" internally. The X-Forwarded-Prefix header
+ * (or deprecated X-Ingress-Path on older HA releases) tells us the external
+ * path prefix (e.g., "/api/hassio_ingress/abc123").
  *
  * We store this in a cookie so client-side code can access it if needed
  * for generating external URLs (e.g., QR codes, NFC tags).
@@ -34,8 +35,8 @@ export function proxy(request: NextRequest) {
 
   const response = NextResponse.next();
 
-  // Get and sanitize the ingress path from the header
-  const ingressPath = ingressPathFromHeader(request.headers.get('x-ingress-path'));
+  // Get and sanitize the ingress path from request headers
+  const ingressPath = ingressPathFromHeaders(request.headers);
 
   if (ingressPath) {
     // Pass the ingress path to the client via a cookie

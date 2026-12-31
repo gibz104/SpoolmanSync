@@ -1,7 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { NextRequest } from 'next/server';
+import { proxy } from '@/proxy';
 import {
   buildExternalUrl,
   getIngressPath,
+  ingressPathFromHeaders,
   isIngressMode,
   rewriteIngressUrl,
 } from './ingress-path';
@@ -130,5 +133,75 @@ describe('rewriteIngressUrl', () => {
     ]) {
       expect(rewriteIngressUrl(input, ingress, origin)).toBe(input);
     }
+  });
+});
+
+describe('ingressPathFromHeaders and proxy ingress cookie', () => {
+  const ingress = '/api/hassio_ingress/aB3-x_Y9';
+  const origHaMode = process.env.HA_MODE;
+
+  afterEach(() => {
+    if (origHaMode === undefined) {
+      delete process.env.HA_MODE;
+    } else {
+      process.env.HA_MODE = origHaMode;
+    }
+  });
+
+  it('prefers X-Forwarded-Prefix and falls back to X-Ingress-Path without doubling', () => {
+    expect(ingressPathFromHeaders(new Headers({ 'x-forwarded-prefix': ingress }), { haMode: 'addon' })).toBe(ingress);
+    expect(ingressPathFromHeaders(new Headers({ 'x-forwarded-prefix': `${ingress}/` }), { haMode: 'addon' })).toBe(ingress);
+    expect(ingressPathFromHeaders(new Headers({ 'x-ingress-path': ingress }), { haMode: 'addon' })).toBe(ingress);
+    expect(
+      ingressPathFromHeaders(
+        new Headers({ 'x-forwarded-prefix': ingress, 'x-ingress-path': '/api/hassio_ingress/older' }),
+        { haMode: 'addon' }
+      )
+    ).toBe(ingress);
+    // Malformed X-Forwarded-Prefix falls back cleanly to valid X-Ingress-Path
+    expect(
+      ingressPathFromHeaders(
+        new Headers({ 'x-forwarded-prefix': 'https://evil.example', 'x-ingress-path': ingress }),
+        { haMode: 'addon' }
+      )
+    ).toBe(ingress);
+    // Future HA ingress prefix shapes remain supported in add-on mode
+    expect(
+      ingressPathFromHeaders(
+        new Headers({ 'x-forwarded-prefix': '/api/apps_ingress/tok_123/' }),
+        { haMode: 'addon' }
+      )
+    ).toBe('/api/apps_ingress/tok_123');
+  });
+
+  it('ignores ingress headers in external/embedded modes and rejects non-HA X-Forwarded-Prefix when HA_MODE is unset', () => {
+    for (const haMode of ['external', 'embedded']) {
+      expect(
+        ingressPathFromHeaders(new Headers({ 'x-forwarded-prefix': ingress, 'x-ingress-path': ingress }), { haMode })
+      ).toBe('');
+    }
+    // Generic reverse-proxy prefix must not activate HA ingress mode when HA_MODE is unset
+    expect(ingressPathFromHeaders(new Headers({ 'x-forwarded-prefix': '/spoolmansync' }), { haMode: '' })).toBe('');
+    // Real HA ingress prefix still works when HA_MODE is unset (dev / unit tests)
+    expect(ingressPathFromHeaders(new Headers({ 'x-forwarded-prefix': ingress }), { haMode: '' })).toBe(ingress);
+    // Rejects unsafe values on X-Forwarded-Prefix
+    for (const bad of ['https://evil.example', '//evil.example', '/api/../x', `${ingress}, ${ingress}`, '/']) {
+      expect(ingressPathFromHeaders(new Headers({ 'x-forwarded-prefix': bad }), { haMode: 'addon' })).toBe('');
+    }
+  });
+
+  it('sets ha-ingress-path cookie in proxy() from X-Forwarded-Prefix or X-Ingress-Path', () => {
+    process.env.HA_MODE = 'addon';
+    const fwdRes = proxy(new NextRequest('http://127.0.0.1:3001/', { headers: { 'x-forwarded-prefix': `${ingress}/` } }));
+    expect(fwdRes.cookies.get('ha-ingress-path')?.value).toBe(ingress);
+
+    const legacyRes = proxy(new NextRequest('http://127.0.0.1:3001/', { headers: { 'x-ingress-path': ingress } }));
+    expect(legacyRes.cookies.get('ha-ingress-path')?.value).toBe(ingress);
+
+    process.env.HA_MODE = 'external';
+    const extRes = proxy(
+      new NextRequest('http://127.0.0.1:3000/', { headers: { 'x-forwarded-prefix': ingress, 'x-ingress-path': ingress } })
+    );
+    expect(extRes.cookies.get('ha-ingress-path')).toBeUndefined();
   });
 });
