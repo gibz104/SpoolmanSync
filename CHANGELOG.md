@@ -5,6 +5,13 @@ All notable changes to SpoolmanSync will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.4.3] - 2026-12-31
+
+### Fixed
+- Fixed Bambu Lab reprint usage tracking when `ha-bambulab` 3.0+ switches MakerWorld `subtask_name` between the raw profile name and the cloud model title while local FTP model download is off (#122). SpoolmanSync now records job-name aliases written during a print (including small start-tick skew), matches active reprints and power-loss resumes against those aliases while dropping borrowed plates if a different model later reports its own title, avoids false missed-print alerts on reconnect, and persists the last confirmed plate across unweighed prints and restarts.
+- Excluded standalone Bambu Lab laser engravers (such as the R1 in `ha-bambulab` 3.0.3+) and their child accessories from printer discovery and Settings setup so they do not appear as 3D printers with synthetic spool slots, while keeping hybrid FDM and laser printers (such as the H2D) intact.
+- Added support for Home Assistant Core 2026.12+'s `X-Forwarded-Prefix` ingress header alongside the deprecated `X-Ingress-Path` fallback in both the add-on nginx proxy and Next.js routes, normalizing both headers to a single validated prefix without doubling and stripping both headers on direct LAN access and non-add-on Docker modes.
+
 ## [2.4.2] - 2026-12-30
 
 ### Security

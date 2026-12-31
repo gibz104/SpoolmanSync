@@ -1,5 +1,5 @@
 name: SpoolmanSync
-version: "2.4.2"
+version: "2.4.3"
 slug: spoolmansync-ha-addon
 description: Automatic filament tracking for Bambu Lab and Creality printers with Spoolman
 url: https://github.com/gibz104/SpoolmanSync
